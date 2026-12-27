@@ -1,0 +1,521 @@
+Title: CrossReplay: Prefix Caching Across Hybrid Language Models
+
+URL Source: https://arxiv.org/pdf/2612.10955v1
+
+Published Time: Fri, 11 Dec 2026 17:26:20 GMT
+
+Number of Pages: 19
+
+Markdown Content:
+# CrossReplay: Prefix Caching Across Hybrid Language Models 
+
+Zimo Zhang 1 2 * † Yirui Liu 2 * Zhan Qin 1 Jiawei Shao 2 Kui Ren 1 Xuelong Li 2 ‡
+
+## Abstract 
+
+In multi-agent workflows, transferring internal states during cross-model communication can spare the receiving model from repeating prefill over context already processed by the sender. For hybrid models, however, existing transfer meth-ods require recurrent states that may be unavail-able at intermediate prefix boundaries. We present CrossReplay, to our knowledge the first frame-work for cross-model prefix caching in hybrid models that reconstructs the recurrent cache on de-mand at matched prefix boundaries without stored checkpoints. CrossReplay exploits heterogeneity in model computational cost and task accuracy by jointly designing what to transfer and where to reconstruct. Source Replay replays sparse hid-den anchors on the source model, then transfers and maps the resulting recurrent cache state. Tar-get Replay transfers the selected anchors, maps them into the target model’s hidden space, and replays them on the target. Across seven long-context tasks on Qwen3.5 4B ↔9B, the two paths achieve median utility of 98.8–99.8% for 4B →9B and 94.5% for 9B →4B relative to full target pre-fill. With source caches available, reconstruction of synthetic 64K-token prefixes achieves 91–98 ×
+
+and 68–73 × speedups in cache-ready latency over target prefill in the two directions, respectively. 
+
+## 1. Introduction 
+
+LLM-based applications are evolving beyond standalone question answering toward increasingly complex, agentic workflows (Wu et al., 2023; Hong et al., 2024; ?). In these workflows, multiple agents, potentially powered by different language models, collaborate to accomplish long-horizon tasks such as software engineering, scientific research, and data analysis (Wu et al., 2023; Hong et al., 2024; Wang et al., 
+
+> *
+
+Equal contribution 
+
+> †
+
+Work was done during an internship at TeleAI. 
+
+> ‡
+
+Corresponding author. 
+
+> 1
+
+The State Key Laboratory of Blockchain and Data Security, Zhejiang University 2Institute of Artificial Intelligence, China Telecom (TeleAI). Correspondence to: Xuelong Li. 
+
+2024). When collaboration involves multiple language mod-els, effective cross-model communication becomes essen-tial ( ??? ). While text provides a common interface across different language models, it has two inherent limitations as a com-munication medium. First, converting internal representa-tions into discrete text tokens inevitably loses information encoded in the models’ internal states, limiting the richness and fidelity of information exchange (Fu et al., 2026; Zou et al., 2026). Second, text-based communication requires re-ceiving models to prefill the exchanged messages, incurring redundant computation to re-encode information already processed by the sender (Liu et al., 2026a; Zou et al., 2026). To address these limitations, recent studies have explored communication beyond text by directly sharing models’ internal states, offering a promising alternative for more information-rich and computationally efficient communica-tion across models (Ramesh & Li, 2025; Fu et al., 2026; Shi et al., 2026). Unlike text, which provides a general interface across mod-els, inner states are inherently model-dependent. Conse-quently, inner-state communication needs to account for the evolution of model architectures and the heterogeneity of collaborating models. Prior work has explored internal-state communication and reuse in conventional full-attention Transformers (Fu et al., 2026; Zou et al., 2026; Liu et al., 2026a; Heo et al., 2026; Lee et al., 2026; Castin et al., 2026; Yun et al., 2026). More recent work has extended this paradigm to hybrid architectures by incorporating linear-attention states and exploring state transfer across model scales (Liao et al., 2026; Cai et al., 2026). However, existing approaches to cross-scale state transfer in hybrid models primarily focus on state handoff, where the receiving model continues from the transferred state (Villani, 2026; Qu et al., 2026; Cai et al., 2026). The sharing and reuse of interme-diate prefix states across hybrid models of different scales remains underexplored. To close this gap, we propose CrossReplay, a framework for reusing intermediate prefix states across hybrid language models of different scales. Our key insight is that cross-model communication should exploit both the distinct properties of intermediate states and model heterogene-ity, not just bridge differences in representation. Draw-1arXiv:2612.10955v1 [cs.AI] 7 Dec 2026 CrossReplay: Prefix Caching Across Hybrid Language Models CrossReplay  
+
+> 1
+
+Retain source cache 2 Reconstruct at a prefix hit 3 Continue on target                                       
+
+> Source hybrid model
+> Previous input
+> Layer groups Retained data
+> g₁
+> FA layer
+> GDN layer GDN layer
+> FA KV
+> Hidden anchors
+> g₂
+> FA layer
+> GDN layer GDN layer
+> FA KV
+> Hidden anchors ··· one entry per GDN group ···
+> Hit at L < current position
+> L
+> No GDN checkpoint at L
+> Select r ≤ k anchors / group
+> Shared FA transfer
+> Slice KV to L FA mapper
+> O(L) KV payload Target FA KV
+> Source Replay (replay → map) Target Replay (map → replay)
+> Source Target Source Target
+> Replay with source weights
+> g₁
+> hₚ₁ hₚᵣ
+> 0S₁Sᵣ···
+> g₂0S₁Sᵣ···
+> zero init. · recurrent + conv. updates
+> Reconstructed GDN state S + conv.
+> GDN state mapper
+> Fixed-size state payload Target GDN state
+> Selected hidden anchors
+> g₁hₚ₁ hₚ₂ ··· hₚᵣ
+> g₂hₚ₁ hₚ₂ ··· hₚᵣ
+> Preserve selected token order
+> r anchors / group r ≤ k
+> Payload grows with replay budget
+> Hidden-anchor mapper
+> Replay with target weights
+> g₁
+> hₚ₁ hₚᵣ
+> 0S₁Sᵣ···
+> g₂0S₁Sᵣ···
+> zero init. · recurrent + conv. updates
+> Hybrid cache at L
+> FA KV
+> Target hybrid model
+> FA ▪▪▪▪
+> GDN SGDN S
+> FA ▪▪▪▪
+> GDN SGDN S
+> + unmatched suffix Target continuation
+> Output tokens
+> h: hidden anchor • S: recurrent state (conv. buffers also reconstructed)
+
+Figure 1. CrossReplay overview. The source retains full-attention keys and values (FA KV) and sparse group-entry hidden anchors. The matched boundary has no stored Gated DeltaNet (GDN) checkpoint. Both paths share the FA transfer, whose cost grows with the prefix length L, and replay up to k positions per group. Source Replay replays on the source model, then transfers and maps the resulting fixed-size GDN state. Target Replay transfers the selected anchors, maps them into the target model’s hidden space, and replays them on the target. 
+
+ing on these state properties, we introduce hidden-state re-play into cross-model communication to reconstruct missing states at intermediate prefix boundaries where no recurrent checkpoint was stored. Model heterogeneity, in turn, can shape how reconstruction strategies compare in terms of computation, storage, and communication costs as well as task utility. These differences motivate jointly choosing what to transfer and where to reconstruct the missing state, with the preferred choice depending on the switching direc-tion and task. CrossReplay provides two reconstruction paths that use the source model’s retained FA KV and hidden anchors, the stored hidden states used to replay groups of GDN layers (Figure 1). Source Replay replays the selected anchors on the source model to reconstruct the GDN memory matri-ces and convolution buffers, then transfers and maps these states to the target model’s representation. Target Replay transfers the selected anchors, maps them into the target model’s hidden space, and replays them on the target. For a given model pair, transfer and mapping costs in the GDN branch are fixed for Source Replay and grow with the anchor count for Target Replay. Replay computation in both paths depends on the anchor count and the computational cost of the model performing it. Together, these differences make reconstruction cost depend on the replay budget and the source–target model pair. Both paths combine the resulting target GDN state with mapped FA KV to form the target model’s hybrid cache at the matched prefix boundary. We evaluate both directions of Qwen3.5 4B ↔9B on seven long-context tasks with prefixes of 8K to 64K tokens. Both paths stay close to the task utility of a full target prefill. Their median utility across conditions is 98.8–99.8% of full prefill for 4B →9B and 94.5% for 9B →4B. With the source cache available, the target cache of a synthetic 64K-token prefix is ready 91–98 × (4B →9B) and 68–73 × (9B →4B) faster than recomputing it by target prefill. The preferable path depends on the switching direction and the task. Replaying on the smaller model is faster in every timed condition. This favors Source Replay for 4B →9B and Target Replay for 9B →4B. For 4B →9B the faster path is also never signifi-cantly lower in utility, whereas for 9B →4B the higher-utility path changes with the task. Path selection should therefore jointly consider reconstruction cost and task utility. Our contributions are as follows. • Cross-model prefix caching for hybrid models. To the best of our knowledge, we present the first approach to cross-model prefix caching for attention–recurrent hybrid language models that reconstructs the recurrent cache on demand at a matched boundary without a stored checkpoint. • A framework for joint utility and efficiency design. 
+
+We propose a reconstruction framework that accounts for cross-model heterogeneity in representations, com-putational costs and task capabilities. Source Replay and Target Replay expose a choice of what to trans-fer and where to replay, so the choice can account for model direction and task utility. 2CrossReplay: Prefix Caching Across Hybrid Language Models 
+
+• Experimental validation of cross-model prefix reuse. 
+
+On seven long-context tasks with Qwen3.5 4B ↔9B, the two paths achieve median utility of 98.8–99.8% of full target prefill for 4B →9B and 94.5% for 9B →4B. With the source cache available, reconstruction of a synthetic 64K-token prefix is 91–98 × faster than target prefill for 4B →9B and 68–73 × for 9B →4B, measured by cache-ready latency. 
+
+## 2. Background and Motivation 
+
+2.1. Cache State of a Hybrid Model 
+
+A hybrid language model combines full-attention (FA) lay-ers (Vaswani et al., 2017) with linear-time sequence mix-ers (Katharopoulos et al., 2020; Gu & Dao, 2024; Dao & Gu, 2024; Yang et al., 2024a;b). The linear-time layers reduce the cost of processing long contexts, while the FA layers support precise retrieval (De et al., 2024; Lieber et al., 2024; Ren et al., 2025; Li et al., 2025; Kimi Team, 2025). Pro-cessing a prefix x1: L leaves two kinds of cache state with different access properties. 
+
+Token-indexed state. Each FA layer stores a key and a value for every token. This KV cache grows linearly with L
+
+and preserves a separate entry for each position. The cache for an earlier boundary L′ < L is obtained by keeping the first L′ entries. 
+
+Recurrent state. A recurrent layer compresses the prefix into a state that is updated in place. For example, each Gated DeltaNet (GDN) head (Yang et al., 2025) maintains a memory matrix. With key kt, value vt, decay gate αt and write gate βt, its update is 
+
+St = αtSt−1 + βt (vt − αtSt−1kt) k⊤ 
+
+> t
+
+. (1) The state depends on the history but has a size independent of the prefix length. A GDN layer also keeps a short convo-lution buffer of lagged inputs. These states overwrite their predecessors, so their current contents cannot be sliced to recover an earlier boundary. We call a saved copy of the recurrent memory and convolution buffers across layers a 
+
+checkpoint .
+
+2.2. Cross-Model Cache Mapping 
+
+Let a source model S hold a cache and a target model T
+
+receive a request sharing the prefix x1: L. Reusing the source computation requires converting its cache into a representa-tion that the target can use. Even when their cache shapes match, different model weights encode the same tokens in different representation spaces. For FA layers, cross-model reuse aligns or maps source KV entries to target KV representations, sometimes with partial recomputation (Liu et al., 2026a; Fu et al., 2026; Heo et al., 2026; Li et al., 2026; Qu et al., 2026). Af-ter choosing corresponding source and target layers and heads, a mapper produces approximate target keys and val-ues, ˆKT = fK (KS ) and ˆV T = fV (V S ). For example, affine maps fit on paired representations can translate these features across models (Heo et al., 2026). The converted entries serve as the target’s attention memory, avoiding a full target prefill of the shared prefix. Their usefulness depends on the quality of the approximation. Because FA entries remain addressable by token position, the source cache can first be sliced to a historical boundary and then mapped. Thus FA transfer has an available source representation wherever the prefix cache supports a match. Hybrid transfer must additionally supply the target’s recur-rent memory and convolution buffers. Existing methods map these states as well (Villani, 2026; Qu et al., 2026; Cai et al., 2026), but doing so requires the corresponding source states to be available. 
+
+2.3. The Cross-Model Gap Hits at Historical Boundaries. A later request may share only part of a cached history, for example when an agent branches from an earlier step. The matched boundary L
+
+then precedes the source’s current position. Its FA entries remain available, but the recurrent state SL may have been overwritten. Serving systems retain checkpoints at selected positions (Pan et al., 2025; Shirokikh & Nikolenko, 2026; Zhang & SGLang Team, 2026; Pan et al., 2026; Liou et al., 2026), yet storing a complete state at each supported bound-ary consumes additional memory. Without a checkpoint at the hit, the missing state must be reconstructed before the hybrid cache can be reused. 
+
+Same-model reconstruction. SuffixReplay (Liu et al., 2026b) avoids dense checkpoints by exploiting the attenu-ation of older inputs in the recurrent dynamics. It divides consecutive GDN layers between FA layers into groups and retains input hidden states at each group entry as sparse an-chors . For a group g, replaying recent anchors approximates its state at the hit boundary: 
+
+S(g) 
+
+> L
+
+≈ Replay g
+
+ h(g) 
+
+> p1
+
+, . . . , h (g)
+
+> pk
+
+, p1 < · · · < p k ≤ L. 
+
+(2) Each group receives its own stored inputs, so replay does not execute the intervening FA layers. Its work depends on the number k of replayed positions per group rather than the full prefix length L. When the first group takes token embeddings as input, those inputs can be regenerated from token IDs without storing hidden anchors for that group. 
+
+Reconstruction across models. Cross-model state map-ping assumes that the required source state is available, while SuffixReplay reconstructs state within the model that produced the anchors. These limitations motivate recon-3CrossReplay: Prefix Caching Across Hybrid Language Models 
+
+structing a target cache from the representations retained by the source, even when no recurrent checkpoint exists at the matched boundary. Across heterogeneous models, this requires jointly deciding what to transfer and where to recon-struct, with both target-model task utility and reconstruction efficiency in mind. 
+
+## 3. CrossReplay Design 
+
+CrossReplay turns the cache that a source model retains for a prefix into a target cache for the same boundary, even without a recurrent checkpoint retained there. Its two paths share a source representation and an FA path and differ in how they build the target’s GDN state. Source Replay replays anchors on the source model at a prefix hit, then transfers and maps the reconstructed GDN state. Target Replay transfers the anchors, maps them into the target’s hidden space, and replays them with the target’s weights. 
+
+3.1. Shared Source Representation 
+
+We consider model pairs with aligned token positions, cor-responding FA layers and GDN groups, and matching recurrent-state shapes and convolution layouts. The source keeps FA KV entries, group-entry hidden anchors at selected positions, and token IDs. It keeps no recurrent checkpoint for the boundaries that CrossReplay serves. The first group takes token embeddings, which can be regenerated from token IDs; let G denote the number of remaining group en-tries whose anchors are stored and mapped. This follows the anchor representation of SuffixReplay (Liu et al., 2026b), so anchors kept for same-model reuse can also serve another model. On a hit at boundary L, CrossReplay selects up to k anchor positions P = {0 ≤ p1 < · · · < p r < L }, r ≤ k, per group according to a geometry . Positions are zero-based. With 
+
+tail , P is a contiguous suffix ending at L − 1; reuse requires that the required suffix remain in the retained window. With 
+
+page , the source retains anchors near each page boundary, and P contains the last k available positions before L. Short prefixes use all available anchors when fewer than k exist. Replay preserves their order without computing intervening updates, so the covered span is not the replay count. Both paths use the same P , which isolates reconstruction order at a given (L, k, geometry ). Concrete retention layouts and storage costs are given in Section D.1. 
+
+3.2. Shared FA Path 
+
+Both paths handle the FA cache identically. The source slices and packs the keys and values of the first L positions at each FA layer and transfers them to the target device. For each corresponding layer, separate affine maps convert source keys and values to the target’s representation space. The maps are calibrated offline on paired source and tar-get representations and remain fixed at serving time. The converted keys and values are compatible with the target’s representation and positional encoding at the original token positions and are installed as its FA cache. This path costs O(L) in transfer, computation and installa-tion. For a fixed replay budget, it is the only part of cache reconstruction whose cost grows with the prefix length. Cal-ibration and storage precisions are given in Section D.2. 
+
+3.3. Source Replay Source replay. For each group, the source runs its GDN layers over the selected anchors, starting from zero recur-rent memory matrices and zero convolution buffers. The first group is replayed from the source’s token embeddings. Together, the final memory matrices and convolution buffers form an approximate reconstructed source GDN state at the matched boundary. 
+
+GDN state mapper. The source transfers the reconstructed GDN state for mapping. Each memory matrix S ∈ Rdv ×dk
+
+of each layer and head, with value dimension dv and key dimension dk, is mapped by a two-sided affine transform, 
+
+ˆST = A (SS − μS ) B⊤ + μT , (3) with A ∈ Rdv ×dv , B ∈ Rdk ×dk and mean matrices 
+
+μS , μ T ∈ Rdv ×dk specific to that layer and head. The convolution buffer is converted by a structured affine map. The mapped memory matrices and convolution buffers are installed in the target’s GDN cache. For a fixed model pair, Source Replay transfers a recon-structed GDN state whose size and mapping cost do not depend on k or L. The truncation error of Equation (2) arises in the source’s dynamics and is carried through the mapper. 
+
+3.4. Target Replay Hidden-anchor mapper. Let dS and dT denote the source and target hidden widths. For each of the G mapped group entries, the source gathers the selected anchors HS 
+
+> g
+
+∈
+
+Rr×dS and transfers them. The target applies a rectangular affine map per group entry, 
+
+ˆHT 
+
+> g
+
+= HS 
+
+> g
+
+Wg + bg , Wg ∈ RdS ×dT . (4) The bias bg ∈ RdT is shared across the r rows. 
+
+Target replay. Starting from zero recurrent and convolu-tion states, the target runs the GDN layers of each group over ˆHT 
+
+> g
+
+, and over its own token embeddings for the first group, and installs the resulting state. Target Replay moves G r d S scalar values, and its mapper cost grows with the number r of selected positions, bounded 4CrossReplay: Prefix Caching Across Hybrid Language Models                            
+
+> Table 1. Analytic cost of the GDN branch of each path, from dominant matrix products only; lower compute per direction in bold. Transfer for Target Replay depends on the source width. The shared FA path is excluded. Compute (GFLOPs) GDN transfer (MiB) 4B →9B 9B →4B Target Replay
+> k
+> Source Replay Target Replay Source Replay Target Replay 4B src 9B src Source Replay 16 93.3 170.1 174.3 89.0 0.55 0.88 49.5 64 353.4 680.2 677.5 356.2 2.19 3.50 49.5 256 1393.8 2720.9 2689.9 1424.7 8.75 14.00 49.5
+
+by the budget k. The final state is produced by the target’s own GDN weights, but from inputs that carry the map-ping error through the update of Equation (1). All mappers are obtained offline and fixed at serving time. The GDN state mapper is fitted on full source and target states and then applied to the replayed source state. Hidden-anchor mappers minimize regularized entry-wise squared error, in-dependently for each direction, geometry, budget and group. Calibration protocols, model selection and evaluation isola-tion are detailed in Section D. 
+
+3.5. Cost Model 
+
+Equal cache shapes do not imply equal replay costs: replay executes hidden projections and MLPs whose computation depends on model width. We instantiate the compute and transfer costs for our Qwen3.5 4B/9B pair (Table 2). The formulas below assume a full budget, r = k; for short prefixes with fewer anchors, replace k by the actual count 
+
+r. Compute estimates count the dominant matrix products, with the cost breakdown in Section C. 
+
+Compute. A GDN layer with its MLP costs f (d, m ) = 2d · 16448 + 6 dm floating-point operations (FLOPs) per position, where 16448 sums the output widths of its projec-tions. Replaying k positions through 24 layers costs R(k) = 24 k f (d, m ): R4B (k) ≈ 5.42 k and R9B (k) ≈ 10 .48 k
+
+GFLOPs. The hidden-anchor mapper costs Mtgt (k) ≈
+
+14 k d S dT ≈ 0.147 k GFLOPs in either direction, and the GDN state mapper Msrc ≈ 6.64 GFLOPs regardless of k.Using src for Source Replay and tgt for Target Replay, the paths therefore cost 
+
+Fsrc (k) = RS (k) + Msrc , Ftgt (k) = Mtgt (k) + RT (k).
+
+(5) In both directions the path that replays on the 4B model needs roughly half the operations at every budget we eval-uate (Table 1), because the replay term dominates both mappers. 
+
+Transfer. Target Replay transfers 0.034 k MiB from a 4B source and 0.055 k MiB from a 9B source; Source Replay transfers 49.5 MiB. The anchors are the smaller object up                          
+
+> Table 2. Qwen3.5 parameters used in this paper. The cache state has the same shape in both models; the hidden and MLP widths differ. 4B 9B Hidden width d2560 4096 MLP width m9216 12288 GDN / FA layers 24 / 8 24 / 8 GDN groups (mapped entries) 8 (7) 8 (7) Memory matrices per GDN layer 32 ×128 ×128
+> Convolution buffer per GDN layer 8192 ×4
+> FA KV heads ×head width 4×256
+
+to k∗ ≈ 1448 for 4B →9B and k∗ ≈ 905 for 9B →4B, beyond the budgets we evaluate. For 4B →9B, the lower compute (Source Replay) and the smaller transfer (Target Replay) thus point to different paths, while for 9B →4B Target Replay has both. 
+
+Latency. The time until the target cache is ready decom-poses as 
+
+Tp(L, k ) ≈ TFA (L) + TGDN ,p (k), p ∈ { src , tgt }, (6) where the first term is shared. A longer prefix thus makes either path more attractive relative to recomputing the prefill and dilutes the relative difference between the paths. This model counts matrix products only and ignores fixed per-call overheads, so it predicts which path is cheaper but not by how much (Section 4.5), and it says nothing about task quality (Section 4.2). 
+
+## 4. Evaluation 
+
+We evaluate the task utility of both paths (Section 4.2), their speedup over target prefill (Section 4.3), and how the two measurements bear on path choice (Sections 4.4 and 4.5). 
+
+4.1. Setup Models. We transfer between Qwen3.5-4B and Qwen3.5-9B (Qwen Team, 2026a;b) in both directions, 4B →9B and 9B →4B. Both models stack eight repetitions of three GDN layers followed by one FA layer. Their hidden and MLP widths differ, but their cache states have the same shape (Table 2). Across the eight FA layers, the BF16 KV cache occupies 32 KiB per token. The GDN state across all 24 layers occupies 49.5 MiB: 48 MiB of FP32 memory matrices and 1.5 MiB of BF16 convolution buffers (Section C). 
+
+Paths and tasks. We run Source Replay and Target Replay with budgets k ∈ { 16 , 64 , 256 } and both geome-tries, using one numerical implementation (Sections D.1 and D.2). Quality is measured on seven long-context tasks: variable tracking (VT; 8K–64K tokens), common-word extraction (CWE), needle retrieval (NIAH) and question answering (QA1), each at 8K and 16K, in the style of 5CrossReplay: Prefix Caching Across Hybrid Language Models 
+
+RULER (Hsieh et al., 2024); and NarrativeQA (Koˇ ciský et al., 2018) (16K–64K), HotpotQA (Yang et al., 2018) (16K) and GovReport (Huang et al., 2021) (32K) in the style of LongBench (Bai et al., 2024). This gives 15 task–length combinations per direction with 200 records each. These are frozen local RULER-style JSONL tasks and LongBench-format snapshots, identified by file hashes in the run config-uration. We score VT, CWE and NIAH by case-insensitive reference-string recall, and QA1 by any-reference string matching. NarrativeQA and HotpotQA use normalized to-ken F1, taking the maximum over references; GovReport uses ROUGE-L F-measure. The frozen scorer includes a whitespace-token LCS fallback if the rouge scorer fails. 
+
+Quality protocol. For each record, CrossReplay builds the target cache from the source’s cache of the prefix, and the target generates freely from it. Full denotes the target model after its own prefill of the same input. We report 
+
+utility , the mean task score of a method as a percentage of the mean score of Full. The grid has 2 × 15 × 2 × 3 = 180 
+
+paired conditions, 360 method cells and 72,000 generations. We compare the paths using the paired score difference ∆,computed as the Target Replay task score minus the Source Replay task score on each input. The 95% bootstrap interval is clustered by input (10,000 resamples) and uncorrected for multiple comparisons. Both models share one GPU, with batch size 1. 
+
+Efficiency protocol. We measure cache-ready latency : the time from a cache hit until the target’s FA and GDN caches are installed. It covers extraction, packing, GPU-to-GPU transfer, mapping, replay and installation, and excludes the source’s original prefill, model loading and tokenization. Source and target run on separate GPUs; we report medians over 50 timed repetitions after 10 warm-up runs. Timing covers 48 conditions on synthetic prefixes (2 directions, 4 lengths, 3 budgets, 2 geometries), whose FA entries and anchors are random tensors of the right shape, and 240 conditions on real VT inputs (five per length). The baseline is target prefill : a forward pass of the target model from an empty cache until its KV and GDN state is ready (5 warm-up and 10 timed repetitions), measured for the synthetic prefixes only. Efficiency runs use pairs of NVIDIA H100 80GB HBM3 GPUs with NVLink and peer-to-peer access enabled, one model per GPU (TP=1). The recorded stack is Python 3.11.15, PyTorch 2.9.1+cu129, Transformers 5.16.1, Triton 3.5.1 and flash-linear-attention 0.5.2, with NVIDIA driver 590.48.01. 
+
+Scope. Quality and latency come from different deploy-ments and inputs. We join them by (direction, nominal L,geometry, k), so the 180 quality conditions map onto 48 timing conditions, and a latency ratio does not describe the inputs behind a quality score (Section D). 
+
+4.2. Task Utility of the Two Paths Both paths have settings close to Full. For 4B →9B, Source Replay yields 93.10–105.38% of Full over the 90 conditions (median 99.80%) and reaches at least 95% in 79 of them; Target Replay yields 83.63–106.04% (median 98.75%) and reaches 95% in 63. For 9B →4B the two paths are closer to each other and further from Full: Source Replay spans 78.05–116.16% (median 94.49%) and Target Replay 78.70–119.78% (median 94.50%), and each reaches 90% in 78 of 90 conditions. Utility above 100% means that the task score exceeded that of Full, not that the reconstructed state is more exact; the largest values occur on VT at 64K for 9B →4B, where Full itself scores 0.829. Neither path is lossless across tasks: Table 3 includes conditions that lose more than 10% of Full. 
+
+The better path depends on direction and task. Table 4 summarizes the paired comparison; Figure 3 in Section A shows every condition. For 4B →9B, Target Replay is never higher: Source Replay is higher in 27 conditions and the interval includes zero in 63. The 27 concentrate in CWE (9 of 12 conditions), QA1 (6 of 12), VT (5 of 24) and NIAH (4 of 12). For 9B →4B the outcome is split: Target Replay is higher in 23 conditions, Source Replay in 14, and 53 include zero. Here the task decides. Target Replay is higher in 18 of 24 VT conditions, Source Replay in 7 of 12 QA1 conditions, and CWE is divided (Source Replay 6, Target Replay 4). With a 16K prefix, tail geometry and 
+
+k = 64 , Target Replay reaches 100.70% on VT against 78.05% for Source Replay, while on QA1 Source Replay reaches 98.22% against 89.94% for Target Replay (Table 3). The two paths cannot be ranked by a single quality order. 
+
+A larger budget does not guarantee higher quality. Each path has 60 series over k (one per direction, task, length and geometry). Utility is non-decreasing from k = 16 to 
+
+64 to 256 in 26 of the 60 series for Source Replay and in 34 for Target Replay, and it is lower at k = 256 than at k = 16 in 19 and 11 series respectively. The budget can also reverse the preference. On CWE at 16K with tail geometry for 9B →4B, Target Replay leads at k = 16 
+
+(93.96% against 88.27%) and Source Replay leads at k = 64 
+
+(97.13% against 93.30%) and k = 256 (98.39% against 94.21%). On VT in the same setting, Source Replay drops from 94.16% at k = 16 to 78.05% at k = 64 . For 4B →9B, the number of conditions in which Source Replay is higher falls from 12 at k = 16 to 6 at k = 256 as Target Replay recovers on VT, but the gap on QA1 remains. Geometry interacts with these effects without a uniform direction. We therefore do not set one quality threshold or one budget for all tasks. 6CrossReplay: Prefix Caching Across Hybrid Language Models                                                                                                                                                                                   
+
+> Table 3. Representative conditions. Utility is the mean task score as a percentage of Full. ∆is the paired difference in score points (0–100 scale) with its 95% interval; the last column names the higher-scoring path when the interval excludes zero (“n.s.” otherwise, which does not imply equivalence). Latency is the median on the synthetic prefix with the same direction, L, geometry and k. Bold marks the higher utility and the lower latency. Utility (% Full) Cache-ready (ms) Direction Task / L/ geometry k
+> Source Replay Target Replay ∆[95% CI] Source Replay Target Replay Quality 4B →9B QA1 / 16K / tail 16 95.91 83.63 −10 .5[−15 .5,−5.5]14.20 16.27 Source Replay 4B →9B QA1 / 16K / tail 64 95.32 85.96 −8.0[−12 .0,−4.0]15.41 16.69 Source Replay 4B →9B QA1 / 16K / tail 256 95.91 88.30 −6.5[−10 .5,−3.0]16.80 19.15 Source Replay 4B →9B CWE / 16K / tail 64 99.90 95.85 −4.0[−7.0,−1.6]15.41 16.69 Source Replay 4B →9B VT / 64K / tail 64 99.90 99.30 −0.6[−1.7,+0 .1]34.41 35.67 n.s. 9B →4B VT / 16K / tail 16 94.16 99.70 +5 .5[+2 .0,+9 .0]15.57 14.82 Target Replay 9B →4B VT / 16K / tail 64 78.05 100.70 +22 .5[+17 .0,+28 .5]16.85 15.42 Target Replay 9B →4B VT / 32K / page 64 88.47 103.74 +14 .7[+10 .0,+19 .8]23.16 21.78 Target Replay 9B →4B QA1 / 16K / tail 64 98.22 89.94 −7.0[−12 .0,−2.5]16.85 15.42 Source Replay 9B →4B QA1 / 16K / tail 256 99.41 92.90 −5.5[−9.5,−2.0]18.71 17.38 Source Replay 9B →4B CWE / 16K / tail 16 88.27 93.96 +5 .7[+1 .7,+9 .9]15.57 14.82 Target Replay 9B →4B CWE / 16K / tail 64 97.13 93.30 −3.8[−6.3,−1.3]16.85 15.42 Source Replay 9B →4B NarrativeQA / 32K / tail 64 89.29 93.89 +1 .3[−0.6,+3 .2]23.13 21.72 n.s.
+> Table 4. Outcome of the paired comparison over the 180 conditions (30 per row). A path is counted as higher when the 95% interval of ∆excludes zero. Direction k
+> Target Replay Source Replay Incl. zero 4B →9B 16 012 18 4B →9B 64 0921 4B →9B 256 0624 all budgets 027 63 9B →4B 16 8517 9B →4B 64 9516 9B →4B 256 6420 all budgets 23 14 53
+
+4.3. Speedup over Target Prefill 
+
+With the source cache available (Table 5), the target cache for a 64K-token prefix is ready in 33.19–35.77 ms with Source Replay for 4B →9B, against 3241.0 ms of 9B prefill (90.61–97.64 ×), and in 33.93–36.44 ms with Target Replay for 9B →4B, against 2461.7 ms of 4B prefill (67.56–72.55 ×). At 8K the ratios are 21.88–27.15 × and 14.72–17.93 ×. The ratio grows with L because prefill time grows faster than the shared FA path: from 8K to 64K the 9B prefill grows 10.9 × and Source Replay at k = 16 grows 3.0 ×. Raising the budget from 16 to 256 adds about 2.5 ms to the faster path at every length. On the real VT inputs, cache-ready latency of the faster path stays within 0.7 ms of the synthetic value (Section B), but no prefill baseline was measured for them, and we do not extrapolate a speedup. All ratios concern cache-ready computation when the source cache can be reused, not end-to-end request latency or generation throughput. 
+
+4.4. Choosing a Path Direction sets the cost preference. Replaying on the smaller model is faster in every timed condition: Source Replay for 4B →9B and Target Replay for 9B →4B, in all 48 synthetic and all 240 real-input conditions. This agrees with Equation (5). The gap is modest. For 4B →9B, Source Replay is faster by 1.17–2.36 ms (3.5–15.0%); for 9B →4B, Target Replay is faster by 0.70–1.42 ms (2.0–9.1%). The relative gap narrows with L, as Equation (6) predicts: for 4B →9B at k = 256 the difference stays at 2.22–2.36 ms from 8K to 64K, while its share of the latency falls from 14.1% to 6.2%. 
+
+Task utility decides whether to follow it. For 4B →9B the two criteria agree: Source Replay is faster everywhere and is the higher-quality path in every condition whose interval excludes zero, which makes it the default candidate in this di-rection. For 9B →4B they can disagree. Quality agrees with the latency preference for Target Replay in 23 conditions and contradicts it in 14, where Source Replay has the higher score and Target Replay saves 0.7–1.4 ms. Figure 2 shows both cases: at 16K, tail and k = 64 , the 9B →4B cache is ready in 15.42 ms (Target Replay) or 16.85 ms (Source Replay) whatever the task, while the utility order on VT is the reverse of that on QA1. A rule based on model direction alone therefore fits the latency data but not every task; it is an observation on this grid and has not been validated as a selection policy on held-out tasks. 
+
+4.5. Where the Time Goes The shared FA path dominates long prefixes. At 64K, packing, transfer and mapping with installation of the FA 7CrossReplay: Prefix Caching Across Hybrid Language Models 
+
+Table 5. Cache-ready latency (ms, median over both geometries) on synthetic prefixes against target prefill. The faster path is bold; the speedup is target prefill divided by the cache-ready latency of that path. Target k = 16 k = 64 k = 256 
+
+Direction L prefill Source Replay Target Replay Speedup Source Replay Target Replay Speedup Source Replay Target Replay Speedup 4B →9B 8K 296.6 10.93 12.85 27.15 × 12.12 13.52 24.46 × 13.55 15.77 21.88 ×
+
+16K 624.7 14.21 16.27 43.96 × 15.41 16.70 40.53 × 16.81 19.17 37.15 ×
+
+32K 1339.8 20.59 22.51 65.06 × 21.80 22.96 61.47 × 23.14 25.43 57.90 ×
+
+64K 3241.0 33.19 35.24 97.64 × 34.41 35.67 94.18 × 35.77 38.13 90.61 ×
+
+9B →4B 8K 207.3 12.27 11.56 17.93 × 13.50 12.27 16.89 × 15.43 14.08 14.72 ×
+
+16K 431.3 15.59 14.86 29.03 × 16.84 15.42 27.98 × 18.72 17.39 24.80 ×
+
+32K 959.9 21.95 21.21 45.26 × 23.15 21.75 44.13 × 25.03 23.74 40.44 ×
+
+64K 2461.7 34.63 33.93 72.55 × 35.88 34.46 71.44 × 37.75 36.44 67.56 ×14 16 18 20            
+
+> Cache-ready latency (ms)
+> 85 90 95 100
+> Utility (% of Full)  16 64 256 16 64 256
+> 4B→9B, QA1, 16K, tail
+> 16 18
+> Cache-ready latency (ms)
+> 80 85 90 95 100
+> 16 64 256 16 64 256
+> 9B→4B, VT, 16K, tail
+> 16 18
+> Cache-ready latency (ms)
+> 80 85 90 95 100
+> 16 64 256 16 64 256
+> 9B→4B, QA1, 16K, tail
+> 16 18
+> Cache-ready latency (ms)
+> 87.5 90.0 92.5 95.0 97.5 100.0
+> 16 64 256 16 64 256
+> 9B→4B, CWE, 16K, tail
+> Source Replay Target Replay
+
+Figure 2. Utility against cache-ready latency at 16K with tail geometry; labels give k. For 4B →9B on QA1, Source Replay is faster and higher in utility. For 9B →4B, Target Replay is always faster; it is higher in utility on VT, lower on QA1, and on CWE the order changes with the budget. 
+
+Table 6. Stage times (ms) of the GDN branch on synthetic prefixes (event timing in five diagnostic runs per condition; median over lengths and geometries). GDN is the whole branch. Stage medians do not sum to the cache-ready latency. Source Replay Target Replay Direction k Replay Map GDN Replay Map GDN 4B →9B 16 5.81 0.42 7.09 7.95 0.48 9.21 64 7.10 0.42 8.77 8.46 0.45 10.25 256 8.47 0.42 10.15 10.30 1.03 12.29 9B →4B 16 7.18 0.43 8.49 6.60 0.39 7.88 64 8.50 0.43 10.17 7.12 0.51 8.88 256 10.37 0.43 12.04 8.49 1.07 10.53 
+
+cache take about 3.5, 6.1 and 16.6 ms in both directions, against 0.5, 0.8 and 2.5 ms at 8K (Section B). These stages are identical for the two paths, which is why the path gap shrinks relative to the total as L grows. 
+
+Replay location explains the path gap. Table 6 breaks down the GDN branch. Replay is its largest stage (5.81– 10.37 ms). At the same budget and on the same side, replay on the 9B model takes 1.19–1.24 × as long as on the 4B model, and the whole-branch difference between the paths (0.61–2.14 ms) matches the path gap of Section 4.4. The GDN state mapper costs 0.42–0.43 ms at every budget; the hidden-anchor mapper costs 0.39–0.51 ms up to k = 64 and 1.03–1.07 ms at k = 256 , consistent with a fixed-size and a budget-proportional input. Transferring the reconstructed GDN state takes about 0.2 ms against less than 0.1 ms for the anchors, so the transfer volume does not decide the comparison on a GPU-to-GPU link. 
+
+The cost model gives the sign, not the size. Equation (5) predicts that replay on the 9B model costs 1.93 × the op-erations of the 4B model and that replay grows linearly in k. Measured replay grows by only 1.29–1.46 × when the budget grows 16 ×, so at these budgets fixed per-call overhead outweighs the matrix products. The model identi-fies the cheaper path but overstates the difference. Budgets were timed in separate executions, so trends across k are descriptive. 
+
+## 5. Related Work 
+
+Prefix caching within one model. Serving engines reuse the KV cache of a shared prefix (Kwon et al., 2023; Zheng et al., 2024; Gim et al., 2024; Gao et al., 2024) and fuse, 8CrossReplay: Prefix Caching Across Hybrid Language Models 
+
+compress or stream it (Yao et al., 2025; Liu et al., 2024; DeepSeek-AI, 2026), always for the model that produced it. 
+
+Prefix caching for hybrid models. Marconi (Pan et al., 2025) decides which recurrent checkpoints to admit and evict. Later systems refine checkpoint placement and index-ing (Shirokikh & Nikolenko, 2026; Zhang & SGLang Team, 2026), tier checkpoints across memory and storage (Pan et al., 2026), or shrink them (Yu et al., 2026; Anonymous, 2026). Others reconstruct state from cached inputs: Re-playSSM (Liou et al., 2026) combines a checkpoint with a buffer of recent inputs, and SuffixReplay (Liu et al., 2026b) replays a bounded suffix of sparse anchors without a check-point. CrossReplay adopts the anchors and group-level replay of SuffixReplay and extends them across models, where the state or the replay inputs must also be translated and the replay can run on either model. 
+
+Cross-model cache transfer. For attention-only models, a source KV cache can be reused by a fine-tuned sibling with selective recomputation (Liu et al., 2026a), fused into the target’s cache by a learned projector (Fu et al., 2026), or translated between different models by fitted or learned maps (Heo et al., 2026; Li et al., 2026; Lee et al., 2026; Castin et al., 2026; Yun et al., 2026; Qu et al., 2026), with recomputation of positions that transfer poorly (Sarkar et al., 2026); MapFlow reuses attention maps instead (Jin et al., 2026), and related work communicates activations or se-lected KV between agents (Ramesh & Li, 2025; Shi et al., 2026). These methods concern token-indexed state. For hy-brid models, LatentPort (Villani, 2026) transfers translated KV with recurrent and convolution state from Qwen3.5-4B to 9B without target prefix replay, CacheBridge (Qu et al., 2026, Appendix C) maps memory matrices and lets the tar-get replay a short token suffix, and HST (Cai et al., 2026) hands structured recurrent maps to a larger Qwen3.5 model. All three start from the source’s recurrent state at the hand-off boundary. CrossReplay targets boundaries where that state was never stored, treats the choice between mapping a state and mapping replay inputs as a design dimension, and evaluates both transfer directions. Our affine mappers rest on the premise, supported by work on model stitching and representational conver-gence (Bansal et al., 2021; Huh et al., 2024; Chen et al., 2025), that linear maps can connect independently trained models. 
+
+## 6. Limitations and Conclusion 
+
+Limitations. Our evaluation covers only one pair of GDN-based hybrid models, Qwen3.5-4B and Qwen3.5-9B. Gen-eralization to other model pairs and recurrent architectures remains to be evaluated. We also have not conducted sys-tematic experiments under concurrent serving workloads. Further evaluation is needed to assess how resource con-tention, request scheduling, and cache management affect latency and throughput when multiple requests share the system. 
+
+Conclusion. CrossReplay enables prefix reuse across hy-brid language models even when no recurrent checkpoint is stored at the matched boundary. Its two replay paths re-construct the missing state on either the source or the target model, enabling reuse without full target prefill. Across seven long-context tasks on Qwen3.5 4B ↔9B, median util-ity relative to full target prefill ranges from 94.5% to 99.8% across paths and transfer directions, while cache-ready mea-surements on synthetic 64K-token prefixes show speedups of 68–98 × with source caches available. Replaying on the smaller model is faster in the tested settings, but the higher-utility path depends on the switching direction and task. These differences motivate jointly choosing what to trans-fer and where to reconstruct the missing state to balance efficiency and task utility. 
+
+## Impact Statement 
+
+This paper presents work whose goal is to reduce the com-putation that multi-model language-model systems spend on reprocessing shared context. Lower serving cost and en-ergy use are the intended consequences. Transferring cache state between models also moves information derived from a prompt across model boundaries, so a deployment should apply the same isolation and access rules to transferred caches as to the prompts they were computed from. Be-cause a transferred cache is an approximation, it can change model outputs relative to a full prefill; our evaluation quanti-fies this effect on the tasks we tested, and applications with strict accuracy requirements should verify it on their own workloads. We do not see further societal consequences that need to be highlighted here. 
+
+## References 
+
+Anonymous. HiServe: Low-Rank Prefix Caching for Hybrid LLMs, 2026. Under review at ICLR 2027. Bai, Y., Lv, X., Zhang, J., Lyu, H., Tang, J., Huang, Z., Du, Z., Liu, X., Zeng, A., Hou, L., Dong, Y., Tang, J., and Li, J. LongBench: A Bilingual, Multitask Benchmark for Long Context Understanding. In Proceedings of the 62nd Annual Meeting of the Association for Computational Linguistics (Volume 1: Long Papers) , pp. 3119–3137. Association for Computational Linguistics, 2024. doi: 10.18653/v1/2024.acl-long.172. Bansal, Y., Nakkiran, P., and Barak, B. Revisiting Model Stitching to Compare Neural Representations. 9CrossReplay: Prefix Caching Across Hybrid Language Models 
+
+In Advances in Neural Information Processing Systems (NeurIPS) , 2021. Cai, J., Zhang, T., Liang, S., Dai, Y., and Zeng, Z. Beyond K/V Caches: Cross-Model State Handoff in Hybrid Linear-Attention LLMs. arXiv preprint arXiv:2611.08133 , 2026. Castin, V., Sakamoto, K., Filippova, A., Monteiro, J., Cuturi, M., and Ablin, P. KV-Lingo: Learning KV-Cache Trans-lators with Distillation. arXiv preprint arXiv:2609.32610 ,2026. Chen, A., Merullo, J., Stolfo, A., and Pavlick, E. Trans-ferring Linear Features Across Language Models With Model Stitching. In The Thirty-ninth Annual Con-ference on Neural Information Processing Systems ,2025. URL https://openreview.net/forum? id=Qvvy0X63Fv .Dao, T. and Gu, A. Transformers are SSMs: General-ized Models and Efficient Algorithms Through Struc-tured State Space Duality. In Proceedings of the 41st International Conference on Machine Learning , volume 235 of Proceedings of Machine Learning Research , pp. 10041–10071. PMLR, 2024. De, S., Smith, S. L., Fernando, A., Botev, A., Muraru, G., Gu, A., Haroun, R., Berrada, L., Chen, Y., Srinivasan, S., Desjardins, G., Doucet, A., Budden, D., Teh, Y. W., Pascanu, R., de Freitas, N., and Gulcehre, C. Griffin: Mixing Gated Linear Recurrences with Local Attention for Efficient Language Models. CoRR , abs/2402.19427, 2024. doi: 10.48550/arXiv.2402.19427. DeepSeek-AI. DeepSeek-V4.1-Flash: Pushing the Lim-its of KV Cache Compression. arXiv preprint arXiv:2609.19969 , 2026. Fu, T., Min, Z., Zhang, H., Yan, J., Dai, G., Ouyang, W., and Wang, Y. Cache-to-Cache: Direct Semantic Communica-tion Between Large Language Models. In International Conference on Learning Representations , 2026. URL 
+
+https://arxiv.org/abs/2510.03215 .Gao, B., He, Z., Sharma, P., Kang, Q., Jevdjic, D., Deng, J., Yang, X., Yu, Z., and Zuo, P. Cost-Efficient Large Language Model Serving for Multi-turn Conversations with CachedAttention. arXiv preprint arXiv:2403.19708 ,2024. Gim, I., Chen, G., Lee, S.-s., Sarda, N., Khandelwal, A., and Zhong, L. Prompt Cache: Modular Attention Reuse for Low-Latency Inference. In Proceedings of Machine Learning and Systems (MLSys) , 2024. Gu, A. and Dao, T. Mamba: Linear-Time Sequence Model-ing with Selective State Spaces. In First Conference on Language Modeling , 2024. Heo, T., Shafipour, R., Zhao, R., Golub, M., Kamani, M. M., Borkar, R., Chandran, M. T., Zardoshti, P., and Rouhani, B. D. Cross-Model KV Cache Transfer in LLM Families: A Closed-Form Linear Mapping for Prefill Reuse. arXiv preprint arXiv:2608.03893 , 2026. Hong, S., Zhuge, M., Chen, J., Zheng, X., Cheng, Y., Wang, J., Zhang, C., Wang, Z., Yau, S. K. S., Lin, Z., Zhou, L., Ran, C., Xiao, L., Wu, C., and Schmidhuber, J. MetaGPT: Meta Programming for A Multi-Agent Collab-orative Framework. In The Twelfth International Confer-ence on Learning Representations , 2024. URL https: //openreview.net/forum?id=VtmBAGCN7o .Hsieh, C.-P., Sun, S., Kriman, S., Acharya, S., Rekesh, D., Jia, F., and Ginsburg, B. RULER: What’s the Real Context Size of Your Long-Context Language Models? In First Conference on Language Modeling , 2024. Huang, L., Cao, S., Parulian, N., Ji, H., and Wang, L. Efficient Attentions for Long Document Summariza-tion. In Proceedings of the 2021 Conference of the North American Chapter of the Association for Com-putational Linguistics: Human Language Technologies ,2021. URL https://aclanthology.org/2021. naacl-main.112/ .Huh, M., Cheung, B., Wang, T., and Isola, P. The Platonic Representation Hypothesis. In International Conference on Machine Learning (ICML) , 2024. Jin, Z., Luo, Y., Cui, B., and Miao, X. Accelerating Cross-Model LLM Inference via Attention Map Reuse. arXiv preprint arXiv:2610.14688 , 2026. To appear at SIGMOD 2027. Katharopoulos, A., Vyas, A., Pappas, N., and Fleuret, F. Transformers are RNNs: Fast Autoregressive Transform-ers with Linear Attention. In Proceedings of the 37th International Conference on Machine Learning , volume 119 of Proceedings of Machine Learning Research , pp. 5156–5165. PMLR, 2020. Kimi Team. Kimi Linear: An Expressive, Efficient At-tention Architecture. arXiv preprint arXiv:2510.26692 ,2025. Koˇ ciský, T., Schwarz, J., Blunsom, P., Dyer, C., Hermann, K. M., Melis, G., and Grefenstette, E. The NarrativeQA Reading Comprehension Challenge. Transactions of the Association for Computational Linguistics , 6:317–328, 2018. doi: 10.1162/tacl_a_00023. Kwon, W., Li, Z., Zhuang, S., Sheng, Y., Zheng, L., Yu, C. H., Gonzalez, J., Zhang, H., and Stoica, I. Efficient 10 CrossReplay: Prefix Caching Across Hybrid Language Models 
+
+Memory Management for Large Language Model Serv-ing with PagedAttention. In Proceedings of the 29th Sym-posium on Operating Systems Principles , pp. 611–626. ACM, 2023. doi: 10.1145/3600006.3613165. Lee, J.-w., Song, M., Oh, J., Han, S., Jang, G., Park, S., and Lim, S. KV Cache Translation across Het-erogeneous Large Language Models. arXiv preprint arXiv:2607.28979 , 2026. Li, A., Gong, B., Yang, B., Shan, B., Liu, C., Zhu, C., Zhang, C., Guo, C., Chen, D., Li, D., et al. MiniMax-01: Scaling Foundation Models with Lightning Attention. 
+
+arXiv preprint arXiv:2501.08313 , 2025. Li, Y., Jiang, D., Zhao, Y., and Li, B. A Universal Context-Reuse Layer for Cross-Model KV Sharing. arXiv preprint arXiv:2608.30963 , 2026. Liao, M., Smieszek, A., and Ge, Y. Selective and Hybrid-State Communication for Latent Multi-Agent Systems. 
+
+arXiv preprint arXiv:2610.37779 , 2026. Accepted at the NeurIPS 2026 Workshop on Resource-Aware Agentic AI. Lieber, O., Lenz, B., Bata, H., Cohen, G., Osin, J., Dalmedi-gos, I., Safahi, E., Meirom, S., Belinkov, Y., Shalev-Shwartz, S., et al. Jamba: A Hybrid Transformer-Mamba Language Model. arXiv preprint arXiv:2403.19887 ,2024. Liou, Z.-W., Nover, H., Naik, A., Skliar, A., Shovkun, I., Shahaf, I., and Dao, T. ReplaySSM: Cache SSM Inputs, Not State. arXiv preprint arXiv:2610.13778 , 2026. Liu, Y., Li, H., Cheng, Y., Ray, S., Huang, Y., Zhang, Q., Du, K., Yao, J., Lu, S., Ananthanarayanan, G., Maire, M., Hoffmann, H., Holtzman, A., and Jiang, J. CacheGen: KV Cache Compression and Streaming for Fast Large Language Model Serving. In ACM SIGCOMM , 2024. Liu, Y., Huang, Y., Yao, J., Feng, S., Gu, Z., Du, K., Li, H., Cheng, Y., Jiang, J., Lu, S., Musuvathi, M., and Choukse, E. DroidSpeak: KV Cache Sharing for Cross-LLM Com-munication and Multi-LLM Serving. In USENIX Sympo-sium on Networked Systems Design and Implementation (NSDI) , 2026a. arXiv:2411.02820. Liu, Y., Qi, R., Wu, X., Jin, Y., Chen, J., Liu, P., Huang, Y., Shao, J., and Li, X. Just Let Linear States Forget the Distant Past: Prefix Caching via Suffix Replay for Hybrid LLMs. arXiv preprint arXiv:2609.33477 , 2026b. Pan, R., Wang, Z., Jia, Z., Karakus, C., Zancato, L., Dao, T., Wang, Y., and Netravali, R. Marconi: Prefix Caching for the Era of Hybrid LLMs. In Proceedings of Machine Learning and Systems , 2025. URL https://arxiv. org/abs/2411.19379 .Pan, Z., Wang, L., Qiang, X., Zhou, Y., Chen, C., Hu, Z., Guan, Y., and Ding, Y. HiState: Hierarchical Prefix Cache Management for Hybrid LLM Serving in Agentic Workloads. arXiv preprint arXiv:2610.41508 , 2026. Qu, X., Lu, S., Chen, Z., Wang, S., and Lin, T. Cache-Bridge: Efficient Cross-Model KV Transfer for Multi-Model LLM Serving. arXiv preprint arXiv:2609.00891 ,2026. Qwen Team. Qwen3.5: Towards Native Multimodal Agents. https://qwen.ai/blog?id=qwen3.5 ,February 2026a. Qwen Team. Qwen3.5-4B and Qwen3.5-9B: Official Model Cards, 2026b. URL https://huggingface.co/ Qwen/Qwen3.5-4B . 9B model card: https:// huggingface.co/Qwen/Qwen3.5-9B . Accessed October 16, 2026. Ramesh, V. and Li, K. Communicating Activations Between Language Model Agents. In Proceed-ings of the 42nd International Conference on Ma-chine Learning , volume 267 of Proceedings of Ma-chine Learning Research , pp. 51094–51116. PMLR, 2025. URL https://proceedings.mlr.press/ v267/ramesh25a.html .Ren, L., Liu, Y., Lu, Y., Shen, Y., Liang, C., and Chen, W. Samba: Simple Hybrid State Space Models for Efficient Unlimited Context Language Modeling. In International Conference on Learning Representations , 2025. Sarkar, S., Mitra, S., Huang, S., Kundu, S., and Beerel, P. A. RaReCache: Bridging the Gap in Cross-Model KV Cache Reuse via Rank disagreement-based Selective Recomputation. arXiv preprint arXiv:2610.11358 , 2026. Shi, X., Chiesa, M., Jr., G. Q. M., and Kostic, D. KVComm: Enabling Efficient LLM Communication through Selec-tive KV Sharing. In The Fourteenth International Confer-ence on Learning Representations , 2026. URL https: //openreview.net/forum?id=F7rUng23nw .Shirokikh, M. and Nikolenko, S. Sparse Prefix Caching for Hybrid and Recurrent LLM Serving. arXiv preprint arXiv:2605.05219 , 2026. Vaswani, A., Shazeer, N., Parmar, N., Uszkoreit, J., Jones, L., Gomez, A. N., Kaiser, L., and Polosukhin, I. Attention is All you Need. In Advances in Neural Information Processing Systems , volume 30, pp. 5998–6008, 2017. Villani, S. P. LatentPort: Beyond KV Cache – Cross-Model Transfer of Recurrent Memory in Hybrid Language Mod-els. arXiv preprint arXiv:2609.25053 , 2026. 11 CrossReplay: Prefix Caching Across Hybrid Language Models 
+
+Wang, J., Wang, J., Athiwaratkun, B., Zhang, C., and Zou, J. Mixture-of-Agents Enhances Large Language Model Capabilities. arXiv preprint arXiv:2406.04692 , 2024. Wu, Q., Bansal, G., Zhang, J., Wu, Y., Zhang, S., Zhu, E., Li, B., Jiang, L., Zhang, X., and Wang, C. AutoGen: En-abling Next-Gen LLM Applications via Multi-Agent Con-versation Framework. arXiv preprint arXiv:2308.08155 ,2023. Yang, S., Wang, B., Shen, Y., Panda, R., and Kim, Y. Gated Linear Attention Transformers with Hardware-Efficient Training. In Proceedings of the 41st International Confer-ence on Machine Learning , volume 235 of Proceedings of Machine Learning Research , pp. 56501–56523. PMLR, 2024a. Yang, S., Wang, B., Zhang, Y., Shen, Y., and Kim, Y. Par-allelizing Linear Transformers with the Delta Rule over Sequence Length. In Advances in Neural Information Pro-cessing Systems , volume 37, pp. 115491–115522, 2024b. Yang, S., Kautz, J., and Hatamizadeh, A. Gated Delta Networks: Improving Mamba2 with Delta Rule. In Inter-national Conference on Learning Representations , 2025. Yang, Z., Qi, P., Zhang, S., Bengio, Y., Cohen, W. W., Salakhutdinov, R., and Manning, C. D. HotpotQA: A Dataset for Diverse, Explainable Multi-hop Question An-swering. arXiv preprint arXiv:1809.09600 , 2018. Yao, J., Li, H., Liu, Y., Ray, S., Cheng, Y., Zhang, Q., Du, K., Lu, S., and Jiang, J. CacheBlend: Fast Large Language Model Serving for RAG with Cached Knowledge Fusion. In European Conference on Computer Systems (EuroSys) ,2025. Yu, Y., Sun, P., Tan, J., Zhang, T., Xie, Y., Cai, X., and Liu, Y. DASC: Decay-Aware State Compression for Hybrid Linear-Attention Serving. arXiv preprint arXiv:2608.30386 , 2026. Yun, V.-D., Lim, W., Yoo, H., Yoo, S., Annavaram, M., and Karimireddy, S. P. Prefill-Free Cross-Family KV Cache Transfer for Heterogeneous Multi-Agent LLMs. arXiv preprint arXiv:2609.32259 , 2026. Zhang, Y. and SGLang Team. Unified Radix Cache in SGLang: One Tree for Hybrid Model Pre-fix Caching. https://www.sglang.io/blog/ unified-radix-cache , 2026. Zheng, L., Yin, L., Xie, Z., Sun, C., Huang, J., Yu, C. H., Cao, S., Kozyrakis, C., Stoica, I., Gonzalez, J. E., Barrett, C., and Sheng, Y. SGLang: Efficient Execution of Struc-tured Language Model Programs. In Advances in Neural Information Processing Systems (NeurIPS) , 2024. Zou, J., Qiu, R., Li, G., Yang, X., Tieu, K., Lu, P., Shen, K., Tong, H., Choi, Y., He, J., Zou, J., Wang, M., and Yang, L. Latent Collaboration in Multi-Agent Systems. In Proceedings of the 43rd International Conference on Machine Learning , volume 306 of Proceedings of Ma-chine Learning Research , pp. 168813–168847. PMLR, 2026. URL https://proceedings.mlr.press/ v306/zou26k.html .12 CrossReplay: Prefix Caching Across Hybrid Language Models 
+
+## A. Complete Quality Results 
+
+Table 7 lists all 180 paired conditions of Section 4.2. Scores are mean task scores on a 0–100 scale. For NarrativeQA the 200 records contain 182 unique inputs; the paired difference weights unique inputs equally and can therefore differ slightly from the difference of the two mean scores. Figure 3 gives an overview of the paired differences. tail                                                                                 
+
+> k=16 tail
+> k=64 tail
+> k=256 page
+> k=16 page
+> k=64 page
+> k=256 VT 8K VT 16K VT 32K VT 64K CWE 8K CWE 16K NIAH 8K NIAH 16K QA1 8K QA1 16K HotpotQA 16K NarrativeQA 16K NarrativeQA 32K NarrativeQA 64K GovReport 32K
+> -1.4 -0.2 -0.4 -0.8 +0.1 +0.0
+> -4.2 -0.1 +0.6 -0.1 +0.1 -0.5
+> -9.9 -0.3 -0.3 -0.6 -0.3 -0.2
+> -6.9 -0.6 -0.3 -3.8 -0.6 +0.4 +0.0 -0.5 -0.6 -2.3 -1.1 -0.9 -3.6 -4.0 -7.0 -4.5 -3.6 -1.6 -1.1 -0.9 -1.0 -0.5 -1.5 -1.1 -1.0 -1.2 -2.2 -0.4 -0.8 -0.4
+> -5.0 -4.5 -3.0 -2.5 +1.0 -1.0
+> -10.5 -8.0 -6.5 -6.0 -3.0 -3.5 -0.9 +0.4 -0.9 +0.8 +2.1 -0.5 -0.0 -0.2 -1.2 -0.1 -1.5 +1.0 +0.7 +0.4 -0.9 -1.5 -2.5 -0.7 +1.4 +0.5 -1.5 +0.8 -1.2 -1.2
+> -0.8 -0.5 -0.2 -0.4 +0.0 -0.0
+
+4B→9B                                                                                 
+
+> tail
+> k=16 tail
+> k=64 tail
+> k=256 page
+> k=16 page
+> k=64 page
+> k=256
+> +0.9 +4.3 +2.9 +1.9 +2.4 +1.5
+> +5.5 +22.5 +16.5 +6.2 +10.5 +11.3
+> +2.9 +15.9 +10.9 +11.6 +14.7 +9.2
+> -1.6 +5.3 +8.1 +1.5 +3.2 +1.0
+> +3.2 -11.6 -9.2 +11.3 -10.4 -2.7 +5.7 -3.8 -4.1 +12.8 +1.4 +0.7 -0.4 +0.0 +0.0 +0.0 +0.0 +0.0 -0.5 +0.0 +0.0 -0.1 +0.0 +0.0
+> -12.0 -3.5 -2.0 -7.0 -1.5 -2.0
+> -14.5 -7.0 -5.5 -10.0 -6.0 -3.0 -1.3 +0.6 +2.8 -2.5 +5.3 +2.9 +0.2 +0.1 +0.7 -1.9 -0.4 -0.3 +0.0 +1.3 +1.4 -1.5 +1.1 +0.0 -0.6 +0.3 -0.1 -2.5 -1.0 -1.1 +0.3 -0.2 -0.2 -0.3 -0.3 +0.3
+
+9B→4B 
+
+> −15 −10 −5 0510 15
+> Δ: Target Replay − Source Replay (score points)
+
+Figure 3. Paired difference ∆ in score points for all 180 conditions. Blue cells favor Target Replay and red cells favor Source Replay. Bold values have a 95% interval that excludes zero. 
+
+Table 7. All 180 paired conditions. Full , Source Replay and Target Replay are mean task scores (0–100); utility is the score as a percentage of Full; ∆ is the paired difference in score points (Target Replay minus Source Replay) with its 95% clustered bootstrap interval (10,000 resamples, uncorrected). The last column names the path with the higher score when the interval excludes zero. Score Utility (% Full) Direction Task L Geom. k Full Source Replay Target Replay Source Replay Target Replay ∆ 95% interval Higher 4B →9B VT 8K tail 16 100.00 99.40 98.00 99.40 98.00 −1.40 [−3.40 , +0 .10 ] –4B →9B VT 8K tail 64 100.00 99.70 99.50 99.70 99.50 −0.20 [−0.90 , +0 .30 ] –4B →9B VT 8K tail 256 100.00 99.70 99.30 99.70 99.30 −0.40 [−1.20 , +0 .20 ] –4B →9B VT 8K page 16 100.00 99.50 98.70 99.50 98.70 −0.80 [−2.20 , +0 .30 ] –4B →9B VT 8K page 64 100.00 99.30 99.40 99.30 99.40 +0 .10 [−0.20 , +0 .40 ] –4B →9B VT 8K page 256 100.00 99.60 99.60 99.60 99.60 +0 .00 [−0.40 , +0 .50 ] –4B →9B VT 16K tail 16 100.00 99.80 95.60 99.80 95.60 −4.20 [−7.10 , −1.70 ] Source Replay 4B →9B VT 16K tail 64 100.00 99.80 99.70 99.80 99.70 −0.10 [−0.30 , +0 .00 ] –4B →9B VT 16K tail 256 100.00 99.30 99.90 99.30 99.90 +0 .60 [+0 .00 , +1 .70 ] –4B →9B VT 16K page 16 100.00 99.80 99.70 99.80 99.70 −0.10 [−0.50 , +0 .30 ] –4B →9B VT 16K page 64 100.00 99.80 99.90 99.80 99.90 +0 .10 [+0 .00 , +0 .30 ] –4B →9B VT 16K page 256 100.00 99.80 99.30 99.80 99.30 −0.50 [−1.70 , +0 .20 ] –4B →9B VT 32K tail 16 99.90 99.90 90.00 100.00 90.09 −9.90 [−14 .10 , −6.10 ] Source Replay 4B →9B VT 32K tail 64 99.90 99.90 99.60 100.00 99.70 −0.30 [−0.70 , +0 .00 ] –4B →9B VT 32K tail 256 99.90 99.90 99.60 100.00 99.70 −0.30 [−0.70 , +0 .00 ] –4B →9B VT 32K page 16 99.90 99.90 99.30 100.00 99.40 −0.60 [−1.10 , −0.20 ] Source Replay 4B →9B VT 32K page 64 99.90 99.90 99.60 100.00 99.70 −0.30 [−0.70 , +0 .00 ] –4B →9B VT 32K page 256 99.90 99.90 99.70 100.00 99.80 −0.20 [−0.50 , +0 .00 ] –4B →9B VT 64K tail 16 100.00 99.90 93.00 99.90 93.00 −6.90 [−10 .40 , −3.70 ] Source Replay 4B →9B VT 64K tail 64 100.00 99.90 99.30 99.90 99.30 −0.60 [−1.70 , +0 .10 ] –4B →9B VT 64K tail 256 100.00 99.90 99.60 99.90 99.60 −0.30 [−0.80 , +0 .00 ] –4B →9B VT 64K page 16 100.00 99.90 96.10 99.90 96.10 −3.80 [−6.50 , −1.50 ] Source Replay 4B →9B VT 64K page 64 100.00 99.90 99.30 99.90 99.30 −0.60 [−1.60 , +0 .00 ] –4B →9B VT 64K page 256 100.00 99.40 99.80 99.40 99.80 +0 .40 [−0.30 , +1 .50 ] –4B →9B CWE 8K tail 16 99.90 99.85 99.90 99.95 100.00 +0 .05 [−0.15 , +0 .25 ] –4B →9B CWE 8K tail 64 99.90 99.85 99.30 99.95 99.40 −0.55 [−1.55 , +0 .05 ] –
+
+13 CrossReplay: Prefix Caching Across Hybrid Language Models 
+
+Table 7, continued 
+
+Score Utility (% Full) Direction Task L Geom. k Full Source Replay Target Replay Source Replay Target Replay ∆ 95% interval Higher 4B →9B CWE 8K tail 256 99.90 99.85 99.20 99.95 99.30 −0.65 [−1.20 , −0.20 ] Source Replay 4B →9B CWE 8K page 16 99.90 99.95 97.65 100.05 97.75 −2.30 [−4.40 , −0.65 ] Source Replay 4B →9B CWE 8K page 64 99.90 99.90 98.75 100.00 98.85 −1.15 [−2.75 , −0.05 ] Source Replay 4B →9B CWE 8K page 256 99.90 99.85 98.90 99.95 99.00 −0.95 [−1.75 , −0.30 ] Source Replay 4B →9B CWE 16K tail 16 99.95 99.85 96.20 99.90 96.25 −3.65 [−6.25 , −1.25 ] Source Replay 4B →9B CWE 16K tail 64 99.95 99.85 95.80 99.90 95.85 −4.05 [−7.00 , −1.55 ] Source Replay 4B →9B CWE 16K tail 256 99.95 99.85 92.90 99.90 92.95 −6.95 [−10 .45 , −3.90 ] Source Replay 4B →9B CWE 16K page 16 99.95 99.90 95.35 99.95 95.40 −4.55 [−7.40 , −2.10 ] Source Replay 4B →9B CWE 16K page 64 99.95 99.60 95.95 99.65 96.00 −3.65 [−6.55 , −1.30 ] Source Replay 4B →9B CWE 16K page 256 99.95 99.35 97.75 99.40 97.80 −1.60 [−3.60 , +0 .00 ] –4B →9B NIAH 8K tail 16 100.00 100.00 98.88 100.00 98.88 −1.12 [−2.62 , +0 .00 ] –4B →9B NIAH 8K tail 64 100.00 100.00 99.12 100.00 99.12 −0.88 [−2.12 , +0 .00 ] –4B →9B NIAH 8K tail 256 100.00 100.00 99.00 100.00 99.00 −1.00 [−2.25 , −0.12 ] Source Replay 4B →9B NIAH 8K page 16 100.00 100.00 99.50 100.00 99.50 −0.50 [−1.38 , +0 .00 ] –4B →9B NIAH 8K page 64 100.00 100.00 98.50 100.00 98.50 −1.50 [−3.00 , −0.38 ] Source Replay 4B →9B NIAH 8K page 256 100.00 100.00 98.88 100.00 98.88 −1.12 [−2.62 , +0 .00 ] –4B →9B NIAH 16K tail 16 100.00 99.75 98.75 99.75 98.75 −1.00 [−2.50 , +0 .12 ] –4B →9B NIAH 16K tail 64 100.00 100.00 98.75 100.00 98.75 −1.25 [−2.75 , −0.12 ] Source Replay 4B →9B NIAH 16K tail 256 100.00 100.00 97.75 100.00 97.75 −2.25 [−4.00 , −0.75 ] Source Replay 4B →9B NIAH 16K page 16 100.00 100.00 99.62 100.00 99.62 −0.38 [−0.88 , +0 .00 ] –4B →9B NIAH 16K page 64 100.00 100.00 99.25 100.00 99.25 −0.75 [−1.88 , +0 .00 ] –4B →9B NIAH 16K page 256 100.00 100.00 99.62 100.00 99.62 −0.38 [−1.12 , +0 .00 ] –4B →9B QA1 8K tail 16 87.00 82.50 77.50 94.83 89.08 −5.00 [−9.50 , −0.50 ] Source Replay 4B →9B QA1 8K tail 64 87.00 82.00 77.50 94.25 89.08 −4.50 [−8.00 , −1.50 ] Source Replay 4B →9B QA1 8K tail 256 87.00 82.50 79.50 94.83 91.38 −3.00 [−6.00 , +0 .00 ] –4B →9B QA1 8K page 16 87.00 81.00 78.50 93.10 90.23 −2.50 [−6.50 , +1 .50 ] –4B →9B QA1 8K page 64 87.00 81.50 82.50 93.68 94.83 +1 .00 [−2.00 , +4 .00 ] –4B →9B QA1 8K page 256 87.00 83.00 82.00 95.40 94.25 −1.00 [−4.00 , +2 .00 ] –4B →9B QA1 16K tail 16 85.50 82.00 71.50 95.91 83.63 −10 .50 [−15 .50 , −5.50 ] Source Replay 4B →9B QA1 16K tail 64 85.50 81.50 73.50 95.32 85.96 −8.00 [−12 .00 , −4.00 ] Source Replay 4B →9B QA1 16K tail 256 85.50 82.00 75.50 95.91 88.30 −6.50 [−10 .50 , −3.00 ] Source Replay 4B →9B QA1 16K page 16 85.50 81.00 75.00 94.74 87.72 −6.00 [−10 .00 , −2.00 ] Source Replay 4B →9B QA1 16K page 64 85.50 80.50 77.50 94.15 90.64 −3.00 [−6.50 , +0 .00 ] –4B →9B QA1 16K page 256 85.50 81.50 78.00 95.32 91.23 −3.50 [−7.00 , +0 .00 ] –4B →9B HotpotQA 16K tail 16 61.60 62.97 62.08 102.23 100.79 −0.89 [−5.18 , +3 .35 ] –4B →9B HotpotQA 16K tail 64 61.60 62.79 63.24 101.93 102.65 +0 .45 [−3.41 , +4 .23 ] –4B →9B HotpotQA 16K tail 256 61.60 63.73 62.82 103.46 101.97 −0.91 [−4.44 , +2 .55 ] –4B →9B HotpotQA 16K page 16 61.60 62.40 63.19 101.30 102.58 +0 .79 [−3.49 , +5 .03 ] –4B →9B HotpotQA 16K page 64 61.60 63.18 65.32 102.56 106.04 +2 .15 [−1.52 , +6 .00 ] –4B →9B HotpotQA 16K page 256 61.60 64.91 64.45 105.38 104.63 −0.46 [−3.62 , +2 .66 ] –4B →9B NarrativeQA 16K tail 16 24.50 23.92 23.90 97.61 97.54 −0.02 [−2.46 , +2 .28 ] –4B →9B NarrativeQA 16K tail 64 24.50 24.10 23.93 98.36 97.66 −0.17 [−2.43 , +2 .14 ] –4B →9B NarrativeQA 16K tail 256 24.50 24.25 23.06 98.98 94.10 −1.19 [−3.23 , +0 .83 ] –4B →9B NarrativeQA 16K page 16 24.50 24.38 24.32 99.48 99.25 −0.06 [−2.25 , +2 .11 ] –4B →9B NarrativeQA 16K page 64 24.50 25.21 23.70 102.87 96.70 −1.51 [−3.93 , +0 .84 ] –4B →9B NarrativeQA 16K page 256 24.50 24.23 25.22 98.86 102.92 +0 .99 [−1.01 , +2 .93 ] –4B →9B NarrativeQA 32K tail 16 27.69 26.68 27.38 96.35 98.87 +0 .70 [−2.10 , +3 .53 ] –4B →9B NarrativeQA 32K tail 64 27.69 25.85 26.24 93.36 94.76 +0 .39 [−1.28 , +2 .13 ] –4B →9B NarrativeQA 32K tail 256 27.69 26.58 25.67 95.97 92.68 −0.91 [−3.33 , +1 .42 ] –4B →9B NarrativeQA 32K page 16 27.69 27.61 26.07 99.70 94.15 −1.54 [−3.95 , +0 .66 ] –4B →9B NarrativeQA 32K page 64 27.69 28.60 26.08 103.26 94.19 −2.51 [−5.22 , −0.01 ] Source Replay 4B →9B NarrativeQA 32K page 256 27.69 26.99 26.28 97.48 94.90 −0.71 [−2.63 , +1 .18 ] –4B →9B NarrativeQA 64K tail 16 28.96 28.46 29.82 98.28 103.00 +1 .37 [−1.47 , +4 .19 ] –4B →9B NarrativeQA 64K tail 64 28.96 28.13 28.59 97.15 98.74 +0 .46 [−1.10 , +2 .21 ] –4B →9B NarrativeQA 64K tail 256 28.96 28.79 27.25 99.44 94.11 −1.54 [−3.56 , +0 .32 ] –4B →9B NarrativeQA 64K page 16 28.96 29.14 29.94 100.64 103.39 +0 .80 [−1.49 , +3 .10 ] –4B →9B NarrativeQA 64K page 64 28.96 30.03 28.83 103.71 99.57 −1.20 [−3.73 , +1 .26 ] –
+
+14 CrossReplay: Prefix Caching Across Hybrid Language Models 
+
+Table 7, continued 
+
+Score Utility (% Full) Direction Task L Geom. k Full Source Replay Target Replay Source Replay Target Replay ∆ 95% interval Higher 4B →9B NarrativeQA 64K page 256 28.96 28.80 27.64 99.46 95.45 −1.16 [−3.05 , +0 .75 ] –4B →9B GovReport 32K tail 16 21.45 20.19 19.39 94.10 90.39 −0.80 [−1.18 , −0.41 ] Source Replay 4B →9B GovReport 32K tail 64 21.45 20.46 19.98 95.36 93.13 −0.48 [−0.91 , −0.05 ] Source Replay 4B →9B GovReport 32K tail 256 21.45 20.57 20.39 95.89 95.08 −0.17 [−0.59 , +0 .26 ] –4B →9B GovReport 32K page 16 21.45 20.09 19.71 93.67 91.90 −0.38 [−0.80 , +0 .04 ] –4B →9B GovReport 32K page 64 21.45 20.09 20.11 93.66 93.75 +0 .02 [−0.41 , +0 .44 ] –4B →9B GovReport 32K page 256 21.45 20.39 20.35 95.04 94.88 −0.03 [−0.44 , +0 .37 ] –9B →4B VT 8K tail 16 100.00 99.10 100.00 99.10 100.00 +0 .90 [+0 .00 , +2 .30 ] –9B →4B VT 8K tail 64 100.00 95.50 99.80 95.50 99.80 +4 .30 [+1 .60 , +7 .40 ] Target Replay 9B →4B VT 8K tail 256 100.00 97.10 100.00 97.10 100.00 +2 .90 [+0 .90 , +5 .40 ] Target Replay 9B →4B VT 8K page 16 100.00 98.00 99.90 98.00 99.90 +1 .90 [+0 .30 , +4 .00 ] Target Replay 9B →4B VT 8K page 64 100.00 97.50 99.90 97.50 99.90 +2 .40 [+0 .40 , +4 .80 ] Target Replay 9B →4B VT 8K page 256 100.00 98.50 100.00 98.50 100.00 +1 .50 [+0 .00 , +3 .50 ] –9B →4B VT 16K tail 16 99.30 93.50 99.00 94.16 99.70 +5 .50 [+2 .00 , +9 .00 ] Target Replay 9B →4B VT 16K tail 64 99.30 77.50 100.00 78.05 100.70 +22 .50 [+17 .00 , +28 .50 ] Target Replay 9B →4B VT 16K tail 256 99.30 83.50 100.00 84.09 100.70 +16 .50 [+11 .50 , +22 .00 ] Target Replay 9B →4B VT 16K page 16 99.30 93.50 99.70 94.16 100.40 +6 .20 [+3 .00 , +9 .70 ] Target Replay 9B →4B VT 16K page 64 99.30 89.50 100.00 90.13 100.70 +10 .50 [+6 .50 , +15 .00 ] Target Replay 9B →4B VT 16K page 256 99.30 88.70 100.00 89.33 100.70 +11 .30 [+7 .30 , +15 .70 ] Target Replay 9B →4B VT 32K tail 16 96.30 94.50 97.40 98.13 101.14 +2 .90 [−0.70 , +6 .80 ] –9B →4B VT 32K tail 64 96.30 84.00 99.90 87.23 103.74 +15 .90 [+11 .00 , +21 .20 ] Target Replay 9B →4B VT 32K tail 256 96.30 89.00 99.90 92.42 103.74 +10 .90 [+6 .90 , +15 .40 ] Target Replay 9B →4B VT 32K page 16 96.30 87.00 98.60 90.34 102.39 +11 .60 [+7 .10 , +16 .40 ] Target Replay 9B →4B VT 32K page 64 96.30 85.20 99.90 88.47 103.74 +14 .70 [+10 .00 , +19 .80 ] Target Replay 9B →4B VT 32K page 256 96.30 90.70 99.90 94.18 103.74 +9 .20 [+5 .40 , +13 .40 ] Target Replay 9B →4B VT 64K tail 16 82.90 94.50 92.90 113.99 112.06 −1.60 [−6.00 , +2 .70 ] –9B →4B VT 64K tail 64 82.90 92.70 98.00 111.82 118.21 +5 .30 [+1 .90 , +9 .00 ] Target Replay 9B →4B VT 64K tail 256 82.90 91.20 99.30 110.01 119.78 +8 .10 [+4 .50 , +12 .00 ] Target Replay 9B →4B VT 64K page 16 82.90 93.30 94.80 112.55 114.35 +1 .50 [−2.40 , +5 .50 ] –9B →4B VT 64K page 64 82.90 95.30 98.50 114.96 118.82 +3 .20 [+0 .70 , +6 .10 ] Target Replay 9B →4B VT 64K page 256 82.90 96.30 97.30 116.16 117.37 +1 .00 [−1.50 , +3 .70 ] –9B →4B CWE 8K tail 16 99.85 93.75 97.00 93.89 97.15 +3 .25 [+0 .30 , +6 .50 ] Target Replay 9B →4B CWE 8K tail 64 99.85 96.80 85.25 96.95 85.38 −11 .55 [−14 .55 , −8.45 ] Source Replay 9B →4B CWE 8K tail 256 99.85 98.50 89.25 98.65 89.38 −9.25 [−11 .45 , −7.05 ] Source Replay 9B →4B CWE 8K page 16 99.85 79.80 91.15 79.92 91.29 +11 .35 [+6 .00 , +17 .10 ] Target Replay 9B →4B CWE 8K page 64 99.85 93.20 82.75 93.34 82.87 −10 .45 [−14 .30 , −6.35 ] Source Replay 9B →4B CWE 8K page 256 99.85 96.75 94.05 96.90 94.19 −2.70 [−4.65 , −0.65 ] Source Replay 9B →4B CWE 16K tail 16 99.30 87.65 93.30 88.27 93.96 +5 .65 [+1 .70 , +9 .90 ] Target Replay 9B →4B CWE 16K tail 64 99.30 96.45 92.65 97.13 93.30 −3.80 [−6.30 , −1.30 ] Source Replay 9B →4B CWE 16K tail 256 99.30 97.70 93.55 98.39 94.21 −4.15 [−6.25 , −2.20 ] Source Replay 9B →4B CWE 16K page 16 99.30 77.50 90.25 78.05 90.89 +12 .75 [+6 .90 , +18 .95 ] Target Replay 9B →4B CWE 16K page 64 99.30 91.50 92.90 92.15 93.55 +1 .40 [−2.10 , +5 .25 ] –9B →4B CWE 16K page 256 99.30 96.40 97.10 97.08 97.78 +0 .70 [−1.25 , +3 .00 ] –9B →4B NIAH 8K tail 16 100.00 100.00 99.62 100.00 99.62 −0.38 [−1.12 , +0 .00 ] –9B →4B NIAH 8K tail 64 100.00 100.00 100.00 100.00 100.00 +0 .00 [+0 .00 , +0 .00 ] –9B →4B NIAH 8K tail 256 100.00 100.00 100.00 100.00 100.00 +0 .00 [+0 .00 , +0 .00 ] –9B →4B NIAH 8K page 16 100.00 100.00 100.00 100.00 100.00 +0 .00 [+0 .00 , +0 .00 ] –9B →4B NIAH 8K page 64 100.00 100.00 100.00 100.00 100.00 +0 .00 [+0 .00 , +0 .00 ] –9B →4B NIAH 8K page 256 100.00 100.00 100.00 100.00 100.00 +0 .00 [+0 .00 , +0 .00 ] –9B →4B NIAH 16K tail 16 100.00 100.00 99.50 100.00 99.50 −0.50 [−1.38 , +0 .00 ] –9B →4B NIAH 16K tail 64 100.00 100.00 100.00 100.00 100.00 +0 .00 [+0 .00 , +0 .00 ] –9B →4B NIAH 16K tail 256 100.00 100.00 100.00 100.00 100.00 +0 .00 [+0 .00 , +0 .00 ] –9B →4B NIAH 16K page 16 100.00 100.00 99.88 100.00 99.88 −0.12 [−0.38 , +0 .00 ] –9B →4B NIAH 16K page 64 100.00 100.00 100.00 100.00 100.00 +0 .00 [+0 .00 , +0 .00 ] –9B →4B NIAH 16K page 256 100.00 100.00 100.00 100.00 100.00 +0 .00 [+0 .00 , +0 .00 ] –9B →4B QA1 8K tail 16 85.00 83.00 71.00 97.65 83.53 −12 .00 [−16 .50 , −7.50 ] Source Replay 9B →4B QA1 8K tail 64 85.00 82.50 79.00 97.06 92.94 −3.50 [−7.00 , +0 .00 ] –
+
+15 CrossReplay: Prefix Caching Across Hybrid Language Models 
+
+Table 7, continued 
+
+Score Utility (% Full) Direction Task L Geom. k Full Source Replay Target Replay Source Replay Target Replay ∆ 95% interval Higher 9B →4B QA1 8K tail 256 85.00 82.50 80.50 97.06 94.71 −2.00 [−5.00 , +0 .50 ] –9B →4B QA1 8K page 16 85.00 83.50 76.50 98.24 90.00 −7.00 [−11 .00 , −3.50 ] Source Replay 9B →4B QA1 8K page 64 85.00 82.50 81.00 97.06 95.29 −1.50 [−5.00 , +1 .50 ] –9B →4B QA1 8K page 256 85.00 82.50 80.50 97.06 94.71 −2.00 [−5.50 , +1 .50 ] –9B →4B QA1 16K tail 16 84.50 81.00 66.50 95.86 78.70 −14 .50 [−20 .00 , −9.00 ] Source Replay 9B →4B QA1 16K tail 64 84.50 83.00 76.00 98.22 89.94 −7.00 [−12 .00 , −2.50 ] Source Replay 9B →4B QA1 16K tail 256 84.50 84.00 78.50 99.41 92.90 −5.50 [−9.50 , −2.00 ] Source Replay 9B →4B QA1 16K page 16 84.50 81.50 71.50 96.45 84.62 −10 .00 [−15 .50 , −5.00 ] Source Replay 9B →4B QA1 16K page 64 84.50 83.00 77.00 98.22 91.12 −6.00 [−10 .50 , −1.50 ] Source Replay 9B →4B QA1 16K page 256 84.50 83.50 80.50 98.82 95.27 −3.00 [−6.50 , +0 .50 ] –9B →4B HotpotQA 16K tail 16 65.03 59.80 58.53 91.95 90.00 −1.27 [−5.43 , +2 .70 ] –9B →4B HotpotQA 16K tail 64 65.03 59.69 60.25 91.78 92.65 +0 .56 [−2.44 , +3 .63 ] –9B →4B HotpotQA 16K tail 256 65.03 58.55 61.32 90.02 94.29 +2 .78 [−0.46 , +6 .15 ] –9B →4B HotpotQA 16K page 16 65.03 59.98 57.51 92.23 88.43 −2.47 [−6.55 , +1 .63 ] –9B →4B HotpotQA 16K page 64 65.03 57.96 63.25 89.12 97.25 +5 .29 [+1 .32 , +9 .40 ] Target Replay 9B →4B HotpotQA 16K page 256 65.03 57.85 60.77 88.96 93.44 +2 .92 [−0.15 , +6 .14 ] –9B →4B NarrativeQA 16K tail 16 24.24 22.46 22.68 92.66 93.56 +0 .22 [−2.36 , +2 .72 ] –9B →4B NarrativeQA 16K tail 64 24.24 22.71 22.84 93.68 94.21 +0 .13 [−2.03 , +2 .18 ] –9B →4B NarrativeQA 16K tail 256 24.24 22.65 23.33 93.46 96.26 +0 .68 [−1.06 , +2 .32 ] –9B →4B NarrativeQA 16K page 16 24.24 22.94 21.00 94.64 86.64 −1.94 [−4.33 , +0 .14 ] –9B →4B NarrativeQA 16K page 64 24.24 22.87 22.48 94.33 92.75 −0.38 [−2.68 , +1 .84 ] –9B →4B NarrativeQA 16K page 256 24.24 22.69 22.42 93.60 92.48 −0.27 [−2.31 , +1 .65 ] –9B →4B NarrativeQA 32K tail 16 27.60 25.03 25.04 90.67 90.72 +0 .01 [−2.33 , +2 .41 ] –9B →4B NarrativeQA 32K tail 64 27.60 24.65 25.92 89.29 93.89 +1 .27 [−0.62 , +3 .20 ] –9B →4B NarrativeQA 32K tail 256 27.60 25.04 26.47 90.71 95.88 +1 .43 [−0.32 , +3 .17 ] –9B →4B NarrativeQA 32K page 16 27.60 25.16 23.69 91.16 85.80 −1.48 [−4.05 , +0 .97 ] –9B →4B NarrativeQA 32K page 64 27.60 24.68 25.80 89.39 93.48 +1 .13 [−1.09 , +3 .50 ] –9B →4B NarrativeQA 32K page 256 27.60 25.30 25.34 91.66 91.81 +0 .04 [−2.19 , +2 .28 ] –9B →4B NarrativeQA 64K tail 16 29.01 27.12 26.52 93.48 91.42 −0.60 [−3.13 , +1 .92 ] –9B →4B NarrativeQA 64K tail 64 29.01 26.82 27.08 92.46 93.35 +0 .26 [−1.98 , +2 .53 ] –9B →4B NarrativeQA 64K tail 256 29.01 27.32 27.27 94.16 93.98 −0.05 [−2.08 , +1 .91 ] –9B →4B NarrativeQA 64K page 16 29.01 27.04 24.52 93.19 84.51 −2.52 [−4.97 , −0.29 ] Source Replay 9B →4B NarrativeQA 64K page 64 29.01 26.99 25.96 93.04 89.48 −1.03 [−3.53 , +1 .54 ] –9B →4B NarrativeQA 64K page 256 29.01 27.59 26.45 95.11 91.17 −1.14 [−3.20 , +0 .89 ] –9B →4B GovReport 32K tail 16 21.69 19.77 20.10 91.13 92.64 +0 .33 [−0.05 , +0 .73 ] –9B →4B GovReport 32K tail 64 21.69 20.23 20.06 93.23 92.49 −0.16 [−0.57 , +0 .24 ] –9B →4B GovReport 32K tail 256 21.69 20.07 19.92 92.53 91.82 −0.15 [−0.54 , +0 .24 ] –9B →4B GovReport 32K page 16 21.69 20.33 20.02 93.72 92.27 −0.31 [−0.74 , +0 .12 ] –9B →4B GovReport 32K page 64 21.69 20.33 20.06 93.73 92.47 −0.27 [−0.66 , +0 .11 ] –9B →4B GovReport 32K page 256 21.69 20.11 20.44 92.71 94.20 +0 .32 [−0.04 , +0 .68 ] –
+
+## B. Complete Efficiency Results 
+
+Table 8 gives cache-ready latency for every direction, prefix length and budget on synthetic and real VT inputs, and Figure 4 plots the speedup over target prefill. Table 9 and Table 10 give the stage times behind Section 4.5. Stage times come from in-request event timing in five diagnostic runs per condition. They are averaged within a condition and summarized by the median across conditions; they are not independent component benchmarks and do not sum to the cache-ready latency. 
+
+## C. Derivation of the Cost Model 
+
+This appendix derives the quantities of Section 3.5 with the parameters of Table 2. One multiplication and one addition count as one FLOP each. The estimate covers one prefix reconstruction and omits what the two paths share: the original source prefill, the FA path and the subsequent generation. 
+
+Replay. The projections of a GDN layer map the hidden state of width d to queries, keys and values ( 2048 + 2048 + 4096 = 
+
+16 CrossReplay: Prefix Caching Across Hybrid Language Models 
+
+Table 8. Cache-ready latency (ms; median over geometries, and over the five inputs for real VT). Target prefill and the speedup of the faster path are available for synthetic prefixes only. Synthetic Target Real VT Direction L k
+
+Source Replay Target Replay prefill Speedup Source Replay Target Replay 4B →9B 8K 16 10.925 12.854 296.58 27.15 × 11.502 12.669 64 12.123 13.516 296.58 24.46 × 12.591 14.031 256 13.555 15.774 296.58 21.88 × 13.289 15.574 16K 16 14.210 16.265 624.69 43.96 × 14.902 16.170 64 15.412 16.700 624.69 40.53 × 15.350 16.603 256 16.814 19.167 624.69 37.15 × 16.684 19.016 32K 16 20.594 22.508 1339.83 65.06 × 21.256 22.417 64 21.796 22.963 1339.83 61.47 × 21.679 22.864 256 23.142 25.428 1339.83 57.90 × 23.020 25.315 64K 16 33.192 35.240 3241.00 97.64 × 33.835 35.098 64 34.414 35.674 3241.00 94.18 × 34.288 35.560 256 35.769 38.128 3241.00 90.61 × 35.591 37.942 9B →4B 8K 16 12.270 11.558 207.28 17.93 × 12.865 11.368 64 13.503 12.274 207.28 16.89 × 13.548 12.302 256 15.432 14.077 207.28 14.72 × 15.203 13.892 16K 16 15.589 14.856 431.33 29.03 × 16.303 14.812 64 16.842 15.418 431.33 27.98 × 16.734 15.313 256 18.720 17.393 431.33 24.80 × 18.647 17.345 32K 16 21.947 21.211 959.94 45.26 × 22.632 21.127 64 23.149 21.750 959.94 44.13 × 23.057 21.651 256 25.035 23.736 959.94 40.44 × 24.932 23.626 64K 16 34.632 33.931 2461.66 72.55 × 35.305 33.834 64 35.883 34.458 2461.66 71.44 × 35.742 34.313 256 37.753 36.437 2461.66 67.56 × 37.627 36.342 
+
+8192 ), to the output gate (4096) and to the two state-control signals ( 32 + 32 = 64 ), and map the 4096-wide output back to d.Together they cost 2d (8192 + 4096 + 64 + 4096) = 2 d · 16448 FLOPs per position. The MLP has two d → m projections and one m → d projection, 6dm FLOPs. Hence 
+
+f (d, m ) = 2 d · 16448 + 6 dm, (7) which is 225 ,771 ,520 FLOPs for the 4B model and 436 ,731 ,904 for the 9B model. Replaying k positions through 24 layers costs 
+
+R4B (k) = 24 k f 4B ≈ 5.4185 k GFLOPs , R9B (k) = 24 k f 9B ≈ 10 .4816 k GFLOPs . (8) These figures count the main matrix products of a layer. They exclude the convolution, the state recurrence, normalization and activation. The GDN state has the same size in both models, so the recurrence is a common term. 
+
+Hidden-anchor mapper. Each of the seven group entries applies a dS × dT matrix to k rows, about 2kd S dT FLOPs. The product dS dT is the same in both directions, so 
+
+Mtgt (k) ≈ 14 k · 2560 · 4096 ≈ 0.1468 k GFLOPs . (9) 
+
+GDN state mapper. Equation (3) applies two 128 × 128 products per head, 4 · 128 3 FLOPs, to 32 heads in 24 layers: 
+
+Mrec ≈ 24 · 32 · 4 · 128 3 ≈ 6.4425 GFLOPs. The structured affine mapping of all convolution buffers contributes 
+
+Mconv ≈ 0.2013 GFLOPs under the same matrix-product count. Therefore 
+
+Msrc ≈ Mrec + Mconv ≈ 6.6438 GFLOPs , (10) independent of k. Mean subtraction and bias addition are omitted in both mappers. 17 CrossReplay: Prefix Caching Across Hybrid Language Models 8K 16K 32K 64K         
+
+> Prefix length L
+> 025 50 75 100
+> Prefill / cache-ready
+> 4B→9B Source Replay
+> k= 16
+> k= 64
+> k= 256 8K 16K 32K 64K
+> Prefix length L
+> 9B→4B Target Replay
+
+Figure 4. Target prefill time divided by cache-ready latency of the faster path, on synthetic prefixes. 
+
+Table 9. Stage times of the shared FA path (ms) on synthetic prefixes. Direction L Pack Transfer Map and install 4B →9B 8K 0.53 0.78 2.54 16K 0.95 1.54 4.71 32K 1.79 3.04 8.67 64K 3.46 6.06 16.64 9B →4B 8K 0.53 0.78 2.56 16K 0.95 1.54 4.70 32K 1.79 3.04 8.70 64K 3.47 6.06 16.70 
+
+Totals. Substituting into Equation (5): 4B →9B: Fsrc (k) = 5 .4185 k + 6 .6438 , Ftgt (k) = 10 .6284 k, (11) 9B →4B: Fsrc (k) = 10 .4816 k + 6 .6438 , Ftgt (k) = 5 .5653 k, (12) in GFLOPs. For every k ≥ 2 the path that replays on the 4B model has the lower count. 
+
+Transfer. We assume BF16 hidden anchors, FP32 memory matrices and BF16 convolution buffers, and ignore token IDs, positions and metadata. Target Replay transfers the source anchors, 
+
+Btgt (k) = 7 k d S · 2 bytes , (13) which is 35 ,840 k bytes ( 0.0342 k MiB) from a 4B source and 57 ,344 k bytes ( 0.0547 k MiB) from a 9B source. Source Replay transfers 24 · 32 · 128 · 128 = 12 ,582 ,912 FP32 values (48 MiB) and 24 · 8192 · 4 = 786 ,432 BF16 values (1.5 MiB), so Bsrc = 49 .5 MiB in both directions. Setting Btgt (k) = Bsrc gives the crossover budgets k∗ ≈ 1448 for 4B →9B and 
+
+k∗ ≈ 905 for 9B →4B. These thresholds depend on the stored precision, and both paths additionally transfer the same FA cache, so they describe the GDN branch only. 
+
+## D. Protocol Details 
+
+D.1. Anchor Storage and Selection 
+
+Each Qwen3.5 model has eight groups of three GDN layers, each followed by an FA layer (Table 2). The first group takes token embeddings, leaving G = 7 group entries whose anchors are stored in BF16. Page storage retains four positions per 64-token page. At a hit of length L, it selects the last k available zero-based positions p < L satisfying 
+
+p mod 64 ∈ { 60 , 61 , 62 , 63 }. Tail storage retains the last 512 consecutive positions and selects the suffix of up to k positions ending at L − 1, provided that the required suffix remains in the retained window. Short prefixes use all available anchors when fewer than k exist. Both paths use the same ordered positions. Each retained position costs 7dS · 2 bytes: 35 KiB for a 4B source and 56 KiB for a 9B source. The page anchors thus average 2.1875 and 3.5 KiB per input token; the 512-position tail occupies 17.5 and 28 MiB, respectively. These figures exclude FA entries, token IDs and metadata. 18 CrossReplay: Prefix Caching Across Hybrid Language Models                                                                                 
+
+> Table 10. Stage times of the GDN branch (ms) on synthetic prefixes. Source Replay Target Replay Direction kGather Source replay Pack Transfer Map Install Pack Transfer Map Target replay Install 4B →9B 16 0.15 5.81 0.04 0.20 0.42 0.29 0.007 0.053 0.48 7.95 0.29 64 0.09 7.10 0.04 0.20 0.42 0.29 0.009 0.058 0.45 8.46 0.29 256 0.10 8.47 0.04 0.19 0.42 0.29 0.013 0.076 1.03 10.30 0.29 9B →4B 16 0.15 7.18 0.04 0.20 0.43 0.30 0.008 0.051 0.39 6.60 0.30 64 0.10 8.50 0.04 0.19 0.43 0.29 0.010 0.058 0.51 7.12 0.30 256 0.11 10.37 0.04 0.19 0.43 0.29 0.017 0.091 1.07 8.49 0.29
+
+D.2. Mapper Calibration and Storage Precision Mapping and storage. All main results use one implementation. At each of the eight corresponding FA layers, separate affine maps convert keys and values into the target’s representation, preserving compatibility with its positional encoding at the original positions (Section 3.2). The installed FA cache uses BF16. For the GDN state mapper, dv = dk = 128 , so both factors in Equation (3) are 128 × 128 . Convolution buffers use a structured affine map. Hidden anchors are stored in BF16. The GDN state uses BF16 convolution buffers and FP32 memory matrices, as assumed in Section C. A complete GDN state occupies 49.5 MiB. 
+
+Mapper calibration. All mappers are calibrated offline on paired source and target representations, with held-out validation used for model selection. For GDN calibration, examples with overlapping text segments in the evaluation sources are filtered out, and related documents are grouped to prevent leakage between training and validation splits. GDN state maps are fitted on paired full source and target states using regularized squared error, with regularization selected per layer and head by held-out state error. Hidden-anchor maps minimize regularized entry-wise squared error, with regularization selected by validation entry MSE independently for each direction, geometry, budget and group. No task-score or KL optimization is used. For FA calibration, a question-level overlap check against the evaluation sources found no exact question matches. All maps remain fixed during evaluation. 
+
+D.3. Evaluation Protocols Quality. Each of the 360 method cells has 200 records, 72,000 generations in total. Of these, 69,600 were generated in the main run and 2,400 (the first 20 records of each k = 64 cell) were carried over from an earlier run of the same implementation. The Full scores are the target model’s mean scores from an earlier evaluation run; the scorer was not re-run. The bootstrap resamples inputs with a fixed seed. 
+
+Efficiency. The 288 timed conditions comprise 576 path measurements. Of the conditions, 176 were measured in the main run and 112 were carried over from an earlier run of the same implementation (the synthetic k = 64 and k = 256 
+
+conditions and the real-input k = 64 conditions). Differences across budgets therefore include run-to-run variation. Each model occupies one GPU. Target prefill was measured in a separate run on the eight synthetic direction–length conditions: the input resides on the device, the cache is empty at every repetition, and the timer covers the forward pass of the text model until the KV and GDN state is ready, excluding model loading, tokenization, input movement, the output head and decoding. The speedup of Table 5 is computed per geometry and then summarized by the median. Synthetic FA entries and anchors are random tensors and serve to measure shape-determined cost; they carry no evidence about semantic fidelity. 
+
+Joining quality and latency. Table 3 and Figure 2 attach to each quality condition the synthetic latency with the same direction, nominal prefix length, geometry and budget. The 180 quality conditions thus share 48 timing conditions, and the pairing does not represent a measurement of quality and latency on the same input or deployment. 19

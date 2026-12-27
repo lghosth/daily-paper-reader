@@ -1,0 +1,421 @@
+Title: ShadowTool: Advancing Serverless Workflows Ahead of Agent Decisions
+
+URL Source: https://arxiv.org/pdf/2612.04925v1
+
+Published Time: Fri, 11 Dec 2026 17:13:12 GMT
+
+Number of Pages: 16
+
+Markdown Content:
+# ShadowTool: Advancing Serverless Workflows Ahead of Agent Decisions 
+
+## Shaoxuan Zhou 1∗, Wangqing Long 1∗, Hancheng Lu 1
+
+## Baolin Chong 2, Yuhan Wang 1, Fengqian Guo 1† 
+
+> 1
+
+## USTC 2NAUU 
+
+## Abstract 
+
+LLM agents use tools to execute computational workflows, with serverless platforms offering on-demand execution. Re-peated model decisions between tool calls introduce delays and repeated context processing. Speculative execution can hide tool latency, but returning results only after matching agent requests preserves these decisions and their token costs. We present ShadowTool, a runtime that turns advance tool computation into fewer model decisions and lower token cost. By predicting tool dependencies from serverless runtime ob-servations, ShadowTool advances multiple computation steps without intervening model decisions and delivers the com-pleted results together before the next model request. This gives the agent results ahead of its anticipated calls, substan-tially reducing interaction rounds and token consumption. We evaluate ShadowTool against SOTA systems and controlled baselines on ShadowBench, our 524-task suite. ShadowTool reduces mean task time and token consumption by 47.1% and 72.9% over serial ReAct, and by 28.0% and 35.9% over Batch ReAct. Under Poisson arrivals simulating production resource contention, it reduces mean end-to-end latency by up to 56.9% over PASTE-like speculative execution. 
+
+## 1 Introduction 
+
+LLM agents increasingly perform computational tasks by invoking external tools, from training models to aggregat-ing data and analyzing video [40, 45]. Serverless platforms support these tools through on-demand execution and elas-tic resource management [29], as illustrated by Amazon Bedrock’s Lambda-backed agents and FaaS-based agent or-chestration [2, 13]. Efficient execution requires coordinating model decisions with the computation they initiate [3, 16]. In particular, workflow cost depends not only on how quickly tools run, but also on how many model interactions are needed to complete their work. 
+
+> ∗These authors contributed equally and share first authorship.
+> †Corresponding author.
+
+The usual request–response interaction couples computa-tion progress to agent decisions. In serial ReAct, the model requests an operation, receives its observation, and decides what to request next [45]. Yet the order of these decisions need not reflect the computation’s dependencies: indepen-dent operations may have their inputs available already, and dependent operations may become executable as predeces-sors produce artifacts. Waiting for explicit requests delays this work. Each additional decision also processes the task, tool descriptions, and accumulated observations again. Even when a tool result has been computed speculatively, with-holding it until a matching request arrives leaves the agent generating a call for finished work. Requiring explicit agent calls to obtain tool results therefore delays useful computa-tion before it starts and incurs unnecessary model decisions after it finishes. With concurrent tasks, these requests also occupy shared model endpoints and can increase admission and model-request waiting. Existing approaches address this interaction from two direc-tions. Agent-side methods group independent calls within a decision or plan future calls and dependencies [12,42]. Batch-ing exposes the parallelism the model declares, while planning can advance execution across multiple steps. However, later arguments and choices can depend on intermediate observa-tions, so the complete workflow cannot always be determined upfront. Runtime-side methods reduce startup, invocation, and communication overheads through prewarming, work-flow transformations, and efficient data passing [5, 21–23, 47]. Speculative execution starts functions before their ordinary invocation point [32]; PASTE overlaps speculative tool exe-cution with model generation and releases results when the agent issues matching calls [33]. Such reuse hides tool wait-ing but preserves the decisions that request those results. The remaining opportunity is to use the evolving computation graph to advance both tool execution and the agent’s next decision. We present ShadowTool, a runtime that advances tool com-putation and proactively delivers results across agent decision boundaries. Our central observation is that tool dependencies 1arXiv:2612.04925v1 [cs.DC] 3 Dec 2026 visible to the serverless runtime can advance computation be-yond the agent’s current requests, while delivering the result-ing outputs before the next decision lets the agent skip calls for work already completed. ShadowTool predicts these de-pendencies from execution history and runtime observations, advances the resulting computation, and delivers completed results together before the next model request. The agent can then continue with subsequent work or submission instead of requesting each completed operation. The agent continues to make choices informed by intermediate observations. Realizing this mechanism requires coordinating prediction, execution, and model dispatch. Future calls must be inferred as the workflow unfolds; predicted inputs must resolve to concrete artifacts; and completed results must reach the agent before it generates requests for the same work. Three com-ponents address these requirements. ShadowCast predicts a bounded continuation graph from the current execution prefix. 
+
+ShadowForge binds its inputs, checks execution eligibility, and advances ready operations under a concurrency budget as predecessors complete. ShadowBridge waits for the accepted graph’s executable work to settle, then publishes completed results with their operation identities and artifact references before dispatching the next model request. Together, they let one decision build on the results of multiple tool operations. We implement ShadowTool using an Inspect AI-based har-ness [35] and serverless tools, and construct ShadowBench :524 tasks spanning Stacking, MapReduce, and Video, built on and extending vSwarm’s serverless tools [37]. Our eval-uation compares six methods, studies prediction and execu-tion budgets, and uses Poisson arrivals to simulate contention for shared model and tool resources in production. Across the three scenarios, ShadowTool reduces mean task time by 47.11% and tokens by 72.89% relative to Serial ReAct, and by 27.99% and 35.87% relative to Batch ReAct. Against PASTE-like, which adapts PASTE’s speculative execution to our graph predictor and serverless tools while retaining request-time reuse, it reduces reasoning rounds by 75.15% and tokens by 73.16% with largely unchanged mean completion time. Un-der all four arrival rates, ShadowTool achieves lower mean end-to-end latency than Batch ReAct and PASTE-like; at the highest load, the reductions are 28.80% and 56.88%, respec-tively. These gains preserve observed task success rates, with single-task sampled tool CPU use close to both methods. 
+
+Summary. This paper makes the following contributions: • ShadowTool, a runtime that exploits serverless tool depen-dencies to predict, execute, and deliver future work ahead of agent requests, reducing model interactions and token cost. • ShadowBench, a reproducible suite of 524 tasks spanning Stacking, MapReduce, and Video, with artifact dependencies and executable graders for evaluating agent-driven serverless workflows. • An evaluation demonstrating substantial reductions in task completion time, LLM reasoning rounds, and token consump-tion, alongside lower latency under concurrent arrivals, with-out reducing observed task success rates. 
+
+## 2 Background and Motivation 
+
+Agent-driven serverless workflows combine model decisions with tool execution (Section 2.1). This interaction creates opti-mization opportunities that existing approaches only partially address (Section 2.2). A taxi-analysis example makes these opportunities concrete, illustrating how tool dependencies and proactive result delivery can advance computation with fewer agent decisions (Section 2.3). 
+
+## 2.1 Agent-driven Serverless Workflows 
+
+An LLM agent uses external tools to achieve a user goal. At each decision the model receives the task, tool descriptions, and accumulated observations, then selects an operation and its arguments. Tools execute requests and return observations for subsequent decisions. ToolLLM and Gorilla develop mod-els that select APIs and generate calls from instructions and interface descriptions [25, 27]. ReAct organizes this interac-tion by interleaving reasoning, actions, and observations [45]. In serial ReAct, the agent invokes one tool, waits for its obser-vation, and requests another model decision. The loop ends when the agent submits its result. Serverless computing lets developers deploy functions or services while the platform manages instance creation, request routing, resource allocation, and scaling. These functions can implement agent tools for tasks such as model training, data aggregation, and video analysis. Tools store outputs as arti-facts and return observations and references, allowing agents to reason about the results and tools to consume them. As agents take on computational tasks, their tool types, invocation rates, and resource needs vary across execution stages. Serverless platforms accommodate these demands through independent deployment and elastic resource alloca-tion. The agent composes tool operations according to its goal and intermediate observations, while the platform supplies execution capacity on demand. Amazon Bedrock’s Lambda-backed agent tools and FAME’s FaaS-based agent orchestra-tion illustrate this integration [2, 13]. 
+
+## 2.2 Execution Model and Optimization Gaps 
+
+Task completion time spans model decisions and serverless tool execution, motivating optimization of both. Agent-side methods group independent tool calls or plan their depen-dencies to expose parallelism and reduce repeated decisions. Runtime-side methods reduce tool execution overheads and overlap computation with model generation. 
+
+Agent-side optimization. Batched tool calling groups inde-pendent operations into one model response, allowing them to execute concurrently and share a reasoning round. Its paral-lelism is determined by the operations that the agent includes 2Each numbered box is one LLM decision; boxes 1–15 invoke a tool. 
+
+> 1
+> Aggregate
+> Fri
+> 2
+> Aggregate
+> Mon
+> 3
+> Aggregate
+> Tue
+> 4
+> Aggregate
+> Wed
+> 5
+> Aggregate
+> Thu
+> 6
+> Aggregate
+> Sat
+> 7
+> Aggregate
+> Sun
+> 8
+> Merge
+> Fri
+> 9
+> Merge
+> Mon–Tue
+> 10
+> Merge
+> Wed–Thu
+> 11
+> Merge
+> Sat–Sun
+> 12
+> Compare
+> Early week
+> 13
+> Compare
+> Late week
+> 14
+> Export
+> Report 1
+> 15
+> Export
+> Report 2
+> 16
+> Submit
+> Both reports
+
+(a) Serial ReAct execution. Aggregate Merge Compare Export Submit    
+
+> 2 Mon 3 Tue 4 Wed 5 Thu 1 Fri 6 Sat 7 Sun 9 Mon–Tue 10 Wed–Thu 8 Fri 11 Sat–Sun 12 Early 14 Rpt. 1 13 Late 15 Rpt. 2 16 Both
+
+(b) Computation graph. 
+
+Figure 1: Taxi analysis as (a) a serial ReAct sequence and (b) its underlying dependency graph. Node identifiers match across views; arrows denote decision order in (a) and data dependencies in (b). in that batch. Subsequent operations wait for another decision to declare them, even when their inputs become ready as the current batch executes. CodeAct instead expresses actions as executable code, allowing an agent to compose tool operations and revise its actions using execution feedback [39]. LLM-Compiler exposes parallelism through a dependency graph and executes calls as their inputs become ready [12]. Its initial plan lacks intermediate observations, so choices that depend on execution results may require revision. Feedback-driven replanning updates the graph, introducing additional model requests and context processing. 
+
+Runtime-side optimization. Prompt Cache, SGLang, and ContextPilot reuse attention state across shared prompt mod-ules, prefixes, or contexts to accelerate model requests [7, 10, 48]. For serverless tools, prewarming reduces startup delays, caching avoids repeated computation, and function fusion reduces invocation and communication costs; Quilt merges functions to shorten chains of cold starts [47]. Beyond ac-celerating individual operations, PASTE predicts future tool calls and executes them speculatively during model gener-ation, releasing their results when the model issues match-ing calls [33]. These techniques reduce execution costs and exposed tool waiting, but leave the agent responsible for re-questing subsequent operations. Even when a result is already available, the agent must still generate the corresponding call, retaining the decision rounds and their token cost. These approaches lead us to consider, how runtime ac-celeration could further support agent decisions? Given that agent-driven workflows progressively expose tool arguments, dependencies, and execution results, could the runtime use this information to anticipate upcoming computation and let the agent advance several steps in a single decision? As in-puts become available, the runtime could execute predicted operations and deliver their completed results before the next model request. The agent could then continue from the work already performed, reducing tool waiting, intermediate reason-ing rounds, and repeated context processing. The following example illustrates this opportunity. 
+
+## 2.3 Advance Execution, Fewer Decisions 
+
+Consider a data analysis task: analyze one week of taxi rev-enue by pickup zone and deliver two comparison reports. The first compares Monday–Tuesday with Wednesday–Thursday; the second compares Friday with the weekend. The task pro-vides seven daily data partitions and specifies the aggregation of total trip charges by pickup zone. Each report must include the comparison and its supporting aggregate datasets. A straightforward serial ReAct execution takes 16 LLM rounds: seven daily aggregations, four range merges, two comparisons, two report exports, and a final submission (Fig-ure 1(a)). Each tool call follows a separate model decision, with its observation returned before the next decision. Yet this serial sequence obscures an underlying dependency graph in which many operations can proceed independently (Fig-ure 1(b)). All seven daily aggregations have their inputs avail-able from the start, and each range merge requires only its constituent daily results. For example, the Friday merge (step 8) can follow the Friday aggregate (step 1) immediately, with-out waiting for steps 2–7. Each comparison then joins its re-quired range results, and the two report branches can proceed independently through export. Recovering these dependen-cies exposes both parallel operations and successors that can start as soon as their inputs become ready. Measurements of this task confirm the opportunity. Across three repetitions, request-time speculative reuse reduces mean completion time from 38.64 to 25.56 s but preserves all 16 model decisions and 136,545 tokens per execution. Batch ReAct requires five decisions and 46,916 tokens, while Shad-owTool completes the task in three decisions and averages 
+
+28,049 tokens. After the initial aggregation request, the run-time advances the predicted aggregation, merge, and compar-ison dependencies and delivers their results before the second decision. The agent then requests export and, after both re-ports become available, submits them in the third decision. These measurements show that accelerating tools alone leaves interaction costs intact, whereas advancing computation and proactively delivering results can eliminate intermediate re-3ShadowTool runtime   
+
+> LLM agent
+> ShadowCast
+> Predict tool graph
+> ShadowBridge
+> Settle graph · publish
+> ShadowForge
+> Bind inputs → check eligibility → schedule (S)
+> Artifact registry + result vault · advance successors
+> Task + history Results before next decision
+> Selected graph (H, K) Completed results Agent tool requests
+> Serverless tools
+> Ready calls Results + refs
+
+Figure 2: ShadowTool architecture. quests. Section 4.3 examines the execution traces. This opportunity motivates ShadowTool: using invocation history, artifact references, and execution state available at the serverless runtime to advance computation and deliver results before the agent requests them. Section 3 presents its design. 
+
+## 3 ShadowTool Design 
+
+ShadowTool places a predictive execution runtime between the agent and its serverless tools. Figure 2 shows its three components. ShadowCast predicts a graph of upcoming op-erations from the current task and execution prefix. Shad-owForge binds these operations to concrete inputs, executes ready work, and advances dependent operations as results be-come available. ShadowBridge brings completed results into the agent’s context before its next decision. We implement ShadowTool on Inspect AI’s open-source ReAct harness [35]. We first introduce ShadowBench, our task suite for training and evaluation, then describe the three components. 
+
+## 3.1 ShadowBench 
+
+Existing agent benchmarks evaluate interactive environments and web tasks, as in AgentBench and WebArena [18, 49], or tool use and user interaction, as in GTA and τ-bench [38, 44]. They do not target computational workflows where agents in-voke serverless tools and pass intermediate artifacts between dependent operations. For this setting, we construct Shad-owBench, 524 tasks spanning tabular ensemble modeling, MapReduce analytics, and video analysis. Each task specifies a user goal, available inputs and configurations, public con-straints, and required deliverables. The agent selects tool calls based on these requirements and observations, while server-less tools execute operations and exchange outputs through artifact references. Executable graders check final deliver-ables, enabling joint evaluation of task success, completion time, token consumption, and runtime resource use. 
+
+Serverless foundation. ShadowBench adapts vSwarm’s Stacking Training, Map-Reduce, and Video Analytics bench-marks into individually callable agent tools [37]. We retain Stacking’s base-model training, prediction collection, and meta-model training, adding data preparation, robustness eval-uation, explanations, and packaging. We adapt MapReduce aggregation to taxi partitions and business ranges, adding coverage checks, comparisons, and export. We adapt Video decoding and SqueezeNet classification for CPU execution, adding summaries, comparisons, and evidence packaging. All three scenarios add typed artifact references, task-scoped state, public configuration catalogs, and grading contracts. 
+
+Task construction. We construct tasks from real datasets and executable analysis pipelines. We package computational operations as containerized tools deployed through Knative, with explicit argument schemas, output types, and artifact references. We define tasks combining these operations into a concrete deliverable, such as a model package, compari-son report, or video evidence package. Task definitions were generated using GPT-5.6-sol and reviewed by humans. Refer-ence executions and automated checks validate task contracts, including required outputs, input coverage, and grading rules. 
+
+Three computational scenarios. Stacking tasks build and deliver ensemble models from tabular datasets, potentially under multiple preparation or modeling profiles. Dependen-cies connect candidate predictions to ensembles and model artifacts to evaluation and packaging. MapReduce tasks an-alyze NYC TLC taxi records over specified business ranges and deliver comparison reports with supporting aggregates. Overlapping ranges share upstream computation, while sepa-rate comparisons advance as their inputs become ready. The example in Section 2.3 belongs to this scenario. Video tasks analyze video collections and deliver reports with supporting evidence. Tasks specify analysis requirements, selection rules, and evidence coverage; frame and classification provenance links reports to the material needed for subsequent compar-isons and packaging. 
+
+Workflow structures. Table 1 lists the 12 task families and their sizes. Across the three scenarios, these families cover in-dependent branches, shared intermediate results, branch-local progress, and result-dependent selection, connecting runtime graph structures to concrete task goals. 
+
+Grading, splits, and release. Each task includes an exe-cutable grader that checks submitted artifacts against task requirements. Checks cover model quality and required model reports, aggregation correctness and range coverage, or video selection and evidence provenance. We partition the tasks into 344 training, 52 validation, and 128 test tasks using dataset identities, taxi date windows, and video source and deriva-tion relationships. The test set comprises 48 Stacking, 32 MapReduce, and 48 Video tasks. We freeze task definitions, prompts, tool schemas, configuration catalogs, graders, and source manifests together. We plan to release ShadowBench 4Task family Tasks Key feature                          
+
+> Stacking
+> Independent modeling 74 Independent modeling profiles Shared model inputs 74 Shared candidates or predictions Local model progress 73 Per-profile evaluation, explanation, and packaging Diagnostic selection 75 Diagnostic-driven configuration selection
+> MapReduce
+> Basic aggregation 27 Aggregation and export over specified ranges Overlapping ranges 27 Shared partition aggregates across ranges Local report progress 27 Independent progress of two comparison reports Aggregate-based selection 27 Result-driven comparison selection
+> Video
+> Basic video analysis 30 Multi-clip analysis with reports and evidence Shared frame analysis 30 Shared classified frames across reports Local video progress 30 Per-clip summarization and delivery Evidence selection 30 Label-driven clip and evidence selection
+> All families 524
+
+Table 1: ShadowBench task families and unique task counts. with tool implementations, data preparation scripts, split man-ifests, deployment configurations, and execution and grading entry points. New tasks can reuse these tools by supplying inputs, public requirements, and a grading contract. 
+
+## 3.2 ShadowCast 
+
+ShadowCast predicts a continuation graph at an agent decision boundary. Its input includes public task requirements, tool configurations, the observed execution prefix, and available artifact metadata. Its output is a directed acyclic graph whose nodes represent prospective tool operations. Each node con-tains a tool identity, configuration parameters, and symbolic input references. A reference can identify an initial input, an existing prefix result, or the output of another predicted node. Predicted-output references define dependency edges. 
+
+Learning from execution prefixes. We collect serial Re-Act executions on ShadowBench’s training tasks and recon-struct dependencies from tool arguments and artifacts. Each decision prefix becomes an input example, and subsequent operations supervise tool selection, configuration selection, and input references. Artifact identities use symbolic repre-sentations, allowing the model to learn relationships such as “consume the output of this producer” across task instances. Collection-valued inputs preserve their members so merges and ensemble construction can express multiple predecessors. Training examples are weighted to give each source isolation unit equal total weight, distributed across its prefixes. 
+
+Predictor architecture. We train a separate compact predic-tor for each scenario. A two-layer Transformer encoder [36] with four attention heads and a hidden dimension of 64 en-codes the event history. We combine its representation with task features and a pooled representation of the available arti-fact memory. A recurrent decoder emits nodes through three learned decisions: a tool or end-of-graph symbol, a configu-ration or parameter template, and pointers to required inputs. Each emitted node’s symbolic output becomes available to later decoder steps. Type masks restrict pointer choices to compatible artifact kinds, and configuration masks select from the applicable catalog. Parameter templates can copy values from public task requirements. These pointers determine de-pendencies, while the runtime resolves their concrete artifact references. We train for 20 epochs using AdamW, teacher forcing, and tool, configuration, and pointer prediction losses. 
+
+Selecting the continuation graph. ShadowCast predicts from a fixed snapshot of the current public execution prefix and selects a continuation graph under a dependency horizon 
+
+H and a node budget K. H bounds dependency depth and K
+
+bounds the selected node count (Table 2). Selection preserves predicted order and retains required ancestors within the same budget; for example, a comparison retains its required aggre-gation and merge predecessors. ShadowCast passes this graph and symbolic inputs to ShadowForge for binding and execu-tion. The event encoder uses a bounded history window, while the runtime retains artifact identities and available results for binding and reuse. New calls and observations update the prefix for prediction at later decision boundaries. Section 4.4 evaluates prediction quality and cost, and result delivery. 
+
+## 3.3 ShadowForge 
+
+ShadowForge turns a selected graph into serverless invo-cations. It maintains a task-scoped artifact registry, opera-tion records, and a result vault that associates each execution with its inputs, configuration, state, and output. Binding and scheduling respond to both agent requests and tool comple-tions, allowing the runtime to advance through several depen-dency levels between model decisions. 
+
+Graph scope and execution capacity. Three controls deter-mine how much work the runtime can advance (Table 2). The 
+
+dependency horizon H bounds the selected continuation’s dependency depth. A node with no predicted predecessor has depth 1; a dependent node has depth one greater than its deep-est predicted predecessor. In the taxi example, aggregation, range merging, and comparison occupy depths 1, 2, and 3. Thus, H = 3 can expose all three stages to the runtime within one prediction window. Depth measures tool dependencies, in-dependently of LLM rounds. The node budget K bounds the total number of operations retained in that prediction window, across all branches and depths. Required predicted ances-tors consume the same budget, and a shared ancestor counts once. Increasing K retains a larger dependency graph, includ-ing more parallel branches. The background slot count S
+
+5Control Meaning and scope Horizon H Maximum dependency depth in one selected predic-tion graph. Node budget K Maximum selected nodes across all branches, includ-ing required predicted ancestors. Background slots S Maximum concurrent speculative tool operations per task; slots are reused as operations finish. 
+
+Table 2: Controls for graph scope and execution capacity. bounds concurrent speculative tool operations per task. A run-ning operation occupies a slot until it finishes; the scheduler then reuses the slot for another ready operation. 
+
+Binding operations. For each candidate, the binder resolves symbolic inputs against initial task inputs, observed results, and completed predicted producers. It materializes collection inputs, normalizes arguments, and checks input types, ver-sions, and execution eligibility. An operation becomes ready when its required inputs and applicable public conditions have been resolved. For example, a taxi range merge becomes executable after the registry contains compatible aggregates covering the required daily partitions. The binder checks the actual partition coverage and uses those aggregates to con-struct the merge input.Some parameters become available through intermediate observations. ShadowForge evaluates supported public selection rules using completed results and binds the corresponding parameters on predicted nodes. In MapReduce, an aggregate-based condition can determine the comparison policy. In Stacking, a completed dataset diagnos-tic can determine the authorized ensemble configuration. In Video, a report’s provenance identifies the frame set needed for its evidence package. Public policy checks also verify that the chosen configuration is allowed for the actual dataset and profile. These checks connect the predicted operation to the task’s current inputs and requirements before execution. 
+
+Advancing dependencies. The scheduler starts ready opera-tions while background slots are available. A completion reg-isters the output artifact, resolves references to that producer, and triggers another pass over the selected graph. Independent operations can run concurrently, and each successor can start as soon as its own predecessors complete. In the taxi example, the Friday aggregate can enable its range merge while aggre-gates for other days are still running. Once both ranges for a comparison are ready, that comparison can proceed without an intervening LLM request. Predicted tool identities also guide service preparation so that startup work can overlap with the computation that supplies their inputs. 
+
+Matching and reuse. ShadowForge assigns operations a canonical identity derived from task scope, tool and schema versions, normalized arguments, input artifact versions, and the execution environment. Aliases resolving to the same artifact share an identity, and collection normalization fol-lows each tool’s ordering semantics. This lets a formal agent request match the operation that the runtime has already pre-pared. If its result is ready and valid, the request returns that result. If the matching operation is running, the request joins it and waits for completion. Otherwise, the agent’s requested operation executes through the normal tool path. The same identity supports deduplication as successive prediction win-dows encounter previously started or completed work. 
+
+Execution lifecycle. Operation records track pending inputs, readiness, execution, completion, delivery, and termination. Failed predecessors block dependent operations from becom-ing ready; failed or invalid speculative results are not pub-lished. The runtime records binding decisions, execution out-comes, reuse, and publication against each operation’s identity. At the agent’s terminal submission, it closes the task to new speculative work and cancels remaining owned work. Arti-fact and execution records preserve provenance for validating returned results and accounting for task computation. 
+
+## 3.4 ShadowBridge 
+
+ShadowBridge exposes completed computation before the agent decides what to request next. It connects the result vault to the model input builder, delivering results with enough identity and provenance for the agent to use their references directly. This delivery boundary turns progress in the pre-dicted graph into fewer intermediate agent decisions. 
+
+Waiting for the current graph. Before the next LLM call, ShadowBridge freezes the accepted prediction graph and waits for ShadowForge to finish its executable nodes, includ-ing successors enabled by completed predecessors. Waiting ends when this work finishes or unresolved inputs prevent further progress. ShadowBridge then validates and publishes completed results together and rebuilds the model input. A watchdog handles execution faults, and task termination inter-rupts waiting. 
+
+Publishing usable evidence. ShadowBridge adds completed results to the conversation before the next model request, iden-tifying each operation, its arguments and configuration, its output and artifact references. A completed-operation index preserves these associations for reuse and submission, while a shared instruction identifies entries as actual tool outputs and directs the agent to reuse matching results. Stable serializa-tion avoids repeated presentation scaffolding. Model-visible outputs retain decision-relevant information: MapReduce ex-poses summaries and references instead of large tables, while Video summarizes thresholds, counts, selections, and cover-age. Full data remain in tool-accessible artifacts. The runtime reuses Inspect AI’s model and tool interfaces, integrating the three components through hooks around tool execution and model dispatch. Its summary-based context manager com-presses accumulated input at the configured threshold, while an evidence-retention adapter preserves tool outputs and arti-fact references. 6Method Execution strategy Result visibility Serial ReAct Requested calls, serially After each call Prewarm Prediction-driven prewarming After each call PASTE-like Advance execution of predicted graphs On matching requests Batch ReAct Agent-declared parallel calls After each batch LLMCompiler Planner-generated dependency graphs To the joiner  
+
+> ShadowTool Advance execution of predicted graphs Before the next decision
+
+Table 3: Compared execution and result-delivery strategies. 
+
+## 4 Evaluation 
+
+We evaluate ShadowTool through single-task comparisons, parameter studies, and shared-load experiments with Poisson arrivals. These experiments measure task success, completion time, token consumption, reasoning rounds, and resource use. 
+
+## 4.1 Experimental Setup 
+
+Workloads. We use ShadowBench’s 128 test tasks: 48 Stack-ing, 32 MapReduce, and 48 Video tasks, following the splits and grading rules in Section 3.1. They cover four held-out tab-ular dataset sources, eight disjoint taxi weeks, and four video source and derivation components. Validation tasks support predictor evaluation and load calibration. The parameter study uses a fixed subset of 36 tasks, with three per family and 12 per scenario. Success requires satisfying all task requirements checked by the frozen graders. 
+
+Methods. Table 3 summarizes the six methods. Serial Re-Act, Prewarm, PASTE-like, ShadowTool, and Batch ReAct share an Inspect-based harness, with method-specific exe-cution and delivery policies. Serial ReAct executes one re-quested tool at a time without predictive runtime optimization. Prewarm adds prediction-driven service preparation. PASTE-like adapts PASTE’s speculative execution approach [33] to our graph predictor and serverless tools, executing pre-dicted tool graphs ahead of demand while returning results only upon matching agent requests. ShadowTool is the com-plete runtime described in Section 3, including graph exe-cution, binding, and proactive delivery. Batch ReAct allows the model to issue multiple tool calls in a decision. LLM-Compiler uses its upstream planner, dependency scheduler, and joiner [12], adapted to the same task and tool interfaces. All methods receive the same public task requirements, tool contracts, and configuration catalogs, presented through their respective agent protocols. We configure ShadowTool and PASTE-like with H = 3, 
+
+K = 16, and S = 2. Prewarm uses the same horizon and node budget. Batch ReAct and LLMCompiler determine how many tool calls to include in each response or plan, subject to the task-level call budget. To align their execution concurrency with ShadowTool and PASTE-like, which each provide one foreground call and two speculative slots, we allow at most three business tool calls to execute simultaneously; additional ready calls wait for an available slot. All six methods cover the same 128 tasks with three executions per task, for 2,304 executions. LLMCompiler retains the upstream planner and joiner behavior, including its output parsing, in our adaptation. 
+
+Platform and model. Our two execution lanes each pair one LLM endpoint with two workers, each providing 64 logical CPUs and 62.6 GiB RAM. The endpoints share a four-RTX-5090 host running Qwen3.6-35B-A3B-FP8 with temperature 0, seed 42, thinking disabled, and a 4,096-token output limit. Each endpoint processes one model request at a time, with prefix caching disabled. We use Inspect AI 0.3.263, triggering context compression at 24,000 tokens with a 20,000-token summary target. Serial ReAct allows at most 50 action steps and permits earlier submission. Knative services use container concurrency one and minimum scale zero; business containers receive 2 GiB RAM and one CPU for Stacking or two CPUs for MapReduce and Video. 
+
+Single-task protocol and metrics. Each lane runs one task at a time in the main comparison and parameter study. Every task starts from a confirmed cold state; services can remain warm for reuse within the task. Task time runs from the measured agent execution start to its terminal state, including model re-quests, tool waiting, and graph waiting. Post-terminal scoring and resource cleanup are measured separately. Token counts sum the provider-reported input and output usage of all model requests, including submission and context-management re-quests. A reasoning round is a main agent decision request; LLMCompiler’s planner and joiner requests are separately re-ported as model API calls. We retain unsuccessful executions and intermediate errors in their measured outcomes. We average each task’s three executions, average tasks within a scenario, and weight the three scenarios equally in the main comparison. Relative reductions compare these aggregate means. All three executions use the same model seed. Parameter experiments use three repetitions on equal-sized subsets from each scenario. Source-clustered intervals use 5,000 paired bootstrap resamples, preserving each source component’s tasks and repetitions. For arriving workloads, we retain the 48:32:48 task mix and use the arrival seed as the system repetition unit. 
+
+Arriving-workload protocol. We compare Batch ReAct, PASTE-like, and ShadowTool under Poisson task arrivals at rate λ. Each lane admits up to C = 4 active tasks and B = 5concurrent business tool calls, including agent-requested and speculative work; these limits are selected through valida-tion measurements (Section 4.6). Each lane also provides two service-preparation slots, with speculative execution lim-ited to S = 2 slots per task. Methods replay identical task orders and arrival schedules for each seed, with method or-der rotated. Independent 16-way scoring is excluded from latency, which runs from planned arrival to agent termina-tion and includes admission waiting. On-time completion is 7Stacking MapReduce Video 020 40 60 80         
+
+> Seconds
+> (a) Task completion time
+> Stacking MapReduce Video 025 50 75 100
+> Tokens (thousands)  (b) Token consumption
+> Stacking MapReduce Video 0510
+> Requests / task
+> (c) Reasoning rounds
+> Serial ReAct Prewarm PASTE-like Batch ReAct ShadowTool
+
+Figure 3: Completion time and reasoning cost by scenario. Bars show means over tasks and repetitions; error bars span the three repetition means.                             
+
+> Method Success Time (s) Tokens Rounds Serial ReAct 384/384 59.53 90,981 12.58 Prewarm 384/384 38.32 91,810 12.64 PASTE-like 384/384 30.67 91,882 12.65 Batch ReAct 384/384 43.72 38,457 5.20 LLMCompiler 27/384 9.32 8,473 —
+> ShadowTool 384/384 31.48 24,662 3.14
+
+Table 4: Main comparison. Means weight scenarios equally and include failed executions. LLMCompiler uses two model API calls per execution on average. the fraction of all measurement arrivals that succeed within scenario-specific, validation-derived deadlines. Throughput counts successful completions within the measurement win-dow, including warmup tasks completing inside it; drain com-pletions are recorded separately. 
+
+## 4.2 End-to-End Effectiveness 
+
+Overall results. Table 4 reports success, mean task time, to-tal tokens, and reasoning rounds. ShadowTool completes all 384 executions successfully, as do Serial ReAct, Prewarm, PASTE-like, and Batch ReAct. Relative to Batch ReAct, Shad-owTool reduces mean completion time from 43.72 to 31.48 s (27.99%), total tokens from 38,457 to 24,662 (35.87%), and reasoning rounds from 5.20 to 3.14 (39.59%). Relative to Se-rial ReAct, the corresponding reductions are 47.11%, 72.89%, and 75.03%. Compared with PASTE-like, ShadowTool re-duces tokens by 73.16% and reasoning rounds by 75.15%, with mean completion time remaining largely unchanged. 
+
+Results by scenario. Figure 3 shows consistent token sav-ings across all three scenarios. ShadowTool reduces tokens by 64.65%–77.23% relative to Serial ReAct, Prewarm, and PASTE-like. Against Batch ReAct, reductions are 36.96%, 47.51%, and 22.70% for Stacking, MapReduce, and Video, respectively. ShadowTool also reduces completion time beyond both serial execution and existing optimizations. Compared with Serial ReAct, task time falls by 40.05%– 58.81% across scenarios. These gains persist against Pre-warm (11.10%–21.48%) and Batch ReAct, with reductions of 40.87%, 36.80%, and 15.36% in Stacking, MapReduce, and Video, respectively. Overall, completion time remains largely unchanged relative to PASTE-like. 
+
+LLMCompiler outcomes. LLMCompiler fails in 357 of 384 executions (92.97%); its 27 successes cover only nine MapRe-duce tasks. Among the failures, 342 encounter model-protocol errors and 15 fail task grading; 333 executions dispatch no business tool. On the 27 executions where both methods succeed, ShadowTool averages 19.42 s and 22,000 tokens, compared with LLMCompiler’s 23.35 s and 11,111 tokens. ShadowTool is 16.83% faster on this subset, while LLMCom-piler uses fewer tokens. However, these savings accompany a low overall success rate on the evaluated workflows. 
+
+Insight 1: ShadowTool combines reliable completion with lower latency and token cost than serial and batched exe-cution. It reduces reasoning cost beyond request-time reuse, while the evaluated planner-based approach struggles to achieve both speed and reliability. 
+
+## 4.3 How Result Delivery Reduces Reasoning 
+
+From completed work to fewer decisions. We revisit the taxi revenue task from Section 2.3. Serial ReAct uses 16 model decisions in each of its three executions: seven partition aggregations, four merges, two comparisons, two exports, and submission. PASTE-like retains the same 16 decisions and 136,545 tokens per execution, while reducing mean task time from 38.64 to 25.56 s. Its reuse mechanism supplies results when requested, preserving the sequence of agent decisions. ShadowTool completes the task in three decisions in every repetition, averaging 28,049 tokens and 23.70 s. The first de-cision initiates aggregation, and the runtime advances the predicted aggregation, merge, and comparison dependencies. Their results are available to the second decision, which re-quests report export. The final decision submits the completed reports. Batch ReAct takes five decisions, 46,916 tokens, and 35.74 s. Figure 4 aligns recorded model-request intervals for the first repetition of each method and shows ShadowTool’s 80 10 20 30 40     
+
+> Time (s)
+> ShadowTool Batch ReAct PASTE-like Serial ReAct 16 16 53
+> (a) Model requests
+> 010 20
+> Time (s)
+> Export Compare Merge Aggregate
+> 12 1
+> (b) Tool execution
+
+Figure 4: Taxi example, first repetition: (a) model requests and task completion; (b) ShadowTool execution and result publication. Numbers indicate reasoning rounds in (a) and published results in (b). Time is relative to each agent’s start. tool execution and result publication. Twelve results are pub-lished before the second model request and one before the third, making the comparisons and remaining report available for the next decisions. 
+
+Token savings arise across requests. Each additional deci-sion processes the task and accumulated observations again. Using actual totals across the 384 executions, PASTE-like makes 4,836 model calls and consumes 34.82 million tokens; ShadowTool makes 1,224 calls and consumes 9.54 million. Tokens per model call increase from 7,201 to 7,798, because each ShadowTool request can contain results from more com-pleted operations. The reduction in request count more than offsets that increase. Relative to Batch ReAct’s 2,001 calls and 14.50 million tokens, ShadowTool also uses fewer re-quests and fewer total tokens. In the scenario-weighted main table, ShadowTool consumes 24,075 input tokens and 587 output tokens per task, compared with Batch ReAct’s 36,988 and 1,469, and PASTE-like’s 90,402 and 1,480. Both input and output decrease, with repeated input accounting for most of the absolute savings. 
+
+Insight 2: Delivering completed results before the next decision lets the agent skip calls that merely request finished work. Fewer decisions more than offset the slightly larger context per request, reducing total token consumption. 
+
+## 4.4 Prediction and Delivery Analysis 
+
+Offline prediction quality. We evaluate the frozen check-points on 677 prefixes from 52 validation tasks using H = 3and K = 8. An exact-call match requires the tool, normalized parameters, and symbolic input references, including their predicted producers, to agree with the reference continuation. Table 5 reports micro-averaged precision, recall, and F1. Pre-cision ranges from 94.40% to 99.90%, and recall from 83.10% to 88.89%. These results quantify the selected graphs before online binding and delivery. 
+
+Online execution and delivery. We trace runtime opera-                
+
+> Scenario Prefixes Precision Recall F1 Stacking 342 94.72% 83.10% 88.53% MapReduce 211 99.90% 88.79% 94.02% Video 124 94.40% 88.89% 91.56%
+
+Table 5: Exact-call prediction quality on validation prefixes at H3/K8. Stacking MapReduce Video 0510    
+
+> Operations / task
+> (a) Delivered work
+> Stacking MapReduce Video 050 100 150
+> Prediction time (ms)
+> 31.7 146.5 29.4 64.7 15.5 35.6
+> (b) Median / P95
+> Completed Proactively published Reused on request
+
+Figure 5: Speculative result delivery (a) and prediction-path latency (b). In (b), bars show medians and whiskers show P95; annotations report both values. tion identities across all 384 ShadowTool executions. Stack-ing, MapReduce, and Video produce 1,755, 1,098, and 1,291 unique completed speculative operations, respectively. Of these, 1,645, 960, and 1,024 are proactively published; 110, 138, and 235 are supplied through matching agent requests. Figure 5(a) normalizes these counts per task. Counts dedu-plicate runtime keys within each execution, and publication and request-time reuse are recorded separately. Publication measures results made visible to the model; subsequent con-sumption requires tracing their references into later tool inputs or submission. Across the same runs, eligibility checks reject 12 speculative admissions, and tools return three MapReduce and nine Video error responses. Their recovery time and to-kens remain in the task totals. 
+
+Prediction-path cost. The Stacking, MapReduce, and Video predictors contain 173,786, 184,588, and 186,007 parame-ters, respectively. These executions contain 454, 267, and 503 completed prediction measurements. Figure 5(b) shows their recorded wall times. Median prediction-path times are 31.74, 29.40, 15.51 ms, and P95 values are 146.48, 64.65, 35.57 ms, respectively. The Stacking interval includes predictor IPC and candidate calibration/schema validation; MapReduce and Video use their recorded prediction-path timers. These intervals describe prediction processing within the runtime, separately from tool execution and current-graph waiting. 
+
+Insight 3: High prediction accuracy and millisecond-scale prediction latency enable most completed speculative re-sults to be delivered before the agent requests them. 
+
+94.5 Prediction Budget and Parallelism 
+
+We run ShadowTool on 36 tasks under 11 configurations, with three repetitions per task, producing 1,188 successful executions. The configurations vary H ∈ { 1, 2, 3} at K ∈{8, 16 } with S = 2; vary K ∈ { 4, 8, 16 } at H3/S2; and vary 
+
+S ∈ { 1, 2, 4} at H3 with K8 and K16. Shared configurations are counted once. Figure 6 organizes these measurements by the parameter varied. Each configuration contributes 108 exe-cutions, with equal representation from the three scenarios. 
+
+Node budget. At H3/S2, increasing K from 4 to 8 to 16 re-duces mean task time from 37.28 to 34.76 to 33.40 s, and total tokens from 42,312 to 32,810 to 26,068. The K8-to-K16 change reduces tokens by 20.55% and reasoning rounds by 20.36%, with a 3.92% reduction in time. More nodes allow the selected graph to cover additional branches and their required predecessors. Stacking and MapReduce show the largest to-ken reductions for this change, 25.20% and 32.96%; Video’s reduction is 4.20%. We therefore select K = 16: among the tested node budgets, it achieves the lowest mean task time and token consumption, with the larger graph primarily benefiting reasoning efficiency. 
+
+Dependency horizon. At K16/S2, H1, H2, and H3 take 42.83, 34.35, and 33.40 s and consume 50,582, 36,109, and 26,068 tokens, respectively. Extending H1 to H3 reduces rea-soning rounds from 6.26 to 3.30, allowing more dependent computation to complete between decisions. The H2-to-H3 token reduction is 27.81%, although the time reduction is 2.76%. The effect differs across workflows: at K16/S2, Stack-ing S2 uses three decisions on average with H2 and 4.78 with H3, with token consumption increasing from 18,032 to 34,414. We select H = 3 because it yields the lowest aggregate time and token consumption among the tested horizons; the main benefit of extending beyond H = 2 is fewer reasoning rounds and lower token cost. 
+
+Execution slots. At H3/K16, increasing S from one to two reduces time from 39.40 to 33.40 s (15.21%), while the mean number of reasoning rounds remains 3.30. Increasing S from two to four yields a further 0.78% time reduction, to 33.14 s, accompanied by 3.08% more tokens and 3.23% more sampled Pod CPU time. The source-clustered 95% bootstrap interval for this final time change spans a 2.62% reduction to a 0.65% increase. Four slots are faster on 18 of the 36 tasks after averaging repetitions. These results show diminishing returns beyond two slots: doubling concurrency to four adds little mean speedup while increasing token and CPU consumption. We therefore select S = 2, giving the main configuration H =
+
+3, K = 16, and S = 2. 
+
+Insight 4: Expanding prediction scope and execution par-allelism yields diminishing returns, motivating a balance between reasoning savings, latency, and resource cost. 1 2 3       
+
+> H (S=2)
+> 35 40
+> Time (s)
+> (a) Horizon
+> 4816
+> K (H3/S2)
+> (b) Nodes
+> 124
+> S (H=3)
+> (c) Slots
+> 30 40 50
+> Tokens (k)
+> K=8 K=16 Time Tokens
+
+Figure 6: Prediction and execution budgets. Solid curves use the shared left time axis; dashed curves use the shared right token axis. Shading spans the three repetition means. 
+
+## 4.6 Performance Under Arriving Workloads 
+
+To simulate independently arriving tasks contending for shared resources in production, we evaluate ShadowTool’s performance under Poisson task arrivals sharing model and tool resources. Each lane admits up to C active tasks sharing a budget of B concurrent business tool calls. We select B = 5and C = 4 on 24 validation tasks: increasing B from 3 to 5 reduces tool queueing and improves throughput for all three methods, while C = 4 is the smallest tested admission limit reaching at least 95% of each method’s best measured through-put at B = 5. This budget is the largest common candidate permitted by worker memory. ShadowTool, Batch ReAct, and PASTE-like use the same configuration and arrival schedules. 
+
+Calibrating arrival rates. Using this configuration, we mea-sure Batch ReAct’s successful completions per unit time dur-ing intervals when all four task slots in a lane are occupied and further tasks are queued. The measured rate is 5.13396 tasks/minute per lane; multiplying by two gives the platform reference estimate μref = 10 .2679 tasks/minute. An indepen-dent Poisson-arrival run at this rate completes all tasks suc-cessfully and satisfies the predefined queue-length and queue-growth criteria. We use this validated rate to normalize the offered load across methods. We replay Poisson arrivals at λ ∈ { 0.3, 0.6, 0.9, 1.1}μref ,corresponding to 3.08, 6.16, 9.24, and 11.29 tasks/minute across the platform. We term these low, medium, critical, and pressure loads, respectively. Three methods, four rates, and three arrival seeds produce 36 complete windows. Low and medium windows each contain 128 measurement arrivals; critical and pressure windows each contain 256. In total, the experiment contains 6,912 measurement arrivals and 1,194 warmup arrivals. All measurement tasks eventually succeed, with some completing during the drain period. We report latency and deadline completion for the measurement cohort, retaining the complete arrival-to-terminal interval. 
+
+Latency and deadline completion. ShadowTool has the low-est mean end-to-end latency at all four rates: 38.53, 39.11, 51.29, and 96.35 s. Relative to Batch ReAct, these are reduc-10 3.08 6.16 9.24 11.29 0100 200   
+
+> Seconds
+> (a) Mean latency
+> 3.08 6.16 9.24 11.29 050 100
+> Percent
+> (b) On time
+> 3.08 6.16 9.24 11.29 0100 200 300
+> Seconds
+> (c) P95 latency
+> Platform arrival rate (tasks / min)
+> Batch ReAct PASTE-like ShadowTool
+
+Figure 7: Performance under Poisson arrivals. In (a,b), lines show three-seed means, points show individual seeds, and whiskers show their range. Panel (c) reports pooled P95 la-tency. tions of 11.83%, 16.04%, 17.35%, and 28.80%. Relative to PASTE-like, the reductions are 2.25%, 11.11%, 27.54%, and 56.88%. The gap grows under critical and pressure loads, where admission waiting becomes a substantial part of com-pletion time. For on-time completion, all methods use the same validation-derived deadlines: 95.70 s for Stacking, 79.04 s for MapReduce, and 100.77 s for Video. At critical load, 91.67% of ShadowTool arrivals succeed within their deadlines, com-pared with 85.29% for Batch ReAct and 76.17% for PASTE-like. At pressure load, the rates are 50.78%, 30.99%, and 12.11%, respectively. Tail behavior also changes with load. ShadowTool’s pooled P95 is 6.63% above PASTE-like at low load and 0.32% above it at medium load; at critical and pressure loads, it is 24.27% and 44.30% lower. At pressure load the absolute P95 values are 193.75 s for ShadowTool, 252.84 s for Batch ReAct, and 347.85 s for PASTE-like. Fig-ure 7 presents mean latency, deadline completion, and pooled P95 in separate panels. All three methods retain a backlog at the end of the pressure windows; their eventual success includes draining that backlog. 
+
+Where the time is saved. At pressure load, Batch ReAct spends 89.11 s waiting for admission and 46.21 s active, for a total of 135.32 s per task. ShadowTool spends 54.13 s wait-ing and 42.22 s active, totaling 96.35 s. Of the 38.97 s mean latency difference, 34.98 s is the difference in admission wait-ing. PASTE-like spends 173.63 s waiting and 49.83 s active. The model endpoints are occupied for 29.45% of the mea-surement window under ShadowTool, compared with 60.11% under Batch ReAct and 75.19% under PASTE-like. Shadow-Tool makes 3.17 model requests per task, compared with 5.21 and 12.60. These measurements connect reduced model inter-action with lower endpoint occupancy and lower admission waiting in the shared system. Figure 8 separates the non-overlapping admission and ac-tive intervals and shows model occupancy alongside them. 
+
+Token consumption under load. ShadowTool maintains its Low Med. Crit. Press. 050 100 150 200    
+
+> Seconds / task
+> (a) Wait + active time
+> Low Med. Crit. Press. 020 40 60
+> Window occupied (%)  (b) LLM occupancy
+> Batch ReAct PASTE-like ShadowTool Active time (hatched)
+
+Figure 8: Admission waiting (solid) and active time (hatched), alongside model endpoint occupancy. Values average three arrival seeds. Low 3.08 Medium 6.16 Critical 9.24 Pressure 11.29   
+
+> Platform arrival rate (tasks / min)
+> 020 40 60 80 100
+> Tokens / task (thousands)
+> Batch ReAct PASTE-like ShadowTool
+
+Figure 9: Token consumption per measurement task under Poisson arrivals. Bars show three-seed means; dots show individual seed means. token savings across all four arrival rates (Figure 9), con-suming 72.43%–72.89% fewer tokens than PASTE-like and 33.76%–34.83% fewer than Batch ReAct. It averages 3.17– 3.21 model requests per task, compared with approximately 5.21 for Batch ReAct and 12.60 for PASTE-like. Fewer re-quests continue to offset the slightly larger context per deci-sion as load increases. Token accounting includes all model requests for measurement tasks through completion, including those finishing during draining. 
+
+Insight 5: Under concurrent task arrivals, fewer model decisions reduce model occupancy and admission wait-ing, widening ShadowTool’s latency advantage as load in-creases while preserving token savings. 
+
+## 4.7 Resource Use 
+
+Single-task tool cost. With equal weights across scenarios, ShadowTool consumes 29.15 sampled Pod CPU-seconds per task, compared with 30.17 for Batch ReAct, 29.86 for PASTE-like, and 25.34 for Prewarm. The corresponding CPU-request residency integrals are 307.91, 304.60, 315.51, and 346.56 core-seconds. Residency integrates declared CPU requests 11 Low Med. Crit. Press. 020 40 60   
+
+> Occupied (%)
+> (a) Tool-slot occupancy
+> Low Med. Crit. Press. 024
+> CPU (cores)
+> (b) CPU usage
+> Batch ReAct PASTE-like ShadowTool
+
+Figure 10: Tool resource use under Poisson arrivals, averaged over three matched windows. CPU usage is sampled CPU-seconds divided by window duration. over Pod lifetimes, whereas sampled CPU measures observed execution, including speculative and canceled work, service execution, and sidecars. ShadowTool’s tool CPU consumption is comparable to Batch ReAct and PASTE-like, and 15.01% higher than Prewarm. 
+
+Resource use under concurrent arrivals. At pressure load (Figure 10), ShadowTool occupies 65.38% of the shared busi-ness invocation budget, compared with 66.59% for Batch Re-Act and 52.57% for PASTE-like. Average sampled CPU usage is 3.91 cores, versus 3.68 and 3.44, respectively—increases of 6.33% and 13.55%. We divide each run’s sampled CPU-seconds by its measurement duration, then average the three runs. CPU accounting counts each unique Pod once, even when serving multiple tasks; warmup and drain remain sepa-rate. 
+
+Insight 6: ShadowTool delivers substantial latency and token savings with little additional tool CPU cost: compa-rable consumption on individual tasks and only a modest increase under concurrent arrivals. 
+
+## 5 Related Work 
+
+Agent Workflow Optimization. Agent methods and frame-works organize reasoning, tool use, and multi-agent inter-actions [40, 45]. Optimization systems tune prompts and component configurations [11, 41], generate and refine work-flows [15, 24, 46], and select execution plans for AI-powered analytics [17]. ReWOO separates planning from tool observa-tions to reduce repeated prompting [42], while LLMCompiler expresses tool dependencies to enable parallel execution [12]. These approaches optimize agent programs and tool requests; ShadowTool advances predicted computation and proactively delivers results while preserving decisions informed by inter-mediate observations. 
+
+Runtime and Serverless Optimization. Runtime systems exploit application context for LLM request scheduling [16, 20] and finer-grained dataflow for parallelism and pipelin-ing [28, 34]. Pie exposes programmable inference control [8], while HedraRAG coordinates generation and retrieval through graph transformations [9]. Sarathi-Serve improves inference scheduling through chunked prefill [1], and ServerlessLLM reduces model-loading and migration costs [6]. CacheBlend fuses cached retrieval contexts [43]; CacheGen compresses and streams KV state [19]; Preble jointly manages distributed prefix reuse and load balancing [31]. Dirigent and KUBE-DIRECT reduce serverless orchestration overhead [4, 26]. Serverless systems optimize cold starts through workload-aware provisioning and prewarming [5, 29], coordinate re-source allocation across workflow stages [22, 50], and reduce communication through locality, data passing, and function placement [14, 21, 30]. DAG transformations and resource-aware merging further reduce workflow overhead [23, 47]. SpecFaaS overlaps dependent functions using control predic-tion and memoized inputs, validating speculation before com-mitting outputs [32]. For agentic workloads, Murakkab sep-arates declarative workflows from execution configurations to jointly optimize model selection, hardware mapping, and orchestration [3]; FAME provides QoS-aware asynchronous service orchestration [13]. PASTE predicts concrete future tool calls, overlaps them with model generation, and jointly schedules tool work and returning LLM sessions; speculative results become visible when the model confirms matching calls [33]. ShadowTool proactively delivers results from an executed continuation graph before the next model request, eliminating intermediate requests for completed work and their repeated context processing. 
+
+## 6 Conclusion 
+
+ShadowTool connects serverless execution with agent rea-soning through proactive result delivery. By predicting tool graphs, binding inputs at runtime, and delivering completed results before the next decision, it advances computation with fewer model interactions. Across ShadowBench’s three scenarios, single-task comparisons, parameter ablations, and Poisson-arrival experiments demonstrate substantial interac-tion and token savings, improved execution efficiency, and lower latency under shared load at modest tool resource cost. Future work includes using execution feedback to adapt graph prediction, prediction budgets, and delivery policies to evolv-ing workflows and changing load. 
+
+## References 
+
+[1] Amey Agrawal, Nitin Kedia, Ashish Panwar, Jayashree Mohan, Nipun Kwatra, Bhargav Gulavani, Alexey Tu-manov, and Ramachandran Ramjee. Taming throughput-latency tradeoff in LLM inference with Sarathi-Serve. In Proceedings of the 18th USENIX Symposium on Operating Systems Design and Implementation .12 USENIX Association, 2024. https://www.usenix. org/conference/osdi24/presentation/agrawal .[2] Amazon Web Services. Configure Lambda functions to send information that an Amazon Bedrock agent elicits from the user. Amazon Bedrock User Guide. Accessed November 7, 2026. 
+
+https://docs.aws.amazon.com/bedrock/latest/ userguide/agents-lambda.html .[3] Gohar Irfan Chaudhry, Esha Choukse, Haoran Qiu, Íñigo Goiri, Rodrigo Fonseca, Adam Belay, and Ricardo Bian-chini. Murakkab: Resource-efficient agentic workflow orchestration in cloud platforms. In 20th USENIX Sym-posium on Operating Systems Design and Implemen-tation (OSDI 26) , pages 567–587. USENIX Associa-tion, 2026. https://www.usenix.org/conference/ osdi26/presentation/chaudhry .[4] Lazar Cvetkovi´ c, François Costa, Mihajlo Djokic, Michal Friedman, and Ana Klimovic. Dirigent: Lightweight serverless orchestration. In Proceedings of the ACM SIGOPS 30th Symposium on Operating Sys-tems Principles , pages 369–384. ACM, 2024. https: //doi.org/10.1145/3694715.3695966 .[5] Nilanjan Daw, Umesh Bellur, and Purushottam Kulka-rni. Xanadu: Mitigating cascading cold starts in serverless function chain deployments. In Proceed-ings of the 21st International Middleware Conference .ACM, 2020. https://www.cse.iitb.ac.in/~puru/ courses/spring22/downloads/xanadu.pdf .[6] Yao Fu, Leyang Xue, Yeqi Huang, Andrei-Octavian Brabete, Dmitrii Ustiugov, Yuvraj Patel, and Luo Mai. ServerlessLLM: Low-latency serverless inference for large language models. In Proceedings of the 18th USENIX Symposium on Operating Systems Design and Implementation , pages 135–153. USENIX Associa-tion, 2024. https://www.usenix.org/conference/ osdi24/presentation/fu .[7] In Gim, Guojun Chen, Seung seob Lee, Nikhil Sarda, Anurag Khandelwal, and Lin Zhong. Prompt Cache: Modular attention reuse for low-latency inference. In 
+
+Proceedings of Machine Learning and Systems , vol-ume 6, 2024. Conference proceedings. [8] In Gim, Zhiyao Ma, Seung seob Lee, and Lin Zhong. Pie: A programmable serving system for emerging LLM applications. In Proceedings of the ACM SIGOPS 31st Symposium on Operating Systems Principles .ACM, 2025. https://doi.org/10.1145/3731569. 3764814 .[9] Zhengding Hu, Vibha Murthy, Zaifeng Pan, Wanlu Li, Xiaoyi Fang, Yufei Ding, and Yuke Wang. HedraRAG: Co-optimizing generation and retrieval for heteroge-neous RAG workflows. In Proceedings of the ACM SIGOPS 31st Symposium on Operating Systems Prin-ciples . ACM, 2025. https://doi.org/10.1145/ 3731569.3764806 .[10] Yinsicheng Jiang, Yeqi Huang, Liang Cheng, Cheng Deng, Xuan Sun, and Luo Mai. ContextPilot: Fast long-context inference via context reuse. In Proceedings of Machine Learning and Systems , volume 8, 2026. Con-ference proceedings. [11] Omar Khattab, Arnav Singhvi, Paridhi Maheshwari, Zhiyuan Zhang, Keshav Santhanam, Sri Vardhamanan, Saiful Haq, Ashutosh Sharma, Thomas T. Joshi, Hanna Moazam, Heather Miller, Matei Zaharia, and Christo-pher Potts. DSPy: Compiling declarative language model calls into self-improving pipelines. In Interna-tional Conference on Learning Representations , 2024. 
+
+https://arxiv.org/abs/2310.03714 .[12] Sehoon Kim, Suhong Moon, Ryan Tabrizi, Nicholas Lee, Michael W. Mahoney, Kurt Keutzer, and Amir Gholami. An LLM compiler for parallel function call-ing. In Proceedings of the 41st International Confer-ence on Machine Learning , volume 235 of Proceedings of Machine Learning Research , pages 24370–24391. PMLR, 2024. https://proceedings.mlr.press/ v235/kim24y.html .[13] Haseeb Abdullah Kollorath, Vaibhav Jha, Varad Kulka-rni, Vinay, Nikhil Reddy, Anand Eswaran, Praveen Jayachandran, and Yogesh Simmhan. FAME: QoS-aware async service orchestration for agentic work-flows. arXiv:2601.14735v3, 2026. Extended version of an ICWS 2026 paper, as identified by the authors. 
+
+https://arxiv.org/abs/2601.14735v3 .[14] Swaroop Kotni, Ajay Nayak, Vinod Ganapathy, and Arkaprava Basu. Faastlane: Accelerating function-as-a-service workflows. In 2021 USENIX Annual Tech-nical Conference (USENIX ATC 21) , pages 805–820. USENIX Association, 2021. https://www.usenix. org/conference/atc21/presentation/kotni .[15] Zelong Li, Shuyuan Xu, Kai Mei, Wenyue Hua, Balaji Rama, Om Raheja, Hao Wang, He Zhu, and Yongfeng Zhang. AutoFlow: Automated workflow generation for large language model agents. arXiv:2407.12821, 2024. 
+
+https://arxiv.org/abs/2407.12821 .[16] Chaofan Lin, Zhenhua Han, Chengruidong Zhang, Yuqing Yang, Fan Yang, Chen Chen, and Lili Qiu. Parrot: Efficient serving of LLM-based applications with semantic variable. In 18th USENIX Sympo-sium on Operating Systems Design and Implementa-tion (OSDI 24) , pages 929–945. USENIX Associa-13 tion, 2024. https://www.usenix.org/conference/ osdi24/presentation/lin-chaofan .[17] Chunwei Liu, Matthew Russo, Michael Cafarella, Lei Cao, Peter Baile Chen, Zui Chen, Michael Franklin, Tim Kraska, Samuel Madden, Rana Shahout, and Gerardo Vitagliano. Palimpzest: Optimizing AI-powered ana-lytics with declarative query processing. In Confer-ence on Innovative Data Systems Research (CIDR) ,2025. https://vldb.org/cidrdb/papers/2025/ p12-liu.pdf .[18] Xiao Liu, Hao Yu, Hanchen Zhang, Yifan Xu, Xu-anyu Lei, Hanyu Lai, Yu Gu, Hangliang Ding, Kaiwen Men, Kejuan Yang, Shudan Zhang, Xiang Deng, Ao-han Zeng, Zhengxiao Du, Chenhui Zhang, Sheng Shen, Tianjun Zhang, Yu Su, Huan Sun, Minlie Huang, Yux-iao Dong, and Jie Tang. AgentBench: Evaluating LLMs as agents. In Proceedings of the International Confer-ence on Learning Representations , 2024. Conference proceedings. [19] Yuhan Liu, Hanchen Li, Yihua Cheng, Siddhant Ray, Yuyang Huang, Qizheng Zhang, Kuntai Du, Jiayi Yao, Shan Lu, Ganesh Ananthanarayanan, Michael Maire, Henry Hoffmann, Ari Holtzman, and Junchen Jiang. CacheGen: KV cache compression and streaming for fast large language model serving. In Proceedings of the ACM SIGCOMM 2024 Conference , pages 38–56. ACM, 2024. https://doi.org/10.1145/3651890. 3672274 .[20] Michael Luo, Xiaoxiang Shi, Colin Cai, Tianjun Zhang, Justin Wong, Yichuan Wang, Chi Wang, Yanping Huang, Zhifeng Chen, Joseph E. Gonzalez, and Ion Sto-ica. Agentix: An efficient serving engine for LLM agents as general programs. In 23rd USENIX Sympo-sium on Networked Systems Design and Implementa-tion (NSDI 26) , pages 2443–2459. USENIX Associa-tion, 2026. https://www.usenix.org/conference/ nsdi26/presentation/luo .[21] Ashraf Mahgoub, Karthick Shankar, Subrata Mitra, Ana Klimovic, Somali Chaterji, and Saurabh Bagchi. SONIC: Application-aware data passing for chained serverless applications. In 2021 USENIX Annual Tech-nical Conference (USENIX ATC 21) , pages 285–301. USENIX Association, 2021. https://www.usenix. org/conference/atc21/presentation/mahgoub .[22] Ashraf Mahgoub, Edgardo Barsallo Yi, Karthick Shankar, Sameh Elnikety, Somali Chaterji, and Saurabh Bagchi. ORION and the three rights: Sizing, bundling, and prewarming for serverless DAGs. In 16th USENIX Symposium on Operating Systems Design and Imple-mentation (OSDI 22) , pages 303–320. USENIX Associa-tion, 2022. https://www.usenix.org/conference/ osdi22/presentation/mahgoub .[23] Ashraf Mahgoub, Edgardo Barsallo Yi, Karthick Shankar, Eshaan Minocha, Sameh Elnikety, Saurabh Bagchi, and Somali Chaterji. WISEFUSE: Workload characterization and DAG transformation for server-less workflows. Proceedings of the ACM on Measure-ment and Analysis of Computing Systems , 6(2), 2022. Article 26. https://schaterji.io/publications/ 2022/wisefuse/ .[24] Boye Niu, Yiliao Song, Kai Lian, Yifan Shen, Yu Yao, Kun Zhang, and Tongliang Liu. Flow: Modularized agentic workflow automation. In International Con-ference on Learning Representations , 2025. https: //arxiv.org/abs/2501.07834 .[25] Shishir G. Patil, Tianjun Zhang, Xin Wang, and Joseph E. Gonzalez. Gorilla: Large language model connected with massive APIs. In Advances in Neural Informa-tion Processing Systems , volume 37, 2024. Conference proceedings. [26] Sheng Qi, Zhiquan Zhang, Xuanzhe Liu, and Xin Jin. KUBEDIRECT: Unleashing the full power of the clus-ter manager for serverless computing. In Proceedings of the 23rd USENIX Symposium on Networked Sys-tems Design and Implementation , pages 1341–1357. USENIX Association, 2026. https://www.usenix. org/conference/nsdi26/presentation/qi .[27] Yujia Qin, Shihao Liang, Yining Ye, Kunlun Zhu, Lan Yan, Yaxi Lu, Yankai Lin, Xin Cong, Xiangru Tang, Bill Qian, Sihan Zhao, Lauren Hong, Runchu Tian, Ruob-ing Xie, Jie Zhou, Mark Gerstein, Dahai Li, Zhiyuan Liu, and Maosong Sun. ToolLLM: Facilitating large language models to master 16000+ real-world APIs. In 
+
+Proceedings of the International Conference on Learn-ing Representations , 2024. Conference proceedings. [28] Deepti Raghavan, Keshav Santhanam, Muham-mad Shahir Rahman, Nayani Modugula, Luis Gaspar Schroeder, Maximilien Cura, Houjun Liu, Pratiksha Thaker, Philip Levis, and Matei Zaharia. Alto: Orchestrating distributed compound AI systems with nested ancestry. arXiv:2403.04311v3, 2025. 
+
+https://arxiv.org/abs/2403.04311v3 .[29] Mohammad Shahrad, Rodrigo Fonseca, Inigo Goiri, Go-har Chaudhry, Paul Batum, Jason Cooke, Eduardo Lau-reano, Colby Tresness, Mark Russinovich, and Ricardo Bianchini. Serverless in the wild: Characterizing and optimizing the serverless workload at a large cloud provider. In 2020 USENIX Annual Technical Conference 
+
+14 (USENIX ATC 20) , pages 205–218. USENIX Associa-tion, 2020. https://www.usenix.org/conference/ atc20/presentation/shahrad .[30] Vikram Sreekanti, Chenggang Wu, Xiayue Charles Lin, Johann Schleier-Smith, Jose M. Faleiro, Joseph E. Gonzalez, Joseph M. Hellerstein, and Alexey Tu-manov. Cloudburst: Stateful functions-as-a-service. 
+
+Proceedings of the VLDB Endowment , 13(11):2438– 2452, 2020. https://www.vldb.org/pvldb/vol13/ p2438-sreekanti.pdf .[31] Vikranth Srivatsa, Zijian He, Reyna Abhyankar, Dong-ming Li, and Yiying Zhang. Preble: Efficient distributed prompt scheduling for LLM serving. In Proceedings of the International Conference on Learning Representa-tions , 2025. Conference proceedings. [32] Jovan Stojkovic, Tianyin Xu, Hubertus Franke, and Josep Torrellas. SpecFaaS: Accelerating server-less applications with speculative function execution. In 2023 IEEE International Symposium on High-Performance Computer Architecture (HPCA) , pages 814–827. IEEE, 2023. https://doi.org/10.1109/ HPCA56546.2023.10071120 .[33] Yifan Sui, Han Zhao, Rui Ma, Zhiyuan He, Hao Wang, Jianxun Li, Kaiqiang Xu, Kai Chen, and Yuqing Yang. Parallelizing tool execution and LLM generation for low-latency agent serving. arXiv:2603.18897v3, 2026. 
+
+https://arxiv.org/abs/2603.18897v3 .[34] Xin Tan, Yimin Jiang, Yitao Yang, and Hong Xu. To-wards end-to-end optimization of LLM-based applica-tions with Ayo. In Proceedings of the 30th ACM Inter-national Conference on Architectural Support for Pro-gramming Languages and Operating Systems , volume 2, pages 1302–1316. ACM, 2025. https://doi.org/10. 1145/3676641.3716278 .[35] UK AI Security Institute and Meridian Labs. Inspect AI: An open-source framework for large language model evaluations. Open-source software. Version 0.3.263 used in this work. https://inspect.aisi.org.uk/ .Accessed November 8, 2026. [36] Ashish Vaswani, Noam Shazeer, Niki Parmar, Jakob Uszkoreit, Llion Jones, Aidan N. Gomez, Lukasz Kaiser, and Illia Polosukhin. Attention is all you need. In 
+
+Advances in Neural Information Processing Systems ,volume 30, 2017. Conference proceedings. [37] vHive Ecosystem Contributors. vSwarm: A suite of representative serverless benchmarks. Open-source soft-ware. https://github.com/vhive-serverless/ vSwarm . Accessed November 7, 2026. [38] Jize Wang, Zerun Ma, Yining Li, Songyang Zhang, Cail-ian Chen, Kai Chen, and Xinyi Le. GTA: A benchmark for general tool agents. In Advances in Neural Infor-mation Processing Systems , volume 37, pages 75749– 75790, 2024. Conference proceedings. [39] Xingyao Wang, Yangyi Chen, Lifan Yuan, Yizhe Zhang, Yunzhu Li, Hao Peng, and Heng Ji. Executable code actions elicit better LLM agents. In Proceedings of the 41st International Conference on Machine Learn-ing , volume 235 of Proceedings of Machine Learning Research , pages 50208–50232. PMLR, 2024. https: //proceedings.mlr.press/v235/wang24h.html .[40] Qingyun Wu, Gagan Bansal, Jieyu Zhang, Yiran Wu, Beibin Li, Erkang Zhu, Li Jiang, Xiaoyun Zhang, Shaokun Zhang, Jiale Liu, Ahmed Awadallah, Ryen W. White, Doug Burger, and Chi Wang. AutoGen: En-abling next-gen LLM applications via multi-agent con-versations. In First Conference on Language Modeling (COLM) , 2024. https://openreview.net/forum? id=BAakY1hNKS .[41] Shirley Wu, Parth Sarthi, Shiyu Zhao, Aaron Lee, Herumb Shandilya, Adrian Mladenic Grobelnik, Nuren-dra Choudhary, Eddie Huang, Karthik Subbian, Linjun Zhang, Diyi Yang, James Zou, and Jure Leskovec. Op-timas: Optimizing compound AI systems with glob-ally aligned local rewards. In International Confer-ence on Learning Representations , 2026. https:// openreview.net/forum?id=A3VDbR9arh .[42] Binfeng Xu, Zhiyuan Peng, Bowen Lei, Subhabrata Mukherjee, Yuchen Liu, and Dongkuan Xu. ReWOO: Decoupling reasoning from observations for efficient augmented language models. arXiv:2305.18323, 2023. 
+
+https://arxiv.org/abs/2305.18323 .[43] Jiayi Yao, Hanchen Li, Yuhan Liu, Siddhant Ray, Yi-hua Cheng, Qizheng Zhang, Kuntai Du, Shan Lu, and Junchen Jiang. CacheBlend: Fast large language model serving for RAG with cached knowledge fusion. In 
+
+Proceedings of the Twentieth European Conference on Computer Systems . ACM, 2025. https://doi.org/ 10.1145/3689031.3696098 .[44] Shunyu Yao, Noah Shinn, Pedram Razavi, and Karthik Narasimhan. τ-bench: A benchmark for tool-agent-user interaction in real-world domains. In Proceedings of the International Conference on Learning Representa-tions , 2025. https://openreview.net/forum?id= roNSXZpUDN .[45] Shunyu Yao, Jeffrey Zhao, Dian Yu, Nan Du, Izhak Shafran, Karthik Narasimhan, and Yuan Cao. ReAct: Synergizing reasoning and acting in language models. 15 In International Conference on Learning Representa-tions , 2023. https://arxiv.org/abs/2210.03629 .[46] Jiayi Zhang, Jinyu Xiang, Zhaoyang Yu, Fengwei Teng, Xionghui Chen, Jiaqi Chen, Mingchen Zhuge, Xin Cheng, Sirui Hong, Jinlin Wang, Bingnan Zheng, Bang Liu, Yuyu Luo, and Chenglin Wu. AFlow: Automat-ing agentic workflow generation. In International Con-ference on Learning Representations , 2025. https: //arxiv.org/abs/2410.10762 .[47] Yuxuan Zhang and Sebastian Angel. Quilt: Resource-aware merging of serverless workflows. In Proceedings of the ACM SIGOPS 31st Symposium on Operating Sys-tems Principles . ACM, 2025. https://doi.org/10. 1145/3731569.3764830 .[48] Lianmin Zheng, Liangsheng Yin, Zhiqiang Xie, Chuyue Sun, Jeff Huang, Cody Hao Yu, Shiyi Cao, Christos Kozyrakis, Ion Stoica, Joseph E. Gonzalez, Clark Bar-rett, and Ying Sheng. SGLang: Efficient execution of structured language model programs. In Advances in Neural Information Processing Systems , volume 37, 2024. Conference proceedings. [49] Shuyan Zhou, Frank F. Xu, Hao Zhu, Xuhui Zhou, Robert Lo, Abishek Sridhar, Xianyi Cheng, Tianyue Ou, Yonatan Bisk, Daniel Fried, Uri Alon, and Graham Neubig. WebArena: A realistic web environment for building autonomous agents. In Proceedings of the In-ternational Conference on Learning Representations ,2024. Conference proceedings. [50] Zhuangzhuang Zhou, Yanqi Zhang, and Christina De-limitrou. AQUATOPE: QoS-and-uncertainty-aware re-source management for multi-stage serverless work-flows. In Proceedings of the 28th ACM Interna-tional Conference on Architectural Support for Pro-gramming Languages and Operating Systems , volume 1. ACM, 2023. https://people.csail.mit.edu/ delimitrou/papers/2023.asplos.aquatope.pdf .16

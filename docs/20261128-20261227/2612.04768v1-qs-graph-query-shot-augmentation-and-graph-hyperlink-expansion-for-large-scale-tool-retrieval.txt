@@ -1,0 +1,792 @@
+Title: QS-Graph: Query-Shot Augmentation and Graph Hyperlink Expansion for Large-Scale Tool Retrieval
+
+URL Source: https://arxiv.org/pdf/2612.04768v1
+
+Published Time: Fri, 11 Dec 2026 17:12:45 GMT
+
+Number of Pages: 12
+
+Markdown Content:
+# QS-Graph: Query-Shot Augmentation and Graph Hyperlink Expansion for Large-Scale Tool Retrieval 
+
+## Zhoucai Tang, Xiangpeng Li ∗, Yuan Su, Deqiang Ouyang, Ning Wang 
+
+Chongqing University tangzc@stu.cqu.edu.cn, xiangpengli.cs@gmail.com, suyuan25@cqu.edu.cn deqiangouyang@cqu.edu.cn, nwang5@cqu.edu.cn 
+
+Abstract 
+
+Large language model (LLM)-based agents increasingly rely on external tools to solve complex tasks, making accurate tool retrieval from large-scale repositories essential. Existing re-trieval methods, however, face two key limitations: the seman-tic mismatch between user queries and tool documents, and the failure to exploit structural dependencies among tools. We introduce QS-Graph, a training-free framework that addresses both limitations. Query-Shot Augmentation adaptively groups example queries into document-anchored intent prototypes, preserving diverse ways in which a tool may be requested. Graph Hyperlink Expansion aggregates these prototypes into a tool-level representation, propagates it over hierarchical and collaborative relations, and injects the resulting struc-tural residual into each prototype. Both enrichment opera-tions are performed at index time, so online retrieval requires only one query encoding, vector search, and lightweight pro-totype aggregation, without LLM calls or graph traversal. Us-ing query-shots sampled from historical queries, QS-Graph achieves performance competitive with the supervised state of the art on ToolBench without fine-tuning the embedding model. Furthermore, using only synthetic query-shots, QS-Graph outperforms existing baselines across the Web, Code, and Customized domains in ToolRex. 
+
+## Introduction 
+
+External tools extend the capabilities of LLMs beyond their parametric knowledge by providing access to search engines, software services, and executable APIs. Toolformer learns when and how to invoke such APIs, ReAct interleaves rea-soning with actions, and HuggingGPT coordinates special-ized models to solve multi-step tasks (Schick et al. 2023; Yao et al. 2022; Shen et al. 2023). Systems such as Tool-LLM and Gorilla further scale tool use to large and evolving API collections (Qin et al. 2024; Patil et al. 2024). As these collections grow, a tool-augmented agent must first retrieve a small set of relevant tools before planning or execution, making retrieval a critical interface between user intent and tool use. Tool retrieval remains difficult because user requests and tool documents expose different views of the same functionality. Users describe goals in natural language, whereas tool documents emphasize names, parameters, and implementation-oriented descriptions. Query generation and iterative LLM feedback improve retrieval by reformulating 
+
+> ∗
+
+Corresponding author. Copyright © 2027, Association for the Advancement of Artificial Intelligence (www.aaai.org). All rights reserved. 0.5 0.6 0.7 0.8    
+
+> Query ↔ tool-document cosine Density
+> (a) Semantic mismatch
+> Relevant tool Hardest irrelevant tool
+> −0.5 0.0 0.5 1.0
+> t-SNE-1
+> −0.5 0.0 0.5
+> t-SNE-2
+
+(b) Structural retrieval gap 
+
+> Top-5 positive Missed 1-hop Top-5 negative Ranks 6-20
+> historical_weather
+> rank=2, cos=0.706
+> find_places
+> rank=105, cos=0.601
+> query
+
+Figure 1: Two failure modes of dense tool retrieval with BGE-base-en-v1.5 on ToolBench G1. (a) Relevant query–tool pairs substantially overlap with their hardest irrelevant tools in cosine similarity, causing 62.4% of relevant pairs to be outranked. (b) For query 38411, historical_weather 
+
+is retrieved at rank 2, whereas its one-hop dependency 
+
+find_places is missed at rank 105 despite being required to resolve the queried location. The t-SNE coordinates are qualitative. Ranks and cosine similarity scores are computed in the original embedding space. user requests (Kachuee et al. 2025; Xu et al. 2024), while doc-ument expansion predicts likely queries or enriches under-documented tools with usage-oriented content (Nogueira et al. 2019; Chen et al. 2024; Lu et al. 2026). These ap-proaches reduce semantic mismatch, but they still represent each tool independently and therefore cannot exploit rela-tions among tools. This independence is restrictive for multi-tool tasks, where the required tools often share category, dependency, or co-usage relations. Tool graphs have consequently been used to search execution paths (Liu et al. 2024) and encode di-rected dependencies for downstream planning (Gao et al. 2026), while learned graph encoders have been incorporated into trained retrievers (Lin et al. 2025). Parameter-free graph convolution also provides a direct way to inject dependency information into tool retrieval (Gao et al. 2025). However, aggregating neighborhood information can dilute the query-aligned semantics of an individual tool. Effective structural enrichment must therefore incorporate relational evidence while explicitly preserving each tool’s own representation. Figure 1 illustrates two complementary retrieval failures: se-arXiv:2612.04768v1 [cs.CL] 3 Dec 2026 mantic mismatch makes relevant tools difficult to distinguish from hard negatives, while independent ranking overlooks structurally related tools with weak direct query alignment. Our core insight is that both challenges can be addressed at index time. We introduce QS-Graph , a training-free frame-work that enriches each tool along textual and structural dimensions. A query-shot is an example query that captures how a user may request a tool. Query-shots are synthesized from the tool document at cold start or sampled from his-torical query-tool associations when available. Query-Shot Augmentation adaptively groups these shots into document-anchored intent prototypes, preserving distinct ways in which the tool may be requested. Graph Hyperlink Expansion ag-gregates these intent prototypes according to their cluster support, propagates the resulting tool-level representation over hierarchical and collaborative relations, and injects the structural residual into each prototype. Both stages are com-pleted during indexing, so online retrieval requires only one query encoding, vector search, and lightweight prototype aggregation, without LLM calls or graph traversal. To sum-marize, our contributions are threefold: 
+
+• We formulate tool retrieval as a dual enrichment prob-lem and develop a training-free framework that combines user-facing textual evidence with structural relations en-tirely at index time. 
+
+• We introduce Query-Shot Intent Fusion to preserve di-verse usage intents as document-anchored prototypes and Residual Graph Propagation to incorporate structural ev-idence while preserving intent-specific semantics. 
+
+• We evaluate QS-Graph on ToolBench and ToolRex. With-out fine-tuning the embedding model, QS-Graph achieves state-of-the-art results at K = 5 and K = 10 with sam-pled query-shots on ToolBench and across all three Tool-Rex domains with synthetic query-shots. 
+
+## Related Work 
+
+Tool Use and Retrieval for Agents 
+
+Large and evolving tool repositories make retrieval a dis-tinct upstream problem for tool-using agents. ToolRet shows that models effective on conventional information-retrieval benchmarks can still struggle to match user intents with tools (Shi et al. 2025). Existing methods approach this problem through discrim-inative, generative, or agentic retrieval. MassTool learns query–tool matching with a two-tower architecture and query-centric graph convolution (Lin et al. 2025), whereas ToolGen represents tools as dedicated tokens and unifies retrieval and calling as generation (Wang et al. 2025). Meta-Tool follows a hypothesize–retrieve–invoke process for open-world function calling (Qin et al. 2025). Other systems place retrieval inside an iterative decision process: DTDR updates candidates as the tool-calling plan evolves, and AnyTool per-forms hierarchical search with self-reflection (Patel et al. 2026; Du, Wei, and Zhang 2024). QS-Graph instead retains a standard dense retriever and enriches its indexed represen-tations without encoder fine-tuning or online LLM calls. 
+
+Textual Enrichment for Retrieval 
+
+Textual enrichment addresses semantic mismatch from either the corpus or query side. On the corpus side, Doc2query established document expansion through pre-dicted queries (Nogueira et al. 2019), and Re-Invoke adapts this idea to tools by generating diverse invocation queries from tool documentation (Chen et al. 2024). EASYTOOL standardizes verbose tool documentation, while ToolRex expands under-documented tools with usage-oriented con-tent (Yuan et al. 2025; Lu et al. 2026). Related retrieval work enriches documents through factual decomposition or learned sparse lexical expansion (Li et al. 2025; Formal, Pi-wowarski, and Clinchant 2021). Query-side methods instead reformulate each request. HyDE generates a hypothetical document before dense re-trieval (Gao et al. 2023); LLM-based query generation and iterative feedback produce or refine retrieval queries for tools (Kachuee et al. 2025; Xu et al. 2024). QS-Graph per-forms its enrichment on the corpus side but, unlike conven-tional document expansion, retains multiple query intents as document-anchored prototypes. It then adds relational evi-dence to those prototypes at index time, leaving online re-trieval free of LLM generation. 
+
+Structure-Aware Tool Retrieval 
+
+Structure-aware retrieval exploits relations before the candi-date set is finalized. More broadly, GraphRAG organizes corpus entities for query-focused summarization, and G-Retriever retrieves subgraphs for textual graph question an-swering (Edge et al. 2024; He et al. 2024). In the tool do-main, Graph RAG-Tool Fusion combines vector retrieval with graph traversal to recover dependent tools (Lumer et al. 2025). These methods establish the value of structure but re-quire graph-aware processing during retrieval or generation. Tool Graph Retriever (TGR) is more closely related to our setting: it constructs a tool dependency graph and ap-plies parameter-free graph convolution to tool representa-tions (Gao et al. 2025). QS-Graph differs in two respects. It propagates over a heterogeneous domain-category-tool hier-archy augmented with collaborative tool edges, and it uses an explicit residual path to control how much of each tool’s original semantics is retained. The resulting prototype repre-sentations are precomputed, so online retrieval requires only vector search and lightweight prototype aggregation. Graphs also support downstream tool planning, a distinct stage from candidate retrieval. GRAFT internalizes depen-dency graphs with graph tokens (Gao et al. 2026), GTool supplies graph-encoded structural information to an LLM planner (Chen et al. 2025), and ControlLLM searches so-lution paths over a predefined tool graph (Liu et al. 2024). These methods optimize tool composition after or during selection; QS-Graph uses graph structure to improve which tools enter the candidate set in the first place. Across prior work, retrieval is improved at three stages: query reformulation before search (Gao et al. 2023; Kachuee et al. 2025; Xu et al. 2024), corpus expansion during index-ing (Nogueira et al. 2019; Chen et al. 2024; Lu et al. 2026), and graph-aware relation modeling (Lumer et al. 2025; Gao Search 1 2 3GetQuote Check 
+
+> Embedding Model
+> Tool document
+> Query-Shot 1 Query-Shot 2 Query-Shot k
+> Synthesizer
+
+𝐀 𝐀 
+
+𝐀 𝐀𝐀 
+
+Query-shot intent fusion 
+
+> Query-Shot N
+> …
+> Sampler
+
+Residual graph propagation    
+
+> Document representation Tool document repository Tool graph
+> Residual graph propagation Tools representation
+> What's Apple's current stock price, …?
+
+𝐀 θ Embedding Model 
+
+𝐀 θ
+
+> domain category tool
+> hierachical edge collaborative edge
+> User Query:
+> Top-K tools
+> Intent clustering
+
+𝐀 𝐀𝐀 ∗   
+
+> …
+> 𝐀 1𝐀 ∗
+> 𝐀 2𝐀 ∗
+> 𝐀 𝐀𝐀 ∗
+> 𝐀 𝐀, 𝐀 𝐀 =
+> 𝐀=1 𝐀 𝐀
+> softmax 𝐀
+> 1𝐀 𝐀 T𝐀 𝐀𝐀 ∗+ log𝐀 𝐀𝐀 𝐀 T𝐀 𝐀𝐀 ∗
+
+𝐀 𝐀 Figure 2: Overview of QS-Graph. Query-Shot Intent Fusion adaptively clusters synthetic or sampled query-shots into intent prototypes {eik }Ki 
+
+> k=1
+
+and fuses each prototype with the document representation di. Residual Graph Propagation operates on their cluster-support-weighted tool-level aggregation, propagating it over hierarchical and collaborative edges and injecting the resulting structural residual into each intent-specific representation through a gate. All tool representations are precomputed. At inference, the similarities between the user query q and a tool’s prototypes are smoothly aggregated to determine its retrieval score. et al. 2025; Lin et al. 2025). These choices leave complemen-tary limitations: online reformulation adds inference-time computation, independent expansion omits cross-tool evi-dence, and structural aggregation must preserve tool-specific semantics. QS-Graph addresses all three at index time using document-anchored intent prototypes and controlled resid-ual propagation, while retaining conventional dense-search inference. 
+
+## Methodology 
+
+Problem Formulation 
+
+Large-scale tool retrieval aims to identify, from a repository of candidate tools, the tools required to fulfill a user’s natural-language request. Formally, let T = {t1, t 2, . . . , t N } denote a corpus of N candidate tools. Each tool ti is represented by a structured textual document di. The document is assembled from available fields such as the tool name and category. It also includes a functional description, parameters, and metadata. Given a user query q, let T +(q) ⊆ T be the set of ground-truth tools required to fulfill it. The task is to rank the candidates and return a top-K set TK (q) that covers as many tools in T +(q) as possible. 
+
+Method Overview 
+
+We present QS-Graph, a training-free framework that com-bines Query-Shot Augmentation for textual enrichment with Graph Hyperlink Expansion for structural enrichment. Here, 
+
+training-free means that the embedding model does not need to be fine-tuned on tool-retrieval data. Query-Shot In-tent Fusion adaptively groups query-shots into document-anchored intent prototypes. Residual Graph Propagation takes their cluster-support-weighted tool-level aggregation as input, propagates it over the relation graph, and injects the resulting structural residual into each intent-specific repre-sentation through a gate. Both operations are performed at index time, so online retrieval requires only one query en-coding, vector search, and lightweight prototype aggregation. Figure 2 illustrates the overall framework of QS-Graph. 
+
+Query-Shot Augmentation 
+
+Tool documents describe capabilities through structured technical fields, whereas users formulate their requests in nat-ural language. Inspired by the document-to-query expansion paradigm of Doc2query (Nogueira et al. 2019), we associate each tool with example user queries, termed query-shots , to capture how its functionality may be requested. 
+
+Query-Shot Generation For each tool ti, we construct a query-shot set Qi = {qij }Mi 
+
+> j=1
+
+through either synthesis or sampling. Here, qij denotes the j-th query-shot for ti. The value Mi is the number of query-shots assigned to ti.
+
+Synthetic query-shots. At cold start, historical user queries are unavailable. We therefore use the DeepSeek-V4-Pro large language model (DeepSeek-AI 2026) to generate diverse hy-pothetical queries from each tool document. These queries cover different use cases, specificity levels, and user intents. The supplementary material provides the synthesis proce-dure and prompt templates. 
+
+Sampled query-shots. When historical query records or labeled training data are available, each query q′ in these data is paired with every tool in its ground-truth set T +(q′).These associations form query-tool pairs. For each ti, we sample the user queries paired with it as query-shots. We restrict sampling to the training split to prevent test leakage. 
+
+Query-Shot Intent Fusion Multiple query-shots may describe distinct usage intents of the same tool. Re-Invoke (Chen et al. 2024) concatenates each synthetic query with the tool document, encodes the resulting texts sepa-rately, and averages their embeddings into a single aug-mented tool representation. Although this representation consolidates information from multiple query-shots, collaps-ing them into a single embedding obscures intent-specific distinctions and may weaken alignment with queries express-ing different uses of the tool. To preserve these distinct usage intents, we introduce 
+
+Query-Shot Intent Fusion , which groups query-shots by in-tent and retains a document-anchored prototype for each group. Each query-shot is mapped by a shared pretrained encoder fθ to the representation qij = norm( fθ (qij )) ,where norm( x) = x/∥x∥2. To determine the number of intent clusters, multiple candidate counts are evalu-ated according to their semantic coverage. For each can-didate count K ∈ { 1, . . . , min {Kmax , M i}} , spherical K-means (Dhillon and Modha 2001) partitions the query-shot representations {qij }Mi 
+
+> j=1
+
+of tool ti into K clusters with in-dex sets {C (K) 
+
+> ik
+
+}Kk=1 . The normalized mean direction of each cluster defines a candidate intent prototype: 
+
+e(K) 
+
+> ik
+
+= norm 
+
+X
+
+> j∈C (K)
+> ik
+
+qij 
+
+ , k = 1 , . . . , K. (1) For each candidate K, every query-shot is matched to its most similar prototype, and the average of the resulting maximum cosine similarities defines the coverage score: 
+
+ci(K) = 1
+
+MiMiX
+
+> j=1
+
+max  
+
+> 1≤k≤K
+
+q⊤ 
+
+> ij
+
+e(K) 
+
+> ik
+
+. (2) A larger ci(K) indicates that the candidate prototypes rep-resent the query-shot set more closely. The final prototype count Ki is therefore selected as the smallest candidate whose semantic coverage reaches the threshold γ:
+
+Ki = min {K : ci(K) ≥ γ} . (3) Here, γ specifies the required average coverage. If the thresh-old is not reached, the largest admissible candidate is used. After selecting Ki, we abbreviate C(Ki) 
+
+> ik
+
+and e(Ki) 
+
+> ik
+
+as Cik and 
+
+eik , respectively. The adaptive clustering captures distinct usage intents while averaging out phrasing-level variations within each cluster. Each resulting prototype is anchored to the tool doc-ument through the following weighted fusion: 
+
+d∗ 
+
+> ik
+
+= norm( αdi + (1 − α)eik ) , k = 1 , . . . , K i. (4) The shared encoder represents the tool document as di =norm( fθ (di)) , and α ∈ [0 , 1] controls the strength of the document anchor. 
+
+Graph Hyperlink Expansion 
+
+Although Query-Shot Augmentation enriches each tool in-dependently, a multi-tool query may explicitly describe only some required tools and therefore have high direct similar-ity to them. Fulfilling the query may also require interme-diate or supporting tools that are not explicitly mentioned but are closely related to these directly matched tools (Qin et al. 2024; Gao et al. 2026). Graph Hyperlink Expansion 
+
+addresses this gap through training-free weighted propaga-tion over structural relations at index time, allowing directly matched and supporting tools to share semantic information. 
+
+Tool Graph Construction Building the tool graph by checking every tool pair for a collaborative relationship does not scale to large repositories. QS-Graph therefore leverages the dataset’s existing three-level domain-category-tool hier-archy and restricts collaborative-relation assessment to the comparatively small set of tools within each category. Formally, we represent the tool repository as a graph G =(V, E) with domain, category, and tool nodes. Its edge set contains hierarchical edges Ehier that encode membership and collaborative edges Ecollab that connect tools capable of working together. Hierarchical edges connect tools to categories and cate-gories to domains. For each candidate tool pair, an LLM examines both tool documents and determines whether the tools work together. Each tool node is initialized by aggregating its intent-specific representations according to their cluster support: 
+
+h(0)  
+
+> ti
+
+= norm 
+
+> Ki
+
+X
+
+> k=1
+
+|C ik |
+
+Mi
+
+d∗
+
+> ik
+
+!
+
+. (5) For each domain or category node v, let xv denote its textual information. This information may include its name or de-scription. We define sv = norm( fθ (xv )) . Let T (v) denote the descendant tools of v. We combine the node’s own textual semantics with the mean representation of these tools: 
+
+h(0)  
+
+> v
+
+= norm 
+
+sv + 1
+
+|T (v)|
+
+X 
+
+> ti∈T (v)
+
+h(0) 
+
+> ti
+
+ . (6) Stacking the representations of all three node types pro-duces the initial feature matrix H(0) for offline propagation. 
+
+Residual Graph Propagation To propagate information over the tool graph G, we construct a symmetric weighted adjacency matrix W ∈ R|V|×|V| . The edge weight [W]uv 
+
+serves as a propagation gate for messages from node u to node v. It is set to one for collaborative edges and to the nonnegative semantic similarity between endpoint represen-tations for hierarchical edges: 
+
+[W]uv =
+
+
+
+max 
+
+
+
+h(0) 
+
+> u
+> ⊤
+
+h(0)  
+
+> v
+
+, 0
+
+
+
+, (u, v ) ∈ E hier ,
+
+1, (u, v ) ∈ E collab .
+
+(7) TGR (Gao et al. 2025) adopts parameter-free GCN propa-gation with self-loops (Kipf and Welling 2016). Because its effective self-weight depends on node degree, neighborhood information may dominate the original semantics of densely connected tools. Instead of adding self-loops, we preserve each node’s representation through an explicit residual path while controlling the contribution of neighborhood informa-tion. The weighted adjacency matrix is first normalized as follows: 
+
+W = D−1/2WD −1/2, (8) where D is the regularized diagonal degree matrix of W,whose diagonal entries satisfy [D]uu = max {P 
+
+> v
+
+[W]uv , ε }for a small ε > 0. We then update each node by adding a scaled neighborhood aggregate to its current representation: 
+
+H(ℓ) = H(ℓ−1) + λWH (ℓ−1) , ℓ = 1 , . . . , L, (9) where λ ≥ 0 controls the contribution of neighborhood information, while the identity path explicitly preserves each node’s current representation. After L layers, H(L) 
+
+> ti
+
+contains both the initial tool-level semantics and the information ac-cumulated from graph-connected nodes. Replacing all prototypes with the propagated tool-level representation would erase intent-specific distinctions, while adding the full representation to each prototype would dupli-cate the initial tool-level semantics. We therefore retain only the structural residual introduced by graph propagation: 
+
+gi = H(L) 
+
+> ti
+
+− H(0)  
+
+> ti
+
+. (10) We inject this tool-level structural residual into each intent-specific representation: 
+
+h∗ 
+
+> ik
+
+= norm( d∗ 
+
+> ik
+
++ βgi) , k = 1 , . . . , K i, (11) where β ∈ [0 , 1] controls how much shared structural context enters each prototype. The direct path through d∗ 
+
+> ik
+
+anchors each intent; λ controls message propagation within the graph, while β controls its final influence on the prototypes. When 
+
+Ki = 1 , the formulation reduces to a single graph-enhanced prototype. 
+
+Retrieval 
+
+At index time, the graph-aware tool representations 
+
+{h∗
+
+> ik
+
+}Ki 
+
+> k=1
+
+are stored in a vector index. Domain and cate-gory nodes are used only for offline propagation. Given a query q, the encoder produces the normalized representation 
+
+q = norm( fθ (q)) . The relevance score between the query q
+
+and each tool ti is computed as: 
+
+s(q, t i) = 
+
+> Ki
+
+X
+
+> k=1
+
+softmax k
+
+ q⊤h∗
+
+> ik
+
+τ + log pik 
+
+
+
+q⊤h∗
+
+> ik
+
+. (12) Here, pik = |C ik |/M i denotes the cluster prior, and τ > 0 is the attention temperature. Tools are ranked by s(q, t i), and the top-K tools are returned. Online retrieval requires only one query encoding, vector search, and lightweight prototype aggregation, without LLM calls or graph traversal. 
+
+## Experiments 
+
+Experimental Setup 
+
+Datasets We evaluate QS-Graph on ToolBench (Qin et al. 2024) and ToolRex. For ToolBench, we follow the original study’s split protocol on the G1 subset, which comprises 10,439 APIs across diverse categories. Its test set includes 797 queries, 94.4% of which require multiple ground-truth APIs, and retrieval is performed against the entire corpus rather than category-specific candidate sets. To evaluate cross-domain generalization, we further use ToolRex (Lu et al. 2026), which contains 5,230 Web, 1,749 Code, and 982 Customized test queries. For all queries, re-trieval is performed against a shared corpus of 44,453 tool documents spanning the three domains. ToolRex provides historical queries and their corresponding ground-truth tools, but only for the APIGen and ToolBench subsets in the Web domain. 
+
+Metrics We report four retrieval metrics. Recall@ K mea-sures the proportion of ground-truth tools in T +(q) re-trieved within the top-K results, while Precision@ K mea-sures the proportion of retrieved tools that belong to T +(q).NDCG@ K additionally accounts for ranking positions by assigning greater weight to relevant tools ranked near the top. Following completeness-oriented tool retrieval (Qu et al. 2024), Completeness@ K equals 1 for a query if all tools in 
+
+T +(q) appear in the top-K results and 0 otherwise. Each metric is computed per query and then averaged over all test queries. We evaluate all metrics at K ∈ { 5, 10 , 20 }.
+
+Baselines On ToolBench, we include the lexical retrievers BM25 (Robertson and Zaragoza 2009) and TF-IDF (Sammut and Webb 2010). The dense baseline encodes the tool doc-uments with BGE-base-en-v1.5. Dense+BM25 combines its scores with BM25 after min-max normalization using equal weights, and Dense+Rerank reranks its top 50 candidates with BGE-reranker-base (Xiao et al. 2024). We further com-pare with Re-Invoke (Chen et al. 2024), which expands tool documents with synthetic queries, TGR (Gao et al. 2025), which propagates representations over a tool dependency graph, and the ToolLLM Retriever (Qin et al. 2024), a super-vised retriever fine-tuned on ToolBench. On ToolRex, we reuse BM25 and TF-IDF as lexical base-lines and evaluate pretrained Qwen3-Embedding models at the 0.6B, 4B, and 8B scales (Zhang et al. 2025). We ad-ditionally compare with the ToolRex Retriever (Lu et al. 2026), which fine-tunes the 0.6B and 4B Qwen3-Embedding models to obtain Tool-Embed-0.6B and Tool-Embed-4B, re-spectively. 
+
+Main Results 
+
+Results on ToolBench Table 1 shows that query-shot en-richment substantially improves retrieval. Re-Invoke already outperforms the dense baseline across all metrics under both synthetic and sampled query-shots. This consistent improve-ment indicates that query-shot enrichment improves align-ment between user queries and tool documents. Sampled query-shots consistently outperform their synthetic counter-parts, indicating that historical query-tool associations pro-vide more informative enrichment when available. QS-Graph consistently outperforms Re-Invoke across all metrics under both query-shot sources, with particularly large gains in Completeness@ K. These gains indicate that com-bining intent-preserving query-shot fusion with structural enrichment improves the recovery of complete tool sets near the top of the ranking. Without fine-tuning the embedding model, QS-Graph sam surpasses the supervised ToolLLM Re-triever across all four metrics at K = 5 and K = 10 and ranks second across all four metrics at K = 20 .
+
+Results on ToolRex Table 2 shows that QS-Graph achieves state-of-the-art performance under the shared-corpus set-ting of 44,453 tool documents. QS-Graph with Qwen3-Method Recall@ K Precision@ K NDCG@ K Completeness@ KK=5 K=10 K=20 K=5 K=10 K=20 K=5 K=10 K=20 K=5 K=10 K=20 BM25 51.84 59.38 66.14 22.91 13.31 7.43 48.01 51.15 53.33 37.01 46.93 55.08 TF-IDF 55.71 63.23 69.90 24.79 14.12 7.86 51.15 54.22 56.40 40.78 51.07 58.22 Dense baseline 61.81 72.44 80.25 26.80 15.90 8.84 56.80 61.23 63.75 45.42 59.85 70.51 Dense+BM25 62.84 70.97 77.60 27.85 15.87 8.70 58.45 61.83 63.98 47.68 59.85 68.51 Dense+Rerank 65.95 75.44 82.74 28.66 16.60 9.15 60.75 64.74 67.12 49.81 63.11 73.40 TGR 61.06 72.08 80.50 26.57 15.91 8.89 53.14 57.77 60.46 52.95 68.51 77.67 Re-Invoke syn 67.15 76.51 82.91 29.06 16.78 9.18 62.35 66.28 68.42 50.82 63.86 72.77 Re-Invoke sam 79.51 87.20 91.56 35.16 19.56 10.29 73.88 77.16 78.58 68.63 81.81 88.21 ToolLLM Retriever † 84.23 92.20 96.83 37.39 20.69 10.87 79.18 82.56 84.07 73.90 87.95 94.60 
+
+QS-Graph syn 74.05 83.42 87.89 32.65 18.63 9.85 68.82 72.76 74.23 63.61 77.54 84.07 QS-Graph sam 88.09 92.52 95.21 39.37 20.90 10.73 83.77 85.63 86.48 82.43 91.47 94.35 
+
+Table 1: ToolBench retrieval results (%). BGE-base-en-v1.5 is the default embedding model and Dense+Rerank additionally uses BGE-reranker-base. Best and second-best results are shown in bold and underlined, respectively. Subscripts syn and sam denote synthetic and sampled query-shots. † ToolLLM Retriever uses ToolBench-IR, a model fine-tuned on ToolBench. 
+
+Method Embedding Model Web Code Customized Avg. 
+
+R@10 N@10 C@10 R@10 N@10 C@10 R@10 N@10 C@10 R@10 N@10 C@10 BM25 – 39.62 30.88 30.40 31.89 25.24 29.10 21.99 19.36 14.15 31.17 25.16 24.55 TF-IDF – 41.68 31.31 31.93 23.75 16.25 20.93 26.45 22.65 14.05 30.63 23.40 22.30 Dense baseline Qwen3-Embedding-0.6B 54.32 43.43 42.98 45.39 33.96 42.71 36.73 31.62 23.12 45.48 36.34 36.27 Qwen3-Embedding-4B 54.65 43.12 43.86 54.56 41.80 51.06 39.68 33.30 24.95 49.63 39.41 39.96 Qwen3-Embedding-8B 54.07 43.04 42.87 55.27 41.79 52.20 40.53 33.74 25.56 49.96 39.52 40.21 ToolRex Retriever † Tool-Embed-0.6B 60.49 48.33 49.37 40.50 29.93 37.79 39.02 34.09 23.22 46.67 37.45 36.79 Tool-Embed-4B 62.65 50.87 51.51 46.18 35.00 42.60 41.03 36.53 24.13 49.95 40.80 39.41 QS-Graph syn Qwen3-Embedding-0.6B 64.36 52.75 55.12 59.24 44.65 58.38 44.20 37.45 26.48 55.93 44.95 46.66 Qwen3-Embedding-4B 66.21 54.72 56.65 65.57 51.28 64.89 45.49 38.70 26.37 59.09 48.23 49.30 
+
+Table 2: ToolRex retrieval results (%) across three domains. R@10, N@10, and C@10 denote Recall@10, NDCG@10, and Completeness@10, respectively. Best in bold , second-best underlined. † The ToolRex Retriever uses Tool-Embed, fine-tuned from Qwen3-Embedding for tool retrieval; QS-Graph uses synthetic query-shots without embedding model fine-tuning. Embedding-0.6B and Qwen3-Embedding-4B both outper-form their corresponding pretrained embedding baselines and the fine-tuned ToolRex Retriever across tools in the Web, Code, and Customized domains. The ToolRex Retriever is fine-tuned only on historical query-tool pairs from the APIGen and ToolBench subsets in the Web domain (Lu et al. 2026). Its improvements are therefore concentrated on Web tools, with weaker transfer to tools in the Code and Customized domains. In contrast, QS-Graph uses synthetic query-shots without fine-tuning the embedding model and improves performance consistently across all three domains, demonstrating strong cross-domain generalization. Scaling the backbone from 0.6B to 4B further improves Recall@10 and NDCG@10 in every domain, with the largest gains on Code. 
+
+Ablation Study 
+
+Table 3 shows that the effect of Graph Hyperlink Expansion depends strongly on the query-shot source. With synthetic query-shots, graph expansion improves all four metrics and raises Completeness@10 by 12.42 percentage points. With sampled query-shots, the corresponding gain is only 3.01 percentage points, as the query-shot-only variant is already strong. This contrast suggests that structural propagation is most beneficial when query-shots provide weaker semantic evidence, while offering smaller marginal gains when infor-mative historical query-tool associations are available. 
+
+Variant QSA GHE R@10 P@10 N@10 C@10 
+
+Dense baseline – – 72.44 15.90 61.23 59.85 QS-Graph w/o QSA – • 76.23 16.85 64.49 70.51 QS-Graph syn w/o GHE • – 77.61 17.03 66.79 65.12 QS-Graph sam w/o GHE • – 91.30 20.55 83.65 88.46 QS-Graph syn • • 83.42 18.63 72.76 77.54 QS-Graph sam • • 92.52 20.90 85.63 91.47 
+
+Table 3: Component ablation of QS-Graph on ToolBench. QSA denotes Query-Shot Augmentation, GHE denotes Graph Hyperlink Expansion, and • indicates that a com-ponent is enabled. Query-Shot Scale 
+
+Figure 3 examines the effect of the number of sampled query-shots. Even one shot improves over the dense baseline, and all four metrics increase as more shots are added. Using all available query-shots achieves the best results, showing that Query-Shot Augmentation benefits from accumulating historical query-tool associations. 80 84 88 92          
+
+> Score (%)
+> Recall@10 18 19 20 21
+> Precision@10 1 3 5 10 15 20 All
+> 70 75 80 85
+> Score (%)
+> NDCG@10 1 3 5 10 15 20 All
+> 75 80 85 90
+> Completeness@10
+
+Number of sampled query-shots 
+
+Figure 3: Effect of the number of sampled query-shots on ToolBench. All uses all available historical query-shots for each tool. 
+
+Query-Shot Fusion Strategy 
+
+To evaluate the benefit of preserving intent-specific proto-types, Graph Hyperlink Expansion is disabled, and Query-Shot Intent Fusion is compared with a Re-Invoke-style text-concatenation baseline (Text Concat) (Chen et al. 2024), as shown in Table 4. For each query-shot, this baseline con-catenates the query-shot with the corresponding tool doc-ument, encodes each concatenated text independently, and uniformly pools the resulting embeddings into a single tool representation. Both strategies use the same BGE-base-en-v1.5 backbone and query-shots. Query-Shot Intent Fusion outperforms Text Concat under both query-shot sources, with larger gains in the sampled setting. This result indicates that retaining document-anchored intent prototypes better pre-serves diverse request semantics than uniformly pooling all query-shots into one representation. 
+
+Graph Propagation Strategy 
+
+To isolate the propagation strategy, we disable Query-Shot Augmentation and compare Residual Graph Propagation with the dense baseline and the self-loop graph convolution used by TGR (Gao et al. 2025), as shown in Table 5. TGR improves Completeness@10 but reduces Recall@10 and NDCG@10 relative to the dense baseline, whereas RGP improves all four metrics over both baselines. This compar-ison shows the benefit of explicit self-retention when incor-porating neighborhood information.                             
+
+> Source Strategy R@10 P@10 N@10 C@10
+> –Dense baseline 72.44 15.90 61.23 59.85 Synthetic Text Concat 75.36 16.52 65.88 62.36 Intent Fusion (ours) 77.61 17.03 66.79 65.12
+> Sampled Text Concat 86.03 19.30 76.43 80.18 Intent Fusion (ours) 91.30 20.55 83.65 88.46
+
+Table 4: Comparison of query-shot fusion strategies without Graph Hyperlink Expansion. Synthetic results use three shots per tool; sampled results use all available training shots.                 
+
+> Method R@10 P@10 N@10 C@10
+> Dense baseline 72.44 15.90 61.23 59.85 TGR 72.08 15.91 57.77 68.51 RGP (ours) 76.23 16.85 64.49 70.51
+
+Table 5: Comparison of graph propagation strategies with-out Query-Shot Augmentation. RGP denotes Residual Graph Propagation. 
+
+Generalization to a Fine-Tuned Model 
+
+QS-Graph is applied to ToolBench-IR (Qin et al. 2024) with-out further fine-tuning to evaluate whether it can further improve retrieval performance. As shown in Table 6, both QS-Graph syn and QS-Graph sam outperform the ToolBench-IR baseline across all four metrics. These results demonstrate that QS-Graph complements supervised fine-tuning.                         
+
+> Method R@10 P@10 N@10 C@10
+> ToolBench-IR 92.20 20.69 82.56 87.95 Query-Shot syn 92.28 20.72 82.93 86.83 QS-Graph syn 93.93 21.15 84.60 91.34 Query-Shot sam 97.05 21.86 90.51 95.48 QS-Graph sam 97.85 22.06 90.28 97.37
+
+Table 6: Results with ToolBench-IR, a model fine-tuned on ToolBench. QS-Graph is applied without further fine-tuning. 
+
+## Conclusion 
+
+We introduced QS-Graph, a training-free framework that improves large-scale tool retrieval through complementary textual and structural enrichment. Query-Shot Intent Fusion preserves diverse usage intents as document-anchored pro-totypes, while Residual Graph Propagation injects relational evidence without erasing intent-specific semantics. Exper-iments on ToolBench and ToolRex show that QS-Graph is competitive with supervised retrieval on ToolBench and achieves the state-of-the-art performance across the three ToolRex domains. Ablations further confirm the complemen-tary benefits of query-shot enrichment and graph propaga-tion. Since all enrichment is performed at index time, online retrieval requires no graph traversal. Future work will focus on efficient prototype indexing for dynamic tool repositories. References 
+
+Chen, W.; Li, W.; Yao, D.; Meng, X.; Gong, C.; and Bi, J. 2025. GTool: Graph Enhanced Tool Planning with Large Language Model. arXiv preprint arXiv:2508.12725 .Chen, Y.; Yoon, J.; Sachan, D. S.; Wang, Q.; Cohen-Addad, V.; Bateni, M.; Lee, C.-Y.; and Pfister, T. 2024. Re-Invoke: Tool Invocation Rewriting for Zero-Shot Tool Retrieval. In 
+
+Findings of the Association for Computational Linguistics: EMNLP 2024 , 4705–4726. DeepSeek-AI. 2026. DeepSeek-V4: Towards Highly Effi-cient Million-Token Context Intelligence. arXiv preprint arXiv:2606.19348 .Dhillon, I. S.; and Modha, D. S. 2001. Concept Decomposi-tions for Large Sparse Text Data Using Clustering. Machine Learning , 42(1–2): 143–175. Du, Y.; Wei, F.; and Zhang, H. 2024. Anytool: Self-reflective, hierarchical agents for large-scale api calls. arXiv preprint arXiv:2402.04253 .Edge, D.; Trinh, H.; Cheng, N.; Bradley, J.; Chao, A.; Mody, A.; Truitt, S.; Metropolitansky, D.; Ness, R. O.; and Larson, J. 2024. From local to global: A graph rag approach to query-focused summarization. arXiv preprint arXiv:2404.16130 .Formal, T.; Piwowarski, B.; and Clinchant, S. 2021. Sparse lexical and expansion model for first stage ranking. arXiv preprint arXiv:2107.05720 .Gao, L.; Ma, X.; Lin, J.; and Callan, J. 2023. Precise Zero-Shot Dense Retrieval without Relevance Labels. In Pro-ceedings of the 61st Annual Meeting of the Association for Computational Linguistics (Volume 1: Long Papers) , 1762– 1777. Gao, L.; Wang, Y.; Peng, M.; Tang, J.; Shang, Y.; Sun, M.; and Su, J. 2025. Tool Graph Retriever: Exploring Depen-dency Graph-based Tool Retrieval for Large Language Mod-els. arXiv preprint arXiv:2508.05152 .Gao, X.; Ren, X.; Yu, J.; Chen, T.; Nguyen, Q. V. H.; and Yin, H. 2026. GRAFT: Graph-Tokenized LLMs for Tool Planning. arXiv preprint arXiv:2605.11706 .He, X.; Tian, Y.; Sun, Y.; Chawla, N. V.; Laurent, T.; LeCun, Y.; Bresson, X.; and Hooi, B. 2024. G-retriever: Retrieval-augmented generation for textual graph understanding and question answering. Advances in Neural Information Pro-cessing Systems , 37: 132876–132907. Kachuee, M.; Ahuja, S.; Kumar, V.; Xu, P.; and Liu, X. 2025. Improving tool retrieval by leveraging large language models for query generation. In Proceedings of the 31st International Conference on Computational Linguistics: Industry Track ,29–38. Kipf, T. N.; and Welling, M. 2016. Semi-supervised classi-fication with graph convolutional networks. arXiv preprint arXiv:1609.02907 .Li, Y.; Yunis, D.; McAllester, D.; and Zhou, J. 2025. Context-efficient retrieval with factual decomposition. In Proceedings of the 2025 Conference of the Nations of the Americas Chap-ter of the Association for Computational Linguistics: Human Language Technologies (Volume 2: Short Papers) , 178–194. Lin, J.; Wang, X.; Dai, X.; Zhu, M.; Chen, B.; Tang, R.; Yu, Y.; and Zhang, W. 2025. MassTool: A Multi-Task Search-Based Tool Retrieval Framework for Large Language Mod-els. arXiv preprint arXiv:2507.00487 .Liu, Z.; Lai, Z.; Gao, Z.; Cui, E.; Li, Z.; Zhu, X.; Lu, L.; Chen, Q.; Qiao, Y.; Dai, J.; et al. 2024. Controlllm: Augment language models with tools by searching on graphs. In Eu-ropean Conference on Computer Vision , 89–105. Springer. Lu, X.; Huang, H.; Meng, R.; Jin, Y.; Zeng, W.; and Shen, X. 2026. Tools are under-documented: Simple Document Expansion Boosts Tool Retrieval. In The Fourteenth Inter-national Conference on Learning Representations .Lumer, E.; Basavaraju, P. H.; Mason, M.; Burke, J. A.; and Subbiah, V. K. 2025. Graph rag-tool fusion. arXiv preprint arXiv:2502.07223 .Nogueira, R.; Yang, W.; Lin, J.; and Cho, K. 2019. Doc-ument expansion by query prediction. arXiv preprint arXiv:1904.08375 .Patel, B.; Belli, D.; Jalalirad, A.; Arnold, M.; Ermolov, A.; and Major, B. 2026. Dynamic Tool Dependency Retrieval for Lightweight Function Calling. In Findings of the Association for Computational Linguistics: ACL 2026 , 33649–33672. Patil, S. G.; Zhang, T.; Wang, X.; and Gonzalez, J. E. 2024. Gorilla: Large language model connected with massive apis. 
+
+Advances in Neural Information Processing Systems , 37: 126544–126565. Qin, S.; Zhu, Y.; Mu, L.; Zhang, S.; and Zhang, X. 2025. Meta-Tool: Unleash Open-World Function Calling Capabil-ities of General-Purpose Large Language Models. In Pro-ceedings of the 63rd Annual Meeting of the Association for Computational Linguistics (Volume 1: Long Papers) , 30653– 30677. Qin, Y.; Liang, S.; Ye, Y.; Zhu, K.; Yan, L.; Lu, Y.; Lin, Y.; Cong, X.; Tang, X.; Qian, B.; et al. 2024. Toolllm: Facilitat-ing large language models to master 16000+ real-world apis. In International Conference on Learning Representations ,volume 2024, 9695–9717. Qu, C.; Dai, S.; Wei, X.; Cai, H.; Wang, S.; Yin, D.; Xu, J.; and Wen, J.-R. 2024. Towards completeness-oriented tool retrieval for large language models. In Proceedings of the 33rd ACM International Conference on Information and Knowledge Management , 1930–1940. Robertson, S.; and Zaragoza, H. 2009. The probabilistic relevance framework: BM25 and beyond , volume 4. Now Publishers Inc. Sammut, C.; and Webb, G. I., eds. 2010. TF–IDF , 986–987. Boston, MA: Springer US. ISBN 978-0-387-30164-8. Schick, T.; Dwivedi-Yu, J.; Dessì, R.; Raileanu, R.; Lomeli, M.; Hambro, E.; Zettlemoyer, L.; Cancedda, N.; and Scialom, T. 2023. Toolformer: Language models can teach themselves to use tools. Advances in neural information processing systems , 36: 68539–68551. Shen, Y.; Song, K.; Tan, X.; Li, D.; Lu, W.; and Zhuang, Y. 2023. Hugginggpt: Solving ai tasks with chatgpt and its friends in hugging face. Advances in Neural Information Processing Systems , 36: 38154–38180. Shi, Z.; Wang, Y.; Yan, L.; Ren, P.; Wang, S.; Yin, D.; and Ren, Z. 2025. Retrieval Models Aren’t Tool-Savvy: Bench-marking Tool Retrieval for Large Language Models. In Find-ings of the Association for Computational Linguistics: ACL 2025 , 24497–24524. Wang, R.; Han, X.; Ji, L.; Wang, S.; Baldwin, T.; and Li, H. 2025. ToolGen: Unified Tool Retrieval and Calling via Generation. In The Thirteenth International Conference on Learning Representations .Xiao, S.; Liu, Z.; Zhang, P.; Muennighoff, N.; Lian, D.; and Nie, J.-Y. 2024. C-pack: Packed resources for general chinese embeddings. In Proceedings of the 47th international ACM SIGIR conference on research and development in informa-tion retrieval , 641–649. Xu, Q.; Li, Y.; Xia, H.; and Li, W. 2024. Enhancing tool retrieval with iterative feedback from large language models. In Findings of the Association for Computational Linguistics: EMNLP 2024 , 9609–9619. Yao, S.; Zhao, J.; Yu, D.; Du, N.; Shafran, I.; Narasimhan, K.; and Cao, Y. 2022. React: Synergizing reasoning and acting in language models. arXiv preprint arXiv:2210.03629 .Yuan, S.; Song, K.; Chen, J.; Tan, X.; Shen, Y.; Ren, K.; Li, D.; and Yang, D. 2025. Easytool: Enhancing llm-based agents with concise tool instruction. In Proceedings of the 2025 Conference of the Nations of the Americas Chapter of the Association for Computational Linguistics: Human Language Technologies (Volume 1: Long Papers) , 951–972. Zhang, Y.; Li, M.; Long, D.; Zhang, X.; Lin, H.; Yang, B.; Xie, P.; Yang, A.; Liu, D.; Lin, J.; Huang, F.; and Zhou, J. 2025. Qwen3 Embedding: Advancing Text Embedding and Reranking Through Foundation Models. arXiv preprint arXiv:2506.05176 .
+
+## Technical Supplement 
+
+This appendix provides implementation-level details for QS-Graph that are omitted from the main paper for space. It specifies tool-document serialization, query-shot construc-tion and prompts, deterministic intent clustering, the graph realization used in the reported experiments, final hyper-parameters, metric computation, and numerical query-shot scale results. The main paper is self-contained; this appendix is intended to make the reported experiments easier to inspect and reproduce. 
+
+Organization. The supplement is organized around the two offline stages of QS-Graph. Section B details query-shot generation and sampled query-shot construction. Section C gives the exact deterministic intent-fusion procedure. Sec-tion D describes relation preprocessing and the hierarchical propagation operator. Section E records the final configura-tions, and Section G reports the numerical query-shot scale results. Section H gives an artifact-level reproduction recipe. 
+
+## A End-to-End Implementation 
+
+The evaluated system performs the following steps. 1. Serialize every structured tool record as text and encode it with a shared SentenceTransformer encoder. 2. Load three synthetic query-shots per tool when available, or load all selected historical query-shots for the sampled setting. 3. Encode unique query-shot strings and group them by tool. 4. Select the smallest number of deterministic spherical K-means prototypes that reaches the coverage threshold. 5. Anchor every intent prototype to its tool-document em-bedding. 6. Initialize the domain–category–tool graph, propagate the tool-level features over its weighted hierarchical and col-laborative edges, and inject only the structural residual back into every prototype. 7. Cache the resulting prototype tensor and cluster priors. 8. At retrieval time, encode the user query once, score all valid prototypes by cosine similarity, aggregate the scores by support-aware soft attention, and return the top-K
+
+tools. All encoder weights remain fixed. Query synthesis and relation classification are offline preprocessing operations; neither an LLM call nor graph traversal occurs for an online query. 
+
+A.1 Tool-Document Serialization 
+
+For ToolBench, the following fields are serialized in order: 
+
+tool name , API name , category , API description , required parameter names , optional parameter names , and HTTP method . Empty parameter lists are omitted. A representative serialization has the form             
+
+> Tool: [tool] API: [api] Category: [category] Description: [text] Required parameters: [names] Optional parameters: [names] Method: [method] .
+
+The encoder output is L2-normalized. Texts are processed in batches of 64, the configured maximum sequence length is 1,024 tokens, and inputs longer than a model’s native limit are clamped to that native limit. The model’s default pooling implementation is retained. 
+
+## B Query-Shot Construction 
+
+B.1 Synthetic Query-Shots 
+
+Synthetic query-shots were generated offline with DeepSeek-V4-Pro. Generation uses three rounds, one query per tool per round. The rounds deliberately vary request style rather than repeatedly sampling an identical prompt. A request contains at most 20 tool documents; the batch size only changes gen-eration throughput and does not expose information across the resulting per-tool queries. The generation configuration is shown in Table 7. Item Value          
+
+> Generator DeepSeek-V4-Pro Rounds per tool 3Request batch size 20 tools Temperature 1.0 Maximum output tokens 128 ×batch size Maximum concurrency 20 requests Per-request timeout 120 seconds Output JSON object, one string per tool
+
+Table 7: Offline query-shot generation configuration. 
+
+Shared Batch Prompt For a batch {db}Bb=1 , the user mes-sage is instantiated from the following template:                           
+
+> Generate one ‘user query’ for each of the following Btools: [1] ⟨d1⟩
+> . . .
+> [B]⟨dB⟩
+> Respond with aJSON object where each key is the tool index: {"1": "...", . . . ,"B": "..."}
+
+Every system prompt ends with the requirements that the output be valid JSON in this format and that generated queries not mention tool names, API names, or technical identifiers. 
+
+ToolBench System-Prompt Templates The three Tool-Bench rounds use the style constraints in Table 8. These constraints are inserted after the shared instruction: “Given a batch of tool descriptions, generate one natural user query for each tool.” 
+
+Parsing and Coverage Responses are parsed as JSON ob-jects with one-based string indices. An output is accepted only when it contains a nonempty query for every ex-pected tool index; failed or incomplete requests are retried by the batch processor. The materialized ToolBench arti-fact contains 31,317 valid synthetic query-shots for 10,439 tools. The shared batching template and system-prompt strings are included in the accompanying code package at synthesizer/prompts.py and synthesizer/ _prompts.py , respectively. 
+
+B.2 Sampled Query-Shots 
+
+For the sampled ToolBench setting, each labeled training query is associated with every relevant tool in its provided query–tool labels. Associations are grouped by tool and ma-terialized as lists of query strings. The full setting loads all stored shots for each tool; the scale study truncates the stored list to the first m ∈ { 1, 3, 5, 10 , 15 , 20 } strings. Duplicate query strings are encoded once and then mapped back to their associated tools. The materialized full artifact contains 429,078 associations for 10,439 tools, with between one and 100 stored associations per tool. 
+
+## C Intent Fusion Details 
+
+C.1 Deterministic Spherical Clustering 
+
+All nonzero query-shot embeddings are normalized before clustering. For a candidate K, the first center is the shot with the greatest cosine similarity to the unnormalized shot mean. Each subsequent center is the shot whose similarity to its nearest existing center is smallest. Assignment and normalized-mean updates then alternate for at most 30 it-erations and terminate early when assignments no longer change. Empty clusters are discarded. No random initializa-tion or random seed is involved. The implementation tests 
+
+K = 1 , . . . , min( Kmax , M i)
+
+in increasing order and retains the first K whose mean max-imum cosine similarity reaches γ. Cluster support is 
+
+pik = |C ik |
+
+P 
+
+> k′
+
+|C ik ′ | .
+
+If a tool has no valid query-shot embedding, a single copy of its normalized document embedding is used with support one. 
+
+C.2 Document-Anchored Intent Prototypes 
+
+The document anchor uses the fixed fusion weight α from the main paper. For every selected intent prototype, the anchored representation is 
+
+d∗ 
+
+> ik
+
+= norm( αdi + (1 − α)eik ) .
+
+Here, di is the normalized tool-document embedding and the same α is used for all prototypes in a given experimental setting. 
+
+C.3 Support-Aware Retrieval Score 
+
+After graph enhancement, let h∗ 
+
+> ik
+
+be a valid prototype. The experimental code uses an inverse temperature κ = 12 .5,corresponding to τ = 1 /κ = 0 .08 in the notation of the main paper: 
+
+aik (q) = pik exp  κq⊤h∗
+
+> ik
+
+P 
+
+> k′
+
+pik ′ exp( κq⊤h∗ 
+
+> ik ′
+
+) , (13) 
+
+s(q, t i) = X
+
+> k
+
+aik (q) q⊤h∗
+
+> ik
+
+. (14) Masked tensor entries receive zero probability. Scores are computed in batches and the largest 20 are retained before metrics at K ∈ { 5, 10 , 20 } are evaluated. 
+
+## D Relation Graph and Propagation 
+
+D.1 Hierarchical and Collaborative Edges 
+
+The propagation graph follows the three-level domain– category–tool hierarchy described in the main paper. Its node set contains domain, category, and tool nodes. Hierarchical edges connect tools to categories and categories to domains. Collaborative candidate pairs are restricted to tools within the same category, avoiding an all-pairs comparison over the Round System-prompt constraints    
+
+> Persona–scenario Start with a persona or scenario such as “I’m a [role],” “My company is,” or “As a [role], I need.” Describe context and motivation before the request; use polite conversational language; include one or two specific names, numbers, or locations; target 30–50 words. Direct request Go directly to a request such as “Can you provide,” “I need,” or “Please give me.” Include enough context to specify the desired data, format, or parameters; omit persona and backstory; target 15–30 words. Multi-step Start with a persona, make a primary request for the tool’s core function, and add one or two naturally related subtasks using “Additionally,” “Also,” or “Furthermore”; target 40–60 words.
+
+Table 8: ToolBench synthetic query-shot prompt templates. All rounds also require a standalone natural-language request, prohibit tool/API identifiers, and require the shared JSON output format. repository. For each candidate pair, the offline relation clas-sifier receives both tool documents and determines whether the tools can work together. ToolBench relation requests use temperature zero and a maximum concurrency of 20; ac-cepted pairs form collaborative edges. 
+
+D.2 Node Initialization 
+
+Each tool node is initialized by the support-weighted aggre-gation of its anchored intent prototypes: 
+
+h(0)  
+
+> ti
+
+= norm X
+
+> k
+
+pik d∗
+
+> ik
+
+!
+
+.
+
+For a domain or category node v, let xv be its textual infor-mation, sv = norm( fθ (xv )) , and T (v) its descendant tools. Its initial representation combines its own semantics with the mean representation of those tools: 
+
+h(0)  
+
+> v
+
+= norm 
+
+sv + 1
+
+|T (v)|
+
+X 
+
+> ti∈T (v)
+
+h(0) 
+
+> ti
+
+ .
+
+Stacking all domain, category, and tool representations yields 
+
+H(0) .
+
+D.3 Weighted Residual Propagation 
+
+Let W be the symmetric weighted adjacency matrix. Col-laborative edges have unit weight, while hierarchical edges are gated by the nonnegative semantic similarity of their endpoint representations: 
+
+[W]uv =
+
+
+
+max 
+
+
+
+h(0) 
+
+> u
+> ⊤
+
+h(0)  
+
+> v
+
+, 0
+
+
+
+, (u, v ) ∈ E hier ,
+
+1, (u, v ) ∈ E collab .
+
+With [D]uu = max {P 
+
+> v
+
+[W]uv , ε }, the normalized propa-gation matrix is 
+
+W = D−1/2WD −1/2.
+
+No self-loop is added. The explicit identity path preserves each node’s current representation: 
+
+H(ℓ) = H(ℓ−1) + λWH (ℓ−1) , ℓ = 1 , . . . , L. 
+
+Only the structural residual of tool node ti, gi = H(L) 
+
+> ti
+
+−
+
+H(0)  
+
+> ti
+
+, is injected into its intent prototypes: 
+
+h∗ 
+
+> ik
+
+= norm( d∗ 
+
+> ik
+
++ βgi) .
+
+Domain and category nodes participate only in offline prop-agation; the vector index stores the resulting tool prototypes. 
+
+## E Final Experimental Configurations 
+
+Table 9 records the exact configurations associated with the reported QS-Graph rows. “All” means all materialized shots available to a tool. The columns are grouped by the two offline stages: Intent Fusion uses the document weight α,maximum prototype count Kmax , coverage threshold γ, and inverse attention temperature κ; Graph Propagation uses the residual gate β, propagation layers L, and neighborhood scale 
+
+λ.Dense embedding caches are keyed by dataset, encoder, a document/query-shot prefix, and a hash of the serialized text. Cache use changes only runtime. The current reproducibil-ity environment uses Python 3.10.12, NumPy 1.26.4, SciPy 1.15.3, PyTorch 2.5.1 with CUDA 12.1, SentenceTransform-ers 5.5.1, Transformers 4.51.3, Datasets 5.0.0, and Pydantic 2.13.4. 
+
+## F Metric Computation 
+
+All metrics are computed independently for each query and macro-averaged. Let Gq be the set of relevant tools and RKq
+
+the first K retrieved tool identifiers. The implementation uses 
+
+Recall@ K = 1
+
+|Q|
+
+X
+
+> q
+
+|RKq ∩ Gq ||Gq | , (15) 
+
+Precision@ K = 1
+
+|Q|
+
+X
+
+> q
+
+|RKq ∩ Gq |
+
+K , (16) 
+
+Completeness@ K = 1
+
+|Q|
+
+X
+
+> q
+
+I[Gq ⊆ RKq ]. (17) For binary relevance, 
+
+DCG q @K =
+
+> K
+
+X
+
+> r=1
+
+I[Rq,r ∈ Gq ]log 2(r + 1) ,
+
+and NDCG divides this value by the ideal DCG containing 
+
+min( |Gq |, K ) relevant tools. Tool identifiers are converted to sets when intersections and completeness are computed. 
+
+## G Additional Query-Shot Results 
+
+Table 10 supplies the exact values underlying the query-shot scale plot in the main paper. Graph propagation is disabled in this analysis so that the effect of sampled query-shot evidence is isolated. Intent Fusion uses α = .50 , Kmax = 8 , γ = .95 ,and κ = 12 .5.Encoder Query-Shot Source Intent Fusion Graph Propagation                                       
+
+> αKmax γκβLλ
+> BGE-base-en-v1.5 Synthetic (3) .55 1.95 12.5 .85 11.00 BGE-base-en-v1.5 Sampled (All) .25 8.95 12.5 1.00 2.04 ToolBench-IR Synthetic (3) .55 1.95 12.5 .85 11.00 ToolBench-IR Sampled (All) .25 8.95 12.5 1.00 2.04
+
+Table 9: Final QS-Graph configurations on ToolBench G1.                                 
+
+> Shots R@10 P@10 N@10 C@10
+> 182.02 18.26 71.30 77.04 384.76 18.92 75.11 80.55 585.28 19.01 76.31 81.05 10 86.66 19.37 77.51 83.06 15 88.39 19.85 79.57 84.44 20 89.22 20.06 80.29 85.45 All 91.30 20.55 83.65 88.46
+
+Table 10: ToolBench sampled query-shot scale results (%) without graph propagation. 
+
+## H Reproduction Recipe 
+
+The accompanying code package contains the materialized query-shots and graph edges used by the retriever. From the package root, activate the supplied environment before running Python:  
+
+> source .venv/bin/activate
+
+The following command exposes the available datasets and retrievers:   
+
+> python run.py --list
+
+The synthesis entry point is             
+
+> python -m synthesizer.run \--dataset toolbench.G1 --batch_size 20 \--num_rounds 3--max_concurrency 20 \--timeout 120
+
+and the graph conversion entry point is       
+
+> python -m grapher.build_graph_from_results \--source toolbench --subset G1
+
+Fresh synthesis additionally requires the LLM endpoint vari-ables documented by the package. They are unnecessary when using the materialized query-shot files. Retrieval writes the four metrics at K ∈ { 5, 10 , 20 }, the model identifier, dataset, and all nondefault method settings to a CSV record. 
+
+H.1 Determinism and Failure Handling 
+
+Given fixed encoder files, query-shot files, graph files, and library versions, intent clustering and propagation are deter-ministic. Query generation itself is stochastic because its tem-perature is 1.0; therefore, the materialized generated queries are the canonical inputs for reproducing the reported num-bers. Empty shot lists fall back to the document embedding, and invalid graph endpoints are ignored. When graph prop-agation is disabled, the retrieval method reduces to Intent Fusion.

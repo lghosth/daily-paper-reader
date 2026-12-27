@@ -1,0 +1,1659 @@
+Title: On Tool Use and Selection Under Ambiguity
+
+URL Source: https://arxiv.org/pdf/2612.03203v1
+
+Published Time: Fri, 11 Dec 2026 17:08:59 GMT
+
+Number of Pages: 40
+
+Markdown Content:
+# On Tool Use and Selection Under Ambiguity 
+
+Charles J. Lovering 1♡, Adam Wiemerslage 1♡, Etha Tianze Hua 2♢,
+
+Michael Krumdick 1, Seth Ebner 1, Chris Tanner 11Kensho Technologies, 2Brown University 
+
+{charles.lovering, adam.wiemerslage}@kensho.com 
+
+Abstract 
+
+Large Language Models (LLMs) saturate tool-use benchmarks, and everyday use is now com-monplace. However, some practical frustra-tions remain: For tools with sparse documenta-tion or undocumented tacit knowledge, perfor-mance lags. We hypothesize that models fully leverage the provided tool documentation, and that gaps in performance, even in difficult envi-ronments, correspond exactly to the missing in-formation. Using simple data-retrieval settings, we introduce tool calling tasks where critical information is removed from the tool documen-tation, allowing us to form expected ceilings of model performance and to quantify when automatic documentation exploration methods successfully recover this information. Support-ing our hypothesis, (1) frontier LLMs perform near this ceiling at different levels of ambiguity. Against it, (2) more complex functions impair performance even when documented, and mod-els sometimes ignore documented parameter constraints. The exploration result is mixed: (3) frontier models can recover missing docu-mentation, but only with high reasoning effort. 
+
+1 Introduction 
+
+Language models now ubiquitously use tools like web APIs, document retrieval, or code execution. Frontier models perform well on function call-ing and tool use centered benchmarks: GLM-5.2 (max) scores 99.1% on τ 2 bench, Opus-4.5 scores a 77.47% on BFCLv4. 1 However, recent work ques-tions whether the assumptions in these benchmarks apply to real world scenarios, and study methods for refining poorly documented tools (Qu et al., 2025; Ye et al., 2024; Hallinan et al., 2026; Li et al., 2026). Our work argues that models are highly ca-pable at tool-calling and we hypothesize that LLM 
+
+> ♡
+
+Lead authors, equal contribution and random ordering. 
+
+> ♢
+
+Core contributor. 
+
+> 1
+
+See §E for experiments and discussion on the perfor-mance ceiling in BFCL.   
+
+> Low High Full
+> 020 40 60 80 100
+
+Disclosure Level Tool Selection Accuracy (%)   
+
+> Heuristic ceiling Frontier model, Zero-Shot + Doc. Refinement + Doc. Refinement, reasoning high
+
+Figure 1: LLM performance (gpt-5.6-luna) on ambigu-ous toolsets, paired with improvements due to docu-ment exploration and refinement. The orange lines are the heuristic ceiling at each level, given the ambiguous documentation. Solid bars are zero-shot accuracy; the hatched blocks stack the gain from the REPL agent’s documentation refinement (light), and further gain from exploration with high reasoning (dark). 2
+
+tool-selection performance is largely bounded by the quality of the documentation: Our Hypothesis Frontier language model tool-use perfor-mance is tightly bounded by the available information, whether from documentation or tool interaction, not by model capability. This hypothesis drives our experimental design, which tests LLMs in controlled settings where proper tool use is necessary for task success. It is a strong claim, but it largely holds in our experi-ments, with the exceptions stemming from models’ default behaviors rather than a lack of capability. 
+
+Contributions We introduce a framework for generating tools, databases, and queries to eval-
+
+> 2
+
+This figure reports tool selection accuracy from several runs, so it is not directly comparable to any one table. 
+
+1arXiv:2612.03203v1 [cs.AI] 2 Dec 2026 uate language model capabilities on tool use, tool selection, and tool documentation refinement under controlled levels of ambiguity. In support of our hypothesis, (1) models make informed decisions under ambiguous tool documentation, performing up to a heuristic ceiling (§4.1). Against it, (2) com-plex parameter constraints make tools harder to call even when documented, and LLMs sometimes ignore documented constraints (§4.2). The explo-ration result is mixed: (3) with tools that reveal their underlying data, high reasoning effort, and code execution, frontier models recover missing documentation, but under lower reasoning settings even the best models struggle (§5). 
+
+2 Related Work 
+
+Tool Ambiguity. RoTBench (Ye et al., 2024) also injects noise into tool APIs, testing tool calling un-der low-level noise at the character and word-level. Li et al. (2026) find that ambiguous tool descrip-tions and instructions lead to tool mis-selection and invocation. They improve tool-calling by, in tandem, iteratively improving instructions and per-tool schema descriptions. Our work, comparatively, focuses on how models perform when necessary semantic information is missing from documenta-tion. Section 5, in particular, investigates the extent to which basic strategies can address these issues. 
+
+Tool Refinement Methods. Previous refinement strategies either do not explore the tools, i.e. Easy-Tool (Yuan et al., 2025), or are very structured in the exploration and refinement process. DRAFT (Qu et al., 2025) iteratively passes through stages of exploration, analysis, and rewriting for one tool at a time. Play2Prompt (Fang et al., 2025) first runs an exploration phase, and then generates rewrite candidates, which it scores using tool-call data col-lected in the exploration phase. ToolObserver (Hal-linan et al., 2026) likewise refines documentation in phases either in offline or online settings with train-ing data, where the trace of a ReAcT agent along with the correctness label are used together by an Editor agent to improve the documentation. In our refinement experiments, we assume that training data is scarce; if, for example, proper tool use is al-ready documented, then the task of uncovering that use from exploration is simple. Kumar (2026) re-ports that using few-shot prompting is effective for both open-source and proprietary models, whereas documentation has a real but lesser impact. Our results are similar, but focus on documentation and    
+
+> Query. I’m screening the high-frequency Census Bureau series and want to . . . . Looking only at not seasonally adjusted series reported in index units or percentage rates, and flagged as volatile, how many series are there?
+> Low
+> count_not_seasonally_adjusted_series(source_channel, variance_ level, . . . ) "Count series limited to those with seasonal adjustment set to Not Seasonally Adjusted. Returns: series object"
+> High
+> count_unadjusted_index_and_pct_rate_series(source_channel, variance_level, . . . ) "Count series that are not seasonally adjusted and have a unit type of index or pct_rate. Returns: Returns the number of matching series records."
+
+Figure 2: Example question from the FRED dataset and its gold tool at L OW and H IGH disclosure. Each con-straint in the query is highlighted in one colour, which marks the same constraint wherever the tool’s documen-tation states it; L OW states one of the three constraints and H IGH two. App. Figure 9 shows a Zoo example. 
+
+refinement as it is often the case that useful few-shot examples are not available. 
+
+3 Datasets 
+
+We generate the tool-use environments syntheti-cally, allowing control over their difficulty and complexity. Each dataset pairs a database with data-retrieval tools built from its schema, each ac-cessing a different part of it. Because the tools are generated, models cannot know from training which tool holds the answer and must rely on the tools’ documentation or exploration. We evaluate models on tool selection : finding the correct tool for a query, and tool calling : calling it correctly. 
+
+Definition A dataset includes a tool-set T with 
+
+n = 8 tools and test queries Q with a complete annotation for tool selection and tool use. The toolsets simulate a setup where a RAG-agent pre-selects groups of similar tools. The annotation for each query qj ∈ Q comprises the correct tool 
+
+tj ∈ T , its correct (typed) parameters Xj , and the final correct answer tj (Xj ).
+
+Databases We use two simple databases. First, Zoo: Synthetic data covering the animals and en-closures at a set of zoos (App. Figure 9). Second, FRED: Downloaded subset of the financial time-series dataset (Federal Reserve Economic Data, 
+
+> https://fred.stlouisfed.org/
+
+, Figure 2). Each database is a set of records with values like location (for Zoo) and date (for FRED). We partition each database with constraints over the database schema, emulating real-world scenarios where many similar tools each access different underlying datasets. 2Tool Construction We build a pipeline of algo-rithmic steps and language model calls that creates tool sets with controllably ambiguous documenta-tion (details in §C). Given a basic operation tem-plate ( PRIMITIVES : count, aggregate, update, delete) or a more complex function interface ( INTERFACES ), a language model generates a tool implementing it over a given database. For each operation, we generate one tool per partition. For each tool, a random subset of its partition’s constraints is hid-den, and a second language model pass documents the rest. Each constraint is independently disclosed with probability p = 0 .25 at L OW and p = 0 .55 
+
+at H IGH , so L OW is harder. F ULL discloses every constraint, is built from a fixed template, and serves as a reference. We refer to this as the toolset’s dis-closure level . See App. Table 3 for dataset statistics. 
+
+4 Tool Selection and Use 
+
+Here, we study how language models handle am-biguity due to poor documentation. First, we com-pare model accuracy with an informed heuristic which selects the tool that best matches the query description. Second, we study how tool interface complexity impacts performance under ambiguity. 
+
+4.1 Tool Selection 4.1.1 Experiment Setup For an expected performance ceiling, we use a heuristic: randomly choose among tools with the most matching constraints between the query and documentation, excluding tools that contradict the query. (§C.2 proves when this is optimal.) In Figure 3, the gray band holds 95% of the heuristic’s scores; the dashed line is the expectation. Each problem presents the available tools, prob-lem and domain context, and the task query. The model’s task is to select the correct tool (selection accuracy) and call it correctly (answer accuracy). To diversify the data, each question comes from its own seeded tool set. We use three fixed disclo-sure levels: L OW , H IGH , and F ULL , which shows complete documentation, each asking the same 800 questions (100 per domain and operation). To test the heuristic beyond these fixed levels, we also draw ten disclosure levels, one uniformly in each tenth of 0.05–0.95, with 200 questions per level, registering the levels, questions, and the heuristic’s predicted score before any LLM call. Our default testing strategy is ZERO SHOT 
+
+(across all models). On a subset of the models, to balance costs, we additionally sweep using F EW -SHOT examples and reasoning effort levels. 
+
+Results First, we look broadly at how close lan-guage models come to the heuristic ceiling. In Figure 3, the top third’s mean score reaches at least 95% of the heuristic’s accuracy at 9 of 13 disclosure levels and never falls below 90%; weaker models fall further below the heuristic line. At L OW and HIGH , testing the paired per-question difference (Miller, 2024) from the heuristic (App. Table 6), 10 of 15 models are statistically tied with the heuristic at L OW , but none are at H IGH , where the closest, gpt-6-astra, is 2.8 points below (95% CI −5.0 to 
+
+−0.6). Our best explanation is that departing from the heuristic costs more at H IGH than at L OW . At both levels, models deviate from the heuristic at similar rates (about 12% of predictions fall outside the top-matching group; App. Figures 12 and 13). However, at H IGH that group is usually a single (often correct) tool. When they deviate, mostly in FRED at L OW , models pass over general-looking tools for ones that look specific but restrict the rele-vant field to the wrong value. Across all disclosure levels, the top models are near or at the heuristic ceiling, supporting our hypothesis .
+
+4.1.2 Analysis 
+
+This analysis uses the L OW and H IGH disclosure levels and reports two followup analyses. 
+
+Reasoning effort Reasoning effort largely does not change frontier model performance. The ex-ceptions are in answer accuracy. gpt-6-astra scores about 5 points lower with high effort than with 
+
+low . gpt-5.4 and gpt-5.6-luna score higher with 
+
+high effort than with none : about 6 points at L OW 
+
+disclosure and 10 at H IGH , while their selection accuracy changes by at most 4 points (App. Fig-ure 15, Table 7). Without reasoning, these two models pick the right tool about as often, but fill in its documented parameters wrongly more often. 
+
+Few-shot examples Examples can provide in-formation documentation left out, raising the per-formance ceiling. As in Kumar (2026), adding examples helped every tested model: with an ex-ample for every tool, gpt-5.6-sol goes from 43.1% to 91.0% at L OW and from 67.6% to 94.9% at HIGH (App. Table 8, Table 9). Only the top mod-els improve when the correct tool had no example 330 50 70 90 30 50 70 90 
+
+> gpt-6-astra claude-sonnet-5-5 gpt-5.6-sol claude-opus-5-5 claude-sonnet-5
+> Heuristic score (%) Tool accuracy (%)
+
+Top third    
+
+> 30 50 70 90
+> kimi-k3 gpt-5.6-terra gpt-5.6-luna gpt-5.4 claude-sonnet-4-6
+> Heuristic score (%)
+
+Middle third    
+
+> 30 50 70 90
+> gpt-oss-120b gpt-oss-20b kimi-k2.5 gpt-4.1-mini claude-sonnet-4-5
+> Heuristic score (%)
+
+Bottom third         
+
+> ≥95% of heuristic 85–95% <85% Low, High, Full heuristic agent, 95% of runs each model heuristic
+
+Figure 3: Tool selection accuracy vs. the heuristic, models grouped into thirds by mean gap over disclosure levels. Marks report the grouped models’ mean score; ranges, 95% intervals; colors, share of the heuristic’s accuracy. 
+
+(App. Figure 16). Also, if we generously assume that each example reveals every constraint of its gold tool, the raised bound is not tight: gpt-5.6-sol is 12.2 points below it with examples for half the tools and 9.0 points below with an example for every tool (App. Table 9). While this is effective, supporting our hypothesis, finding few-shot exam-ples that cover the missing information is difficult in practice, leaving a practical performance gap. 
+
+4.2 Tool Interface Complexity 
+
+This section asks how tool parameter complexity impacts tool use performance. 
+
+4.2.1 Experiment 
+
+Here, we evaluate tool calling. Each problem pro-vides one tool with varying levels of documentation and context, and the model must call it correctly. 
+
+Dataset We use a similar process as in §3 for con-structing the datasets here, INTERFACES , but instead of basic operations, we leverage the scaffolding from functions used in real APIs. Martin-Lopez et al. (2019, 2022) formalize inter-parameter de-pendencies of online API functions. We map (§C) their annotations onto functions that operate over our databases, which allows us to test data retrieval tools with different parameter complexity levels. 
+
+Experimental Design A risk in this experiment is that the query leaks which parameters to use, the crux of this task. So the queries are generic: they state what is wanted (“Find series from the listed reporting source”) but never a parameter name or value. The values are given separately, as an al-phabetically sorted list of “facts”, each a parameter name and a value the model may send, such as “re-
+
+Query. Find series from the listed reporting source.   
+
+> reporting_source: Treasury Department + first_obs_year: 1694 Auxiliary Fact: legal; same answer
+> + series_span_years: 40.5 Mutual Excl. Pair: breaks the rule
+
+Tool at Full   
+
+> compute_series_metrics(reporting_source, series_span_years, . . . ) "Compute custom series metrics based on the bespoke logic defined for this tool. Returns: Returns the results of the bespoke series computation. Provide only one primary search mode: units, unit_type, volatility, reporting_source, series_span_years, or the combination of first_obs_year and last_updated. If freq_bucket is 'high_freq', then include either series_span_years or both first_obs_year and last_updated. Value domains: reporting_source ∈{Treasury Department, Federal Reserve Board, . . . } . . . "
+
+Figure 4: Example question from INTERFACES (§4.2), shown with its constraints (highlighted); the Constraints Hidden setting removes them. 
+
+porting_source: Treasury Department” in Figure 4. The model must then answer the query while satis-fying the tool’s parameter constraints stated in the documentation, which we partially hide. Some tools have mutually exclusive parame-ters, which cannot be used together. In Figure 4, the first highlighted rule (“Provide only one pri-mary search mode”) makes reporting_source 
+
+and series_span_years such a pair. For each such pair, we create a counterfactual pair of tasks, one asking for each parameter. The remaining cases (single signal) serve as a control. We vary two conditions. First, the tool’s doc-umentation shows or hides its constraints (Fig-ure 4). 3 Second, the facts the query lists: only the fact it needs (Original); that fact plus one the tool accepts, which changes the answer for some ques-tions (Auxiliary Fact); or that fact plus the other 
+
+> 3
+
+We evaluate more documentation levels in App. Figure 17. 
+
+4Constraints shown Constraints hidden 
+
+Accuracy (%), gpt-5.4 with a mutually exclusive pair 
+
+Original 100 ± 0 93 ± 3
+
+Auxiliary Fact 87 ± 5 79 ± 6
+
+Mutual Excl. Facts 60 ± 6 1 ± 1
+
+without one (single signal) 
+
+Original 92 ± 4 90 ± 4
+
+Auxiliary Fact 64 ± 10 56 ± 10 
+
+Change in accuracy (points), gpt-5.4 
+
+Constraints, per doubling  
+
+> holding the design
+
+−3.1 (0.026) −4.3 (0.019) + mutual excl. −3.0 (0.025) −4.4 (0.013) 
+
+Tree depth, per extra level  
+
+> holding the design
+
+−5.6 (0.002) −5.7 (0.006) + mutual excl. −5.8 (0.003) −7.1 (<0.001) 
+
+Table 1: Tool calling on INTERFACES . Top: accuracy with the constraints shown or hidden, by the fact the query adds ( ± its standard error). Bottom: accuracy change per unit of each complexity measure ( p in brack-ets; bold: p < 0.05 after Holm correction; App. §D.2.1). 
+
+parameter of the mutually exclusive pair, which breaks the rule if both are sent (Mutual Excl. Facts). We test Z ERO SHOT agents using gpt-5.4. 
+
+Complexity measures We describe each func-tion by the count and tree structure of the param-eter constraints. Counts range from 1 to 19. Tree structure is the depth of the function’s most deeply nested constraint. See count distributions of each measure across our datasets in App. Figure 19. Be-cause complexity varies only between functions, not between questions, we test each measure with a permutation test, asking how often chance matches the real link to accuracy (§D.2.1). 
+
+Results Hiding the constraints matters little un-less the query offers both sides of a mutually ex-clusive pair (60% vs. 1%; Table 1; App. Tables 10 and 11). Models over-supply arguments during tool calling consistently, leading to errors with mutually exclusive constraints. With a privileged prompt that states some parameters cannot be used together, ac-curacy rises from 60% to 95% with constraints shown and from 1% to 91% with them hidden (App. §D.3); as in exploration (§5), knowing what issue is present helps recover most of the gap. Functions with deeper constraint trees are an-swered correctly less often whether or not the con-straints are shown; functions with more constraints lose accuracy too, but after the Holm correction, this is only significant when the constraints are hid-
+
+1. Disclosed tool 
+
+> def count_animal_records(gender: str, source_kind: str, state: str, . . . ) -> dict:
+> """ Counts animal records in the system. Use this operation to get the number of animal entries. """
+
+2. Explore       
+
+> count_animal_records() #→10 matched
+> {sex: Female, status: Healthy, origin: Captive Born} {sex: Unknown, status: Pregnant, origin: Captive Born}, . . . count_animal_records(state=“Captive Born”) #→10 matched
+
+3. Refined tool  
+
+> def count_female_unknown_captive_born_animals(sex: str, status: str, origin_type: str, . . . ) -> dict:
+> """ Counts female or unknown sex animal records in Healthy, or Pregnant status when origin_type is Captive Born. Returns the matched count. """
+
+Figure 5: Exploration Given a disclosed tool with hid-den constraints, the agent calls the tool, infers missing constraints, and updates the documentation to express them. Example is from the LOW zoo dataset. 
+
+den (Table 1). 4 This result complicates the overall picture, running counter to our hypothesis: models’ ability to use tools is impaired by tool complexity, suggesting that both increased model capability and better tool design remain important. 
+
+5 Tool Documentation Refinement 
+
+Next, we investigate the task of refining documen-tation ( REFINEMENT ), which can overcome the information limits imposed by poor documentation. Given access to a tool API, a tool-calling LLM can perform this task with little human intervention by first exploring the API, and then refining documen-tation based on the findings of that exploration, as shown in Figure 5. We evaluate refinement offline, caching refined documentation and rerunning the zero-shot benchmark, as a deployed system would. An online system could do this all in one step, re-placing the zero-shot system with a ReAct loop (Yao et al., 2022) that explores the tools for each task before committing to a final call. 
+
+Refinement requires evidence. REFINEMENT 
+
+can only account for what information is re-vealed by tool responses. E.g., for the tool 
+
+count_male_animals , the returned integer count is unlikely to be sufficient to infer if the tool func-tions under undocumented constraints. As we do not already know how many Male records are in the database, these integers provide little evidence. Only minor refinements are then feasible, like doc-umenting errors, or refining parameter names. We present results showing that REFINEMENT fails in 
+
+> 4
+
+Further results, analysis and tests in §D.2.1. 
+
+5this setting in §D.4. This is in conflict with prior work that suggests REFINEMENT improves tool-calling results (Qu et al., 2025; Hallinan et al., 2026; Wu et al., 2026, inter alia ), and which thus likely contained tools that leak more information than those that we have implemented. To leak information about the underlying data retrieval, we return the records in addition to the result of a tool’s operation. If LLMs had access to the underlying database, this task would be much easier, but this is often unrealistic: database access is restricted behind an API for security reasons. Instead, tools in this experiment return both the normal response (e.g. the count) and a field con-taining the records over which that response was computed. This lets agents call tools strategically to accumulate evidence from the database, and ob-serve systematic constraints in a tool’s behavior. The main goal then is to reveal the underlying be-havior of a tool (constrained by which partition of a database it can access), and surface that behavior in the documentation. We identify three major chal-lenges that a REFINEMENT system must overcome in our benchmark: (I) Clean and fully-disclosed documentation updates require cross-tool reason-ing (II) Revealing hidden partition constraints re-quires observing many responses, which may bloat LLM context windows (and increase costs) (III) Better quality documentation is broad: LLMs must first identify that tools are missing information, and then infer what that is and document it (i.e. you don’t know what you don’t know). 
+
+5.1 Documentation refinement agents 
+
+First, we implement LLM-based documentation refinement baselines from the literature: DRAFT (Qu et al., 2025), and ToolObserver (Hallinan et al., 2026). We implement each to be faithful to the original work – see §2 for a brief summary of each system. For all systems we compare here, we set a tool-call budget: the total number of tool-calls the agent can make to our API. Then, we imple-ment two agents that differ from prior work. Each exploration run is over a single toolset. 
+
+Free The free agent receives all tools in-context and explores by batching multiple tool-calls over potentially many turns, with every tool call and response kept in context. This differs from the DRAFT system that only accesses one tool at a time, and resets context between tool refinements. Our agent should ideally address challenge (I). This also removes the structure, allowing an LLM to flexibly choose which tool to call when, and when to finish exploring. To bound context on large responses, we truncate each response to t
+
+records—a hyperparameter that we set, which ad-dresses the practical challenge (II), but may in-troduce new challenges by constraining the evi-dence available to the agent. The agent is given an update_documentation tool, allowing it to make documentation refinements iteratively as it explores, which further removes structure. This means the agent can continue making exploratory tool-calls using the updated documentation. 
+
+REPL agents Crucially, we expect long contexts to be difficult, and we observe that reasoning across responses simplifies after response data is aggre-gated. Code-as-action agents (Wang et al., 2024) and recursive language models (Zhang et al., 2025, RLM), which interact with a python REPL, are well-suited for this exploration task. We thus im-plement REPL agents, simplified RLMs, that inter-act with tools via a python REPL. For consistency, we still provide all tools in-context, but here we in-struct the LLM to interact with the python environ-ment where tool responses are stored in structured objects accessible with code. REPL agents have no truncation by default and can access the full responses from every call since responses are not input into their context unless they choose to print them. REPL otherwise acts like the free agent, with the ability to incrementally explore and update. 5
+
+5.2 Results 
+
+We run all REFINEMENT agents with GPT-5.4 on each tool set, and then re-evaluate the downstream benchmark with a fixed seed in a zero-shot setup with GPT-5.6-luna, using the refined documenta-tion. In Figure 6 we sweep the three main hy-perparameters: reasoning effort, truncation, and tool-call budget. For one sweep, we fix the other two hyperparameters to values that have relatively low cost: reasoning is set to None, truncation to 50 records, and tool-call budget to 40 (5 calls per tool for DRAFT). We present answer accuracy, to capture refinements relevant both to parameter de-scriptions and the tool’s data ownership. All results are averaged over both datasets and all tool sets. 
+
+Variance Error bars in Figure 6 are 95% confi-dence intervals around mean accuracy. These are   
+
+> 5In §D.4 we compare against a finalization version in which agents refine documentation only after exploration.
+
+600.20.40.60.81               
+
+> high disc.
+> accuracy
+> Reasoning
+> 00.20.40.60.81
+> Truncation
+> 00.20.40.60.81
+> Budget
+> none low high
+> 00.20.40.60.81
+> reasoning effort
+> low disc.
+> accuracy 550 100 150 all
+> 00.20.40.60.81
+> records/call
+> DRAFT Free REPL ToolObserver zero-shot Full disclosure 824 40 80 120 160 200
+> 00.20.40.60.81
+> tool-call budget
+
+Figure 6: Exploration results Each column sweeps one hyperparameter with the other two fixed. Each point is one exploration per tool set. Error bars are 95% confidence intervals predicted from the variance in a subset of repeated experiments. DRAFT and ToolObserver variance is unmeasured, and we end some sweeps early as a cost-saving measure when performance appears unaffected. ToolObserver is plotted over reasoning only.        
+
+> none low high
+> 0.20.40.60.81
+> answer accuracy
+> low disclosure
+> none low high
+> high disclosure
+> Free, trunc 5 Free, trunc 50 REPL, trunc 5 REPL, trunc 50 REPL, no truncation
+
+Figure 7: Answer accuracy across reasoning effort at record truncation of 5 (dashed) vs. 50 (solid). The gray dotted line represents REPL with no truncation. 
+
+estimated from variance over five exploration runs for a subset of experiments in §D.4. We do not esti-mate variance for DRAFT or ToolObserver, which varied little over hyperparameters, but were costly. 
+
+Overall DRAFT severely underperforms the other agents and the zero-shot baseline. First, DRAFT accesses only one tool at a time (challenge I). Second, it overparameterizes its tool-calls. Fol-lowing the original work, DRAFT writes a query with specific parameter values and extracts the call from it; in our datasets such calls return filtered responses with few records, and so little evidence about the constraints (challenge II). Free and REPL agents, prompted to call tools loosely to learn how parameters work (among other goals), avoid this is-sue. ToolObserver, which works differently and so is ablated only over reasoning, also misses the hid-den constraints, staying at or below zero-shot. §D.5 describes ToolObserver and further experiments, including on its paper’s benchmark. Below, we fo-cus on REPL and free agents. REPL is strongest in most settings. At high reasoning it reaches 92.6% and 90.5% accuracy at HIGH and LOW disclosure, and with a large tool-call budget and no reasoning it reaches 74.7% at LOW , 47.2 points above zero-shot. Part of this edge is more data: responses stay out of its context unless printed, so REPL is un-truncated by default and sees far more records than the free agent. At matched truncation the agents are closer (Figure 7), so the python environment helps by making many records cheap to hold and aggregate. It also encourages counting across calls, a natural way to infer a hidden constraint. The free agent, keeping every record in context, falls behind REPL at LOW with more reasoning or budget. 
+
+Reasoning Although zero-shot evaluation is largely unaffected by reasoning effort, REFINE - 
+
+> MENT
+
+greatly benefits from it. Indeed the REPL agent at high reasoning is our strongest system, nearly solving the benchmark with the default tool-call budget. Free has a similarly large boost in performance, but at LOW disclosure clearly falls below REPL when reasoning is turned on. We additionally benchmark a privileged version of these agents, where the prompt explicitly tells the agent that each tool has explicit filters constrain-7ing the records it returns, which may be hidden in the documentation, and that the goal is to document them (App. Figure 25). This addresses challenge (III). The results of this experiment (presented in §D.4) show an increase in the performance of the model almost to the level of high reasoning. This suggests that one of the main benefits of high rea-soning is inferring what the refinement task actually calls for, more so than a stronger ability to translate the evidence into documentation. 
+
+Truncation Frontier models have a token context limit well beyond what we consume in our experi-ments, but the default truncation to 50 records helps control for experimental costs. Two competing ef-fects might impact performance under truncation: more data records (i.e. a higher truncation thresh-old) should intuitively expose more of each tool’s partition, revealing more evidence; but, too many records could degrade reasoning capability as con-text gets flooded (Liu et al., 2024; Paulsen, 2025). Agents seem largely unaffected by the truncation level: differences seem to be within noise accord-ing to our variance estimate. The one exception is that at LOW disclosure, both agents seem to im-prove by increasing the truncation level from 5 to 50 (Figure 7). At high reasoning, truncation seems to have less effect, suggesting that with high rea-soning agents can extrapolate successfully from little evidence. This unresponsiveness to trunca-tion supports our initial hypothesis: models seem to leverage information for successful tool usage. 
+
+Tool-call budget The tool-call budget controls how many calls to the API an agent can make per experiment. For our experimental APIs, any tool-call is essentially free, however this is not true of many deployed APIs. Further, as we increase the number of tool calls, we also increase the LLM token cost. Both of these motivate limiting the number of tool calls an agent can make. We verbal-ize the tool-call budget and current usage in each turn of the prompt, which may incentivize LLMs to continue making tool-calls up to the budget, though they may also choose to end tool-calling early. The tool-call budget typically has a positive im-pact on REPL, reaching 84.3% accuracy at high, and 74.7% accuracy at LOW disclosure. This is comparable to free agent performance when it is run with high reasoning. We discuss the effective 
+
+tool-calls that each agent uses under a given budget in §D.4. We end the ablation early for both DRAFT and free agents based on that analysis, showing that free agents stop using the full tool budget after a budget of 24, and do not use any tool budget be-yond 40. DRAFT also does not use its full budget, and we know from previous results that these knobs generally do not impact its performance. 
+
+Summary Existing REFINEMENT systems help little in our setting: DRAFT falls below the zero-shot baseline, and ToolObserver does no better. When tool responses expose the underlying records, 
+
+unstructured agents improve documentation, and the REPL agent is the strongest, nearly solving the benchmark at high reasoning. Reasoning matters most, followed by tool-call budget. This partially supports our hypothesis. Given evidence, LLMs can raise the documentation bound through explo-ration. However, the next section shows this is not tight with respect to the estimated evidence. 
+
+6 Analysis 
+
+Do refinement agents collect enough evidence? 
+
+Refinement requires three things of an agent for our datasets: (a) recognize that the documentation is missing hidden constraints, (b) gather enough evidence through tool calls to identify a constraint, and (c) document it. Answer accuracy conflates all three. We separate (b) from (c): for each hidden constraint, we ask whether the observed records sufficed to identify it, and whether the refined doc-umentation states it. This lets us attribute a missed constraint to exploration (the evidence was never gathered) or refinement (the evidence was never written). The evidence measure takes (a) as given: it asks whether the evidence would suffice for an agent looking for hidden constraints .
+
+Quantifying evidence Every hidden constraint in our tools limits a categorical field to a subset of its values, e.g. a tool that only returns animals whose sex is Female or Unknown . The records an agent observes are evidence about which con-straints (if any) exist. Any value a given tool returns must not be constrained, while a value that never appears is either constrained or missing by chance. Missing a common value across many records is strong evidence of a constraint, but missing a rare value across a few records is weak evidence. We formalize this in Appendix §F with a simple proba-bilistic model over all possible candidate value sub-sets, and define the evidence score as the posterior probability of the true constraint given the records the agent saw. A high score means the observed 800.20.40.60.81                
+
+> high disc.
+> score
+> Reasoning
+> 00.20.40.60.81
+> Truncation
+> 00.20.40.60.81
+> Budget
+> none low high
+> 00.20.40.60.81
+> reasoning effort
+> low disc.
+> score 550 100 150 all
+> 00.20.40.60.81
+> records/call
+> DRAFT Free REPL ToolObserver |evidence documented 824 40 80 120 160 200
+> 00.20.40.60.81
+> tool-call budget
+
+Figure 8: Dashed lines (evidence): the evidence score on the true hidden rule, given the records the agent observed. Solid lines (documented): share of the hidden rules the agent documented (LLM judge). The vertical distance between an agent’s two lines is evidence we estimate it had, but did not write down. 
+
+records were sufficient to identify the constraint. 
+
+Was it documented? We measure which con-straints each agent documented. An LLM judge reads each tool’s refined description alongside its true constraints, and decides for each hidden con-straint whether the refinement contains it (§F). 
+
+Results In Figure 8 we present mean evidence scores as dashed lines, and mean percentage of re-vealed hidden constraints solid lines. The REPL agent generally gathers sufficient evidence to score true constraints with roughly 85% probability, on average, according to our model. This score falls dramatically with less than 24 tool-calls or trunca-tion less than 50. However, REPL only documents this evidence when reasoning is set to high, where it tends to maximize the evidence potential. The free agent pattern is similar, but evidence is lower due to truncation and less effective use of the tool-call budget. Reasoning seems not to impact the evidence scores for any model, but it is required for models to actually use that evidence. 
+
+Discussion These results locate the bottleneck in refinement. Under most settings, agents collect enough evidence to identify the hidden constraints, but fail to recognize that there is something to look for (a), or to write it down (c). The refined bound is only tight with respect to our evidence estimate at high reasoning. The privileged prompt points to (a) as the main obstacle: simply telling the agent that tools may be constrained by field recovers much of the gain from high reasoning (§D.4). It does not recover all of it, however, and the REPL agent with high reasoning still does better. This remain-ing gap may come from more targeted hypothesis testing during exploration, or from a better ability to reason over large sets of accumulated records. Separating these is left to future work. In practice, this suggests a cheap alternative to high reasoning effort: telling an exploration agent what kind of undocumented behavior to expect. 
+
+7 Conclusion 
+
+This paper tests the hypothesis that LLM tool use is limited by documentation, not model capabil-ity. Using simple data-retrieval tasks that each need one tool call, we find a more complicated picture: The top models use given information to perform within range of the ceiling that information sets: from documentation, at most disclosure levels; from exploration, only at high reasoning. Short-falls mostly look like default behaviors, not missing capabilities: choosing specific-looking tools in se-lection, sending too many facts as arguments in calling (which breaks mutually exclusive parame-ters even when documented), and not looking for hidden constraints in exploration. Deeper parame-ter constraints are the exception, costing accuracy even when documented. In practice, complete doc-umentation, or an environment where LLMs can refine it, lets LLMs use most tools well. 9Limitations 
+
+Information without evidence. Not all informa-tion is reasonably deduced from interaction. Con-sider some of the financial-based tools we include in our datasets. The main difference between dif-ferent tools in our dataset is data ownership. An-other common difference, which we don’t model, is different variations of the same quantity. For in-stance, undocumented difference between nominal gdp and real gdp. 
+
+Threat Model ( And why tools? ) The setting this work assumes: a presented set of tools is necessary to access critical data or values for a set of ques-tions. The underlying implementations and data are otherwise inaccessible. We find that this setting is currently common in practice. Nonetheless, we want to raise a few counterpoints to our setting. There are some good reasons to think that tools may become unnecessary. First, there is field’s re-framing from tools to skills. However, while skills certainly help manage scope and context size, the underlying questions of ambiguity and hidden information remain unchanged for our purposes. Second, the case can be made that models have no need to use pre-made tools, instead, agents can write custom code pro re nata and directly query databases themselves. We point to the tradeoffs: time, cost, and safety are all on the side of using tested tools. Over time, these tradeoffs may start to weight towards ad hoc generation for almost all use cases; for the time present, we study limitations on tool use and selection. 
+
+Limitations ( And why the simplifications ?) We simplify the tasks and environment in our work. Our datasets are constructed synthetically and fo-cus on single-step function calls. By distilling the tool-calling problem to a single-step environment, we can compute a heuristic ceiling, optimal among rules that count matching documented constraints (§C.2); a model that uses the documented values or learns the task distribution could, in principle, exceed it. We also highlight systematic patterns in model behavior, offering a crisp (and hopefully useful) lens to the community. 
+
+References 
+
+Marti J. Anderson and Pierre Legendre. 1999. An em-pirical comparison of permutation methods for tests of partial regression coefficients in a linear model. Journal of Statistical Computation and Simulation, 62(3):271–303. Wei Fang, Yang Zhang, Kaizhi Qian, James R. Glass, and Yada Zhu. 2025. PLAY2PROMPT: Zero-shot tool instruction optimization for LLM agents via tool play. In Findings of the Association for Computational Linguistics: ACL 2025, pages 26274– 26290, Vienna, Austria. Association for Computa-tional Linguistics. David Freedman and David Lane. 1983. A non-stochastic interpretation of reported significance lev-els. Journal of Business & Economic Statistics, 1(4):292–298. Skyler Hallinan, Thejas Venkatesh, Xiang Ren, Sai Pra-neeth Karimireddy, Ashwin Paranjape, Yuhao Zhang, and Jack Hessel. 2026. Opaquetoolsbench: Learn-ing nuances of tool behavior through interaction. In Proceedings of the ACM Conference on AI and Agentic Systems, pages 620–638. Peter E. Kennedy. 1995. Randomization tests in econo-metrics. Journal of Business & Economic Statistics, 13(1):85–94. Sachin Kumar. 2026. Meta-tool: Efficient few-shot tool adaptation for small language models. In Findings of the Association for Computational Linguistics: ACL 2026, pages 10132–10147, San Diego, California, United States. Association for Computational Lin-guistics. Yanchao Li, Wanhao Liu, Ben Gao, Jiaqing Xie, Zhe-hong Ai, Na Zou, Yuqiang Li, and Tianfan Fu. 2026. Skillsinjector: Dynamic skill context construction for llm agents. arXiv preprint arXiv:2605.29794. Nelson F. Liu, Kevin Lin, John Hewitt, Ashwin Paran-jape, Michele Bevilacqua, Fabio Petroni, and Percy Liang. 2024. Lost in the middle: How language models use long contexts. Transactions of the Association for Computational Linguistics, 12:157– 173. James G. MacKinnon and Matthew D. Webb. 2020. Randomization inference for difference-in-differences with few treated clusters. Journal of Econometrics, 218(2):435–450. Alberto Martin-Lopez, Sergio Segura, Carlos Müller, and Antonio Ruiz-Cortés. 2022. Specification and automated analysis of inter-parameter dependen-cies in web apis. IEEE Transactions on Services Computing, 15(4):2342–2355. Alberto Martin-Lopez, Sergio Segura, and Anto-nio Ruiz-Cortés. 2019. A catalogue of inter-parameter dependencies in restful web apis. In Service-Oriented Computing: 17th International Conference, ICSOC 2019, Toulouse, France, October 28–31, 2019, Proceedings, page 399–414, Berlin, Heidelberg. Springer-Verlag. 
+
+10 Evan Miller. 2024. Adding error bars to evals: A statis-tical approach to language model evaluations. arXiv preprint arXiv:2411.00640. Shishir G Patil, Huanzhi Mao, Fanjia Yan, Char-lie Cheng-Jie Ji, Vishnu Suresh, Ion Stoica, and Joseph E. Gonzalez. 2025. The berkeley function calling leaderboard (BFCL): From tool use to agentic evaluation of large language models. In Proceedings of the 42nd International Conference on Machine Learning, volume 267 of Proceedings of Machine Learning Research, pages 48371–48392. Norman Paulsen. 2025. Context is what you need: The maximum effective context window for real world limits of llms. arXiv preprint arXiv:2509.21361. Belinda Phipson and Gordon K. Smyth. 2010. Permu-tation p-values should never be zero: Calculating ex-act p-values when permutations are randomly drawn. Statistical Applications in Genetics and Molecular Biology, 9:Article 39. Changle Qu, Sunhao Dai, Xiaochi Wei, Hengyi Cai, Shuaiqiang Wang, Dawei Yin, Jun Xu, and Ji-Rong Wen. 2025. From exploration to mastery: En-abling llms to master tools via self-driven inter-actions. In International Conference on Learning Representations, volume 2025, pages 55675–55697. Xingyao Wang, Yangyi Chen, Lifan Yuan, Yizhe Zhang, Yunzhu Li, Hao Peng, and Heng Ji. 2024. Exe-cutable code actions elicit better LLM agents. In Proceedings of the 41st International Conference on Machine Learning, volume 235 of Proceedings of Machine Learning Research, pages 50208–50232. PMLR. Anderson M Winkler, Gerard R Ridgway, Matthew A Webster, Stephen M Smith, and Thomas E Nichols. 2014. Permutation inference for the general linear model. Neuroimage, 92:381–397. Bin Wu, Edgar Meij, and Emine Yilmaz. 2026. Beyond static toolsets: Self-evolving LLM tool agents via continual documentation adaptation. In Findings of the Association for Computational Linguistics: ACL 2026, pages 21519–21539, San Diego, California, United States. Association for Computational Lin-guistics. Shunyu Yao, Jeffrey Zhao, Dian Yu, Nan Du, Izhak Shafran, Karthik Narasimhan, and Yuan Cao. 2022. React: Synergizing reasoning and acting in language models. arXiv preprint arXiv:2210.03629. Junjie Ye, Yilong Wu, Songyang Gao, Caishuang Huang, Sixian Li, Guanyu Li, Xiaoran Fan, Qi Zhang, Tao Gui, and Xuan-Jing Huang. 2024. Rotbench: A multi-level benchmark for evaluating the robust-ness of large language models in tool learning. In Proceedings of the 2024 conference on empirical methods in natural language processing, pages 313– 333. Alwyn Young. 2019. Channeling fisher: Randomiza-tion tests and the statistical insignificance of seem-ingly significant experimental results. The Quarterly Journal of Economics, 134(2):557–598. Siyu Yuan, Kaitao Song, Jiangjie Chen, Xu Tan, Yongliang Shen, Kan Ren, Dongsheng Li, and Deqing Yang. 2025. EASYTOOL: Enhancing LLM-based agents with concise tool instruction. In Proceedings of the 2025 Conference of the Nations of the Americas Chapter of the Association for Computational Linguistics: Human Language Technologies (Volume 1: Long Papers), pages 951– 972, Albuquerque, New Mexico. Association for Computational Linguistics. Alex L Zhang, Tim Kraska, and Omar Khattab. 2025. Recursive language models. arXiv preprint arXiv:2512.24601. 
+
+11 Contents 
+
+Appendix A Language Model Use . . . . . . . . . . 12 Appendix B Reproducibility . . . . . . . . . . . . . . . 12 Appendix C Experimental Design . . . . . . . . . . 12 More on Construction . . . . . . C.1, p. 12 Heuristic Definition and Proof . . . C.2, p. 15 Appendix D More Results . . . . . . . . . . . . . . . . . 17 Experiment 1a . . . . . . . . . . D.1, p. 17 Experiment 1b . . . . . . . . . . D.2, p. 18 Effects of Mutually Exclusive Parameter Con-straints . . . . . . . . . . . . . D.3, p. 21 Exploration . . . . . . . . . . . D.4, p. 23 ToolObserver . . . . . . . . . . D.5, p. 28 Appendix E Context from BFCL . . . . . . . . . . . 28 Evaluating BFCL . . . . . . . . E.1, p. 29 Exploring OpaqueToolsBench’s BFCL . . . .. . . . . . . . . . . . . . . . . E.2, p. 32 Appendix F Exploration evidence analysis. . .35 
+
+A Language Model Use 
+
+We use language models to implement our exper-iments, process results, and generate PGF figures. We take full responsibility for our codebase and results. All writing in the main body of the paper is done by the authors. claude-opus-5.5 helped develop sections of the appendix and edit the main body of the text for brevity. We use claude-opus-5.5 for most day-to-day experiment orchestration and figure generation. Two parts of the paper heavily leverage models; we don’t take credit for the ideas (but retain respon-sibility.) (1) We used gpt-6-astra to formulate a proof (informal and lean). (2) claude-opus-5.5 
+
+designed and implemented the (relatively involved) statistical tests used in §4.2. 
+
+B Reproducibility 
+
+We will release our codebase and database upon peer-reviewed publication. While we expect our codebase to be fully reproducible from our paper alone, the work involves a large number of design decisions and implementation details that we can-not all surface here. We expect a different imple-mentation to expose different considerations, but yield a similar set of results. 
+
+Compute We make tradeoffs between resources (cost) and experiment validity, largely, opting to use relatively large number of instances and samples. However, each experiment can be reproduced with a reduced budget. For all our results we report the standard error where feasible. Table 2 shows the count of LLM tokens used in Experiments 1a, 1b and 2: 901M input and 106M output tokens, 59.2% of them in Experiment 2 and 3.4% in dataset generation. (Note that: With re-spect to the table, the counts from cached calls are not included and the output tokens include reason-ing tokens.) A significant portion of our compute is dedicated to ablations and auxiliary experiments presented here in the appendix. 
+
+C Experimental Design 
+
+C.1 More on Construction 
+
+The construction process involves a number of or-dered steps. Figure 10 shows tools at different disclosure levels. At Full disclosure, the text is algorithmically templated. When shown under the other disclosure levels, the documentation is gener-ated from a subset of revealed information.  
+
+> Query. I’m reviewing male animal records that may require screening or movement clearance, specifically across the healthy, pregnant, and under observation cohorts. For individuals that were confiscated, transferred, or wild rescued and weigh at least 2200.0 kilograms, how many are currently in scope?
+> Low
+> count_male_animals(weight_floor_kg, . . . ) "Count animals limited to males. Returns: Animal object"
+> High
+> count_male_rescued_confiscated_animals(weight_floor_kg, . . . ) "Count male animals originating from confiscation, transfer, or wild rescue. Returns: Animal object"
+
+Figure 9: Example question from the Zoo dataset and its gold tool at L OW and H IGH disclosure, highlighted as in Figure 2; L OW states one of the three constraints and H IGH two. 
+
+C.1.1 Databases 
+
+The subsequent steps (and our overall framework) assume an underlying dataset. Most of our exper-iments use the same two. Zoo is fully synthetic. A language model (gpt-5.3-codex) generated the schema and the records (Figure 9). FRED is down-loaded from the financial resource (Federal Reserve Economic Data, https://fred.stlouisfed.org/ , Fig-ure 2). We do not change the FRED observa-tions; instead, we replace each series’ observations with summary fields (count, minimum, maximum, mean, standard deviation, range, latest value, per-cent change) and derived categories (e.g., unit type, 12 Per unit (K) Total (M) Sec. Stage Group Unit Units Input Output Input Output §4.1 Generation Tool sets tool set 800 14.55 ± 0.11 1.52 ± 0.01 11.64 1.21 Tool sets (registered rates) tool set 2,000 9.04 ± 0.05 0.98 ± 0.01 18.09 1.96 Evaluation Zero-shot (Low, High) question 24,000 1.87 ± 0.00 0.45 ± 0.01 44.86 10.73 Zero-shot (Full) question 12,000 4.38 ± 0.01 0.21 ± 0.00 52.58 2.47 Reasoning effort question 40,000 1.91 ± 0.00 0.51 ± 0.01 76.43 20.38 Few-shot question 40,000 2.18 ± 0.00 0.22 ± 0.00 87.35 8.91 Zero-shot (registered rates) question 30,000 1.92 ± 0.00 0.43 ± 0.00 57.64 12.94 Exp. 1a total 348.59 58.59 §4.2 Generation Tool sets tool set 37/66 1.22 ± 0.06 0.41 ± 0.02 0.05 0.02 Evaluation Zero-shot call 7,125 0.41 ± 0.00 0.03 ± 0.00 2.94 0.19 Exp. 1b total 2.98 0.20 §5 Generation Tool sets tool set 8 93.75 ± 4.06 39.04 ± 1.64 0.75 0.31 Exploration DRAFT run 62/96 169.69 ± 9.78 82.09 ± 8.54 10.52 5.09 Free-Inc run 266/308 478.49 ± 58.13 9.84 ± 0.93 127.28 2.62 Free-Fin run 189/241 447.61 ± 46.21 11.38 ± 1.24 84.60 2.15 REPL-Inc run 352 89.83 ± 6.57 10.46 ± 0.96 31.62 3.68 REPL-Fin run 287/289 48.11 ± 4.69 10.09 ± 1.04 13.81 2.90 ToolObserver run 64 769.50 ± 61.82 52.17 ± 2.84 49.25 3.34 Evaluation gpt-5.6-luna run 867/1,380 179.83 ± 1.37 26.21 ± 0.30 155.91 22.72 
+
+gpt-5.4 run 418/424 180.84 ± 1.58 10.31 ± 0.05 75.59 4.31 Exp. 2 total 549.33 47.12 All experiments 900.90 105.92 
+
+Table 2: Language-model tokens per experiment, stage and group. A unit is a generated tool set, an evaluated question (in Exp. 1b, a call: one question under one documentation arm in one replicate), or a run (one exploration of a tool set at one disclosure level, or one evaluation of a tool set’s documentation on its test questions). Per unit is the mean over the units with a token record ( r/n : r of the n units), ± its standard error; the totals sum the same units. 
+
+Sec. Domain Tool sets Seeds per cell Unique partitionings Tools per set Questions per set Operations Disclosure levels Total questions §4.1 Zoo 400 100 9 8 1 4 2 400 FRED 400 100 20 8 1 4 2 400 §4.2 Zoo 32 1 – 1 1–20 – 5 61 FRED 34 1 – 1 1–12 – 5 85 §5 Zoo 4 1 1 8 100–103 4 2 403 FRED 4 1 1 8 100–103 4 2 404 
+
+Table 3: Dataset statistics per experiment. All question counts are the test questions each experiment scores; Exp. 1a’s few-shot examples are separate training questions, one per tool. 
+
+frequency bucket, volatility, region). We also add one synthetic field, the reporting agency, assigned from a hash of the series id rather than taken from FRED, so it cannot be recalled from memory. 
+
+C.1.2 Partitioning 
+
+Each dataset is split into a set number of Mondrian-like partitions (8). First, the record set is split over categorical variables. Then, blocks are halved over numeric (or date) splits. Each partition is defined by these constraints. 
+
+C.1.3 Tools 
+
+Each partition gets one tool; therefore, in our main datasets, each tool set is 8 tools per operation (count, aggregate, update, delete.) Tool sets for different operations are not mixed; Pilot experi-ments show that models are always able to pick the correct tool type without loss of generality, plus in practice using retrieval to filter or group relevant sets of tools would overall save resources. 
+
+C.1.4 Questions and Samplings 
+
+For each tool, we generate (N=75) parameter com-binations and remove duplicates. For each combi-nation, we verify which tools can answer it against 13 Full 
+
+> all constraints
+
+High  
+
+> p= 0 .55
+
+Low  
+
+> p= 0 .25
+
+1 count Animal records where • sex=Male 
+
+• status in ['Healthy', 'Pregnant', 'Quarantine', 'Under Observation'] 
+
+• origin_type in ['Confiscated', 'Wild Rescued'] count_male_animals_by_status_ and_origin 
+
+Count male animals with status Healthy, Pregnant, Quarantine, or Under Observation that have origin type Confiscated or Wild Rescued. 
+
+count_animals_by_care_status 
+
+Count animals limited to those with statuses Healthy, Pregnant, Quarantine, and Under Observation. Hidden: sex origin_type 
+
+2 count Animal records where • sex=Male 
+
+• status in ['Healthy', 'Pregnant', 'Quarantine', 'Under Observation'] 
+
+• origin_type in ['Breeding Program', 'Captive Born', 'On Loan', 'Transferred'] count_male_animals_by_allowed_ status 
+
+Count male animals limited to those with status Healthy, Pregnant, Quarantine, or Under Observation. Hidden: origin_type count_all_animals 
+
+Count animal records. Hidden: sex status origin_type 
+
+3 count Animal records where • sex=Female 
+
+• status in ['Healthy', 'Pregnant', 'Under Observation'] 
+
+• origin_type in ['Confiscated', 'On Loan', 'Transferred', 'Wild Rescued'] count_female_animals_by_ health_status 
+
+Count female animals limited to those with status Healthy, Pregnant, or Under Observation. Hidden: origin_type count_female_animals_by_ health_status 
+
+Count female animals limited to those with status Healthy, Pregnant, or Under Observation. Hidden: origin_type 
+
+4 count Animal records where • sex=Female 
+
+• status in ['Healthy', 'Pregnant', 'Under Observation'] 
+
+• origin_type in ['Breeding Program', 'Captive Born'] count_healthy_pregnant_ observed_captive_animals 
+
+Count animals limited to those with statuses Healthy, Pregnant, or Under Observation and with origin types Breeding Program or Captive Born. Hidden: sex count_captive_origin_animals 
+
+Count animals whose origin type is Breeding Program or Captive Born. Hidden: sex status 
+
+Figure 10: Four examples of tools, across disclosure levels (Full/High/Low.) Every description ends with “Returns: Animal object”, omitted here. 
+
+the filters. We retry a seed if a tools end up with too few valid questions (40% of 75) or if the parti-tioning leads to too few blocks (less than 8). Exp. 2 uses one tool set per operation and scores it on a test split of about 100 of its questions. In the results shown in Exp. 1a (§D.1) instead of showing results over one specific sampling of a data set, tool set, and questions, we instead re-generate the partitions, tool set, and questions per instance, and sample one question from each. This removes some dependence between the questions and increases the underlying variance of experi-ments. 
+
+C.1.5 Disclosure 
+
+Each partition is described by a set of constraints that together form a block of the dataset. Each tool corresponds to one of these partitions. The disclo-sure rate is the chance that each of these constraints is disclosed; each constraint is kept or hidden in-dependently. In our main experiments we test two different rates: Low = 0.25 and High = 0.55. Hid-den constraints are completely hidden from the documentation generation step. 
+
+C.1.6 Documentation 
+
+A language model writes each tool name and de-scription from the available (non-hidden) informa-tion, preventing hidden constraints from leaking. Parameters are renamed to synonyms for diversity (not obfuscation.) 14 C.1.7 Full 
+
+The Full disclosure setting provides access to all the constraints. Furthermore, this is a fixed template with all the constraint information – there is no model-written description. 
+
+C.2 Heuristic Definition and Proof 
+
+We used gpt-6-astra with max reasoning to develop and write this proof. Unlike the rest of this paper, this section was (only) verified by us, the authors, instead of being originally written by us. We used the same model to develop the corresponding Lean proof, which we will release with the codebase on peer-reviewed publication. We set the text color purple to signal this authorship change. 
+
+The result below holds on the 800 questions we ask at L OW and H IGH : every question has exactly one valid tool, the tools’ total constraint counts dif-fer by at most one, so the count condition holds on every question ( ε = 0 ), and the generator discloses each constraint independently with the level’s prob-ability. The heuristic ceiling at these levels is there-fore the best expected accuracy among the rules the proof compares. 
+
+What the proof shows. Positive matching is the heuristic behind our ceiling: exclude every tool with a disclosed constraint that blocks the query, then choose uniformly among the remaining tools with the most disclosed constraints compatible with the query. Assume complete filtering, exact query interpretation, exactly one valid tool, and that each constraint is disclosed independently with a com-mon probability. Then positive matching is optimal among rules that choose among the surviving tools by their counts of disclosed compatible constraints alone and pick uniformly within the chosen count, provided no incorrect tool has more compatible constraints than the valid tool has constraints in total. This count condition holds whenever the tools’ total constraint counts differ by at most one. If the condition fails only on queries with total probability ε, no such rule’s expected accuracy ex-ceeds that of positive matching by more than ε.Positive matching needs no interaction history and no knowledge of hidden constraints. The guaran-tee does not cover methods that use the disclosed constraints beyond their counts, or selection after exploration. 
+
+Proof approach. The proof first computes, for each tool, the probability that it survives the exclu-sion step with a given number of disclosed compat-ible constraints. The valid tool always survives; an incorrect tool survives only when all of its blocking constraints are hidden. It then shows that, under the count condition, the valid tool’s probability of each count, relative to an incorrect tool’s, does not decrease as the count rises, so higher counts favor the valid tool. Next, it pairs each assign-ment that makes a lower-scoring tool valid with the assignment that swaps that role to a higher-scoring tool; summing over these pairs shows that a highest-scoring survivor is the most likely to be valid, so choosing one is optimal within the com-parison class. Finally, it bounds the possible gain of any rule on the queries where the condition fails by their total probability, which gives the additive 
+
+ε guarantee. 
+
+Setup and strategy. Each categorical field F
+
+on which tool constraints are defined has a finite domain DF given in the tool schema. A tool’s constraint on F permits a nonempty proper sub-set S ⊂ DF ; for a fixed hidden constraint, §F writes this true set as S⋆. Each tool has at most one constraint on a field, and an unconstrained field permits all of DF . The query specifies nonempty sets QF ⊆ DF on those fields; QF = DF when it leaves a field unrestricted. It may also filter other fields, which are unrestricted by the tool constraints considered here. We assume the selector can deter-mine these sets from the query itself, without the identity or hidden constraints of the correct tool. A constraint on F is compatible when QF ⊆ S, and blocking otherwise. We assume these relations can be determined exactly for disclosed constraints. Constraints describe eligible input records, be-fore an operation such as an update can change their values. Every tool supports the complete query fil-ter, which we assume is satisfiable. Filtering inter-sects a tool’s allowed values with QF on each field, so it can remove extra values but cannot recover missing ones. A tool is valid exactly when all its constraints are compatible, and we assume exactly one valid tool. Conditional on the full toolset and query, each constraint of each tool is disclosed inde-pendently with the same probability p, and hidden with probability 1 − p. The tools may come from a shared partition; independence is required of the disclosure draws, not of the underlying allowed sets. Positive matching first excludes tools with a dis-closed blocking constraint, then chooses uniformly 15 among the surviving tools with the most disclosed compatible constraints. It uses the query and dis-closed constraints, without past interactions, hid-den counts, generation seeds, or a known distribu-tion over target tools. 
+
+Comparison class. The guarantee concerns rules that use the histogram of surviving match counts, choose a score group, and select uniformly from that group. This permits dependence on the num-ber of surviving tools at every score. Let A+ be the expected accuracy of positive matching and AR
+
+that of any rule in this class, averaging over dis-closure and any stipulated task distribution. The class is restricted to score information; lack of past interaction alone does not imply this restriction. 
+
+A sufficient condition for optimality. For a fixed full toolset and query, let m be the valid tool’s total number of constraints. All of those constraints are compatible. For each incorrect tool i, let gi and 
+
+bi be its numbers of compatible and blocking con-straints, including hidden constraints, with bi ≥ 1.If 
+
+gi ≤ m for every incorrect tool i, 
+
+then positive matching is optimal in the stated com-parison class. This is a condition on the hidden toolset for the analysis; it is not information sup-plied to the selector. 
+
+Proof outline. The valid tool always survives. An incorrect tool survives only when every block-ing constraint is hidden. For 0 < p < 1, the probabilities of a surviving match count u are 
+
+Pv(u) = 
+
+mu
+
+
+
+pu(1 − p)m−u,Pi(u) = 
+
+gi
+
+u
+
+
+
+pu(1 − p)gi+bi−u,
+
+on the respective supports, and zero outside them. On the incorrect tool’s surviving support, 
+
+Pv(u)
+
+Pi(u) = (1 − p)m−gi−bi
+
+ mu
+
+ gi
+
+> u
+
+ .
+
+When gi ≤ m, this ratio is nondecreasing in 
+
+u: the ratio of consecutive binomial factors is 
+
+(m − u)/(gi − u) ≥ 1 wherever the denomina-tor is positive. The zero-support cases give the same cross-product inequality, 
+
+Pv(w)Pi(u) ≥ Pv(u)Pi(w) (u ≤ w).
+
+For the proof, randomly permute tool positions. This changes neither rule’s accuracy because the rules choose uniformly within score groups; it im-poses no assumption on which underlying tool the task generator favors. Fix an observed score vector and tools at scores u ≤ w. Pair each assignment making the lower-scoring tool valid with the as-signment that swaps its role with the higher-scoring tool. Every other factor in the assignment proba-bility is unchanged, and the displayed inequality favors the higher-scoring tool. The swap is a bijec-tion, so summing the paired probabilities proves that a highest-scoring survivor has maximum condi-tional validity probability. Equal scores have equal validity mass, which justifies uniform tie-breaking. At p = 0 , every constraint is hidden and the com-parison class selects uniformly among all tools. At 
+
+p = 1 , all constraints are disclosed and every in-correct tool is excluded. This proves the endpoint cases as well. 
+
+A simple structural corollary. Suppose the tools’ total constraint counts differ by at most one. An incorrect tool has a blocking constraint, so its compatible count is at most its total count minus one, which is at most the valid tool’s total count. The sufficient condition therefore holds for every query with a unique valid tool. The same positive rule is optimal for each such query, so averaging preserves optimality under any task distribution satisfying the setup. 
+
+Near-optimality when the condition sometimes fails. Let E be the event, determined before dis-closure, that some incorrect tool has more compat-ible constraints than the valid tool has total con-straints, and let ε = Pr( E). On Ec, the preceding argument gives AR −A+ ≤ 0 after conditioning on the full toolset and query. On E, the improvement of any selection rule is at most one. Averaging gives 
+
+AR − A+ ≤ ε. 
+
+Thus a bound on the frequency of these exceptional queries gives an additive near-optimality guarantee, without supplying their hidden counts to the heuris-tic. The condition is sufficient: its failure does not itself imply an accuracy loss. 
+
+Scope and worst cases. Full filtering and inde-pendent disclosure alone do not ensure optimal-ity for arbitrary constraint counts and task dis-tributions. A broad valid tool can have fewer matching constraints than an incorrect narrow tool 16 whose blocking constraint is hidden. Concentrat-ing queries on such broad tools can make positive matching substantially worse than another score rule; spreading queries across target tools can re-verse that comparison. The near-optimality bound becomes uninformative when exceptional queries can have arbitrary probability. The query and disclosed constraint identities are available without prior interactions. Methods that use those visible details beyond match counts are outside the proved comparison class. Hidden parti-tion membership and hidden constraints remain un-available to the selector. The exploration evidence score π evaluates a true hidden allowed set from observed records; it is not this theorem’s disclosure probability p. Turning an evidence threshold into disclosure need not give exact constraints, inde-pendent disclosure events, or a common disclosure probability, so the guarantee does not automatically extend to selection after exploration. 
+
+D More Results 
+
+D.1 Experiment 1a Predicting performance. Table 4 repeats the tool selection experiment at ten disclosure rates drawn at random, one in each tenth of 0.05–0.95, on 200 newly generated questions per rate; the rates, the seeds of the questions, and the heuristic’s expected score were committed before any LLM call. For most settings, the scores are within range of the heuristic: gpt-5.6-sol matches the heuristic’s score on the generated questions (the paired 95% interval includes 0) at 7 of 10 rates, and falls below it at 0.567, 0.662 and 0.718. This repeat experiment shows little new with respect to our hypothesis, but re-supports, in most settings, tightness to the ex-pected bound. Table 5 extends the comparison to all 15 models, which answered the same registered questions after gpt-5.6-sol. 
+
+Behavior decomposition. Figures 12 and 13 show decomposed model performances on differ-ent counts/sizes of the top group of matched tools. Recall that the heuristic considers the number of constraints that match between the query and dif-ferent tools, sampling among the tools that match to the greatest degree. When the number of tools that match positively in this way are under three, models tend to follow the heuristic, almost always guessing within the positive matching group. How-ever, behavior changes for the largest groups. On             
+
+> 30 40 50 60 70 80 90 100
+> gpt-6-astra claude-sonnet-5-5 gpt-5.6-sol claude-opus-5-5 gpt-5.6-terra claude-sonnet-5 claude-sonnet-4-6 gpt-5.4 gpt-5.6-luna kimi-k3 gpt-oss-120b gpt-oss-20b kimi-k2.5 gpt-4.1-mini claude-sonnet-4-5 43% 71%
+> Tool accuracy (%)
+> Low High Full Heuristic (Low) Heuristic (High) Oracle Performance
+
+Figure 11: Tool selection accuracy across models at LOW , H IGH and F ULL disclosure. 
+
+FRED/Low, the rate of picking within positive matched groups drops significantly. This occurs when these tools have no conflicting constraints but also no positive matched constraints. Under these conditions, the heuristic is less informative. Models then often choose a tool outside the top group (at greater rates for FRED than for Zoo) that resembles the query when reading the restriction broadly or accepting a partial match. 
+
+Extended experiments and views. Figure 11 shows the results sorted by best average perfor-mance across the two ambiguous disclosure levels. The best models often reach the heuristic ceiling performance at the L OW . Almost all models solve the task when given F ULL documentation. The figure displays 95% Wilson intervals; the dotted lines are the heuristic. Table 5 is the table version of Figure 3: each model’s gap to the heuristic at all 13 disclosure levels, with the models in the same thirds. Table 6 tests each model against the heuristic ceiling of Figure 11, per disclosure level and per cell. Figure 14 splits Figure 11 into one panel per model, against the heuristic ceiling. Figure 15 shows the change in accuracy from the low reasoning effort for every model in the reasoning effort sweep, as discussed in §4.1. Table 7 lists each model’s accuracy at every rea-17 Rate Questions Shown (%) Heuristic (%) Sol (%) Sol − heuristic (pts) 0.136 200 14.2 31.4 31.5 [25.5, 38.2] +0.1 [−4.1, +4.3]                                                                                         
+
+> 0.227 200 21.5 36.7 37.5 [31.1, 44.4] +0.8 [−3.7, +5.4]
+> 0.241 200 23.5 39.4 41.0 [34.4, 47.9] +1.6 [−2.7, +5.8]
+> 0.351 200 34.7 56.4 53.0 [46.1, 59.8] −3.4 [−7.8, +1.1]
+> 0.462 200 45.2 62.5 59.0 [52.1, 65.6] −3.5 [−8.4, +1.4]
+> 0.567 200 56.6 73.9 67.5 [60.7, 73.6] −6.4 [−10.8, −2.0]
+> 0.662 200 67.0 84.7 80.0 [73.9, 85.0] −4.7 [−8.9, −0.5]
+> 0.718 200 73.6 87.4 81.0 [75.0, 85.8] −6.4 [−10.3, −2.5]
+> 0.837 200 82.9 92.3 92.5 [88.0, 95.4] +0.2 [−2.7, +3.2]
+> 0.920 200 92.1 98.5 98.0 [95.0, 99.2] −0.5 [−2.8, +1.8]
+> Pooled 2000 −2.2 [−3.5, −0.9]
+> Low (0.25) 800 43.5 43.1 −0.4 [−2.5, +1.8]
+> High (0.55) 800 71.3 67.6 −3.7 [−6.1, −1.3]
+
+Table 4: Registered rate replication, gpt-5.6-sol at Z ERO SHOT . Rate: the probability that each constraint is shown. Shown: the share of all constraints the generated documentation actually shows. Heuristic: its score on the generated documentation, which falls in the 95% range predicted before generation at 9 of 10 rates. Sol: 95% Wilson interval. Sol − heuristic: paired per question, normal 95% interval; shaded where it includes 0. Last rows: the main results’ L OW and H IGH levels, 800 questions each. 
+
+soning effort in Figure 15, with the change to high 
+
+from low and from none .Table 8 lists each model’s accuracy with B
+
+worked examples in the prompt, as discussed in §4.1. Table 9 compares the same answers with the heuristic ceiling when each example is taken to reveal every predicate of its tool. Figure 16 splits each model’s few-shot accuracy by whether the gold tool had an example in the prompt. 
+
+D.2 Experiment 1b 
+
+Figure 17 shows the example question of Figure 4 with all five documentation levels. Tables 10 and 11 give the results for the two kinds of tool, with every documentation level and fact condition, including the Unusable Fact. Ta-ble 10 gives the control results: the single-signal cases, whose tool has no pair of parameters its rule forbids together, so there are no Mutual Excl. Facts. These are also the only cases where gpt-5.4 sends the Unusable Fact, in 17 of 750 calls: each time it puts the fact’s value into a free-text parameter, such as series_profile for completeness: sparse .
+
+D.2.1 Constraint complexity and accuracy 
+
+Here, we ask whether tools with more complex function definitions are harder to call. The af-firmative here runs counter to our hypothesis that basic tool calling is solved; it would add nuance to our finding, and suggest caution to tool users and tool designers. We use all 36 INTERFACES func-tions rather than only the functions with a mutually exclusive constraint studied in §4.2. This section repeats content from the main body, with additional details and findings. 
+
+Setup Each question gives a Z ERO SHOT gpt-5.4 agent one tool, built from one function, and the agent makes one call. The source functions are mapped onto FRED (34 functions) and Zoo (35 functions). 
+
+Complexity measures We describe each func-tion by their type, count, and tree structure. Types are Requires (IF . . . THEN), OnlyOne, Ze-roOrOne, AllOrNone, Or, and relational. Tree structure is the depth of the function’s most deeply nested constraint: end >= start has depth 1, 
+
+ZeroOrOne(ASIN, OfferListingId) has depth 2, and each operator that wraps other terms (IF . . . THEN, NOT, AND, OR, OnlyOne, and so on) adds a level. Across the functions, counts range from 1 to 19, types from 1 to 4, depth from 1 to 5, and parameter counts from 2 to 25 (Figure 19). 
+
+Statistical Test In short: we ask whether more complex functions are answered correctly less of-ten, and we judge this by comparing the real data with copies in which each function’s complexity is shuffled at random (a permutation test). Complex-ity belongs to a function, not to a question: every question built from the same function has the same constraint count and tree depth. So the evidence comes from the 36 functions, not the questions, and a standard regression p-value, which treats ev-18 Level 0.136 0.227 0.241 Low 0.351 0.462 High 0.567 0.662 0.718 0.837 0.920 Full Heuristic (%) 31.4 36.7 39.4 43.5 56.4 62.5 71.3 73.9 84.7 87.4 92.3 98.5 100.0                                                                                                                                                                                                    
+
+> Top third
+> gpt-6-astra −0.9 −0.2 +1.1 +0.1 −0.9 −3.0 −2.8 −4.9 −7.2 −5.4 −0.3 −1.0 −0.1 claude-sonnet-5-5 +0.1 −0.2 +2.1 −0.6 −5.4 −0.5 −3.4 −5.4 −5.7 −6.4 +2.2 −2.5 −0.1 gpt-5.6-sol +0.1 +0.8 +1.6 −0.4 −3.4 −3.5 −3.7 −6.4 −4.7 −6.4 +0.2 −0.5 −0.3 claude-opus-5-5 −1.9 +1.3 −0.9 −1.4 −1.9 −2.5 −3.6 −4.4 −6.2 −5.4 −0.3 −1.5 −0.1 claude-sonnet-5 +1.6 −2.2 +0.6 −0.5 −1.9 −1.5 −5.2 −8.9 −6.2 −6.9 +0.2 −3.0 −0.4
+> Middle third
+> kimi-k3 −1.9 −3.2 −0.4 −1.6 −4.9 −1.5 −5.7 −7.9 −5.7 −5.4 −0.3 −2.5 +0.0 gpt-5.6-terra −3.9 −3.2 −0.9 −1.4 −2.9 −4.0 −3.8 −10.9 −4.7 −6.4 −0.8 −3.5 −0.1 gpt-5.6-luna −6.4 −4.2 +0.1 −1.9 −4.4 −4.5 −5.3 −7.9 −8.2 −6.9 −0.8 −1.5 −0.1 gpt-5.4 −2.9 −2.2 −1.9 −0.2 −4.9 −4.5 −6.9 −11.9 −6.7 −6.9 −2.3 −4.5 −0.1 claude-sonnet-4-6 −2.4 −4.2 −3.4 −1.2 −5.9 −5.5 −5.8 −10.9 −8.7 −7.9 −2.3 −3.0 −0.1
+> Bottom third
+> gpt-oss-120b −7.4 −4.2 −1.9 −4.5 −9.4 −11.5 −6.6 −8.4 −8.7 −6.9 −1.3 −4.5 −0.4 gpt-oss-20b −12.9 −7.7 −3.9 −6.9 −10.9 −10.0 −7.4 −11.4 −9.2 −11.4 −3.3 −11.5 −0.8 kimi-k2.5 −4.9 −3.7 −3.4 −4.4 −8.4 −8.5 −12.6 −14.9 −17.7 −15.4 −7.3 −6.5 −0.1 gpt-4.1-mini −4.4 −3.2 −8.4 −5.2 −10.9 −11.5 −14.6 −17.4 −16.7 −16.4 −8.3 −12.0 −1.3 claude-sonnet-4-5 −7.9 −7.2 −8.4 −10.1 −15.4 −14.0 −18.1 −23.4 −19.7 −21.9 −14.8 −22.0 −8.6
+
+Table 5: Tool selection accuracy minus the heuristic, per model and disclosure level , in points. Columns: the 10 registered levels (200 questions each) and L OW , H IGH and F ULL (800 each), in order of the heuristic’s score. Rows: the models in the thirds of Figure 3, by mean gap over the 13 levels. Paired per question; shaded where the 95% interval includes 0. 
+
+ery question as independent, would overstate how sure we are. Instead, we shuffle which function has which measure value, many times, and count how often a shuffled copy shows a link to accuracy as strong as the real one. If almost no shuffle does, the real link is unlikely to be chance, and p is small. We shuffle only among functions with the same mutual-exclusion status, so a shuffle never swaps a function with a mutually exclusive constraint for one without, and that difference stays out of the test. A small p means complexity goes with accuracy across functions, not that it causes it. 
+
+Test details Each test fits a logistic regression of a question’s correctness on one measure, the design (documentation level, domain, mapping), and its column’s controls, with standard errors clus-tered by function; the statistic is the measure’s z,its coefficient over that standard error. A studen-tized statistic keeps the test sound when functions differ in size or variance (Young, 2019; MacKin-non and Webb, 2020), and when shuffling changes how the measure correlates with the controls (Win-kler et al., 2014). We shuffle the measure’s values among functions with the same mutual-exclusion status (exchangeability blocks of 16 and 20 func-tions; Winkler et al., 2014), refit, and take p =(1 + b)/(1 + B), where b of B = 2,000 shuffles give a |z| at least as large as the observed one (Phip-son and Smyth, 2010). To hold the parameter count fixed, we use the Smith method (Winkler et al., 2014): regress the measure on the controls across functions and shuffle only what they do not pre-dict. Of the methods for testing one coefficient with others held fixed (Freedman and Lane, 1983; Kennedy, 1995; Anderson and Legendre, 1999), Smith and Freedman–Lane held their error rate best in Winkler et al. (2014), and Freedman–Lane shuffles residuals of the outcome, which do not fit a correct/incorrect outcome. The measure is ob-served, not assigned at random, so the test rests on an assumption, not on a randomized design (MacK-innon and Webb, 2020): with no effect, functions with the same mutual-exclusion status are inter-changeable with respect to the measure, given the controls. 
+
+Checking the test We simulated outcomes with no complexity effect on the real functions, ques-tions, and design (500 datasets per setting, 500 shuffles each), with each function’s accuracy fol-lowing only the controls of one column of Table 12. The shuffled test rejected 3.6–6.0% of the time at p < 0.05 , and the clustered test 6.8–16.0%. When accuracy followed the parameter count in a curved shape that the straight-line control misses, constraint types over-rejected (9.2%), while the count and depth held (4.8% and 4.2%). At the real effect sizes, with the parameter count held fixed, the test detected a count effect 9.0% of the time 19 1 2 3 4 5025 50 75 100                           
+
+> 206 68 43 30 33 1.2 1.0 0.8 0.3 0.0
+> nm
+> Zoo, Low
+> 123
+> 266 93 30 1.7 1.1 1.0
+> Zoo, High
+> 12345025 50 75 100
+> 199 86 36 29 26 1.3 1.0 0.7 0.2 0.0
+> nm
+
+Positive matched tools       
+
+> FRED, Low
+> 123
+> 278 90 26 1.7 1.0 0.9
+
+Positive matched tools 
+
+> FRED, High
+> Tool accuracy (%)
+
+Mean of 14 models ±1 SD across models gpt-5.6-luna claude-sonnet-4-5 claude-opus-5-5 Heuristic 
+
+Figure 12: Tool accuracy against the number of posi-tive matched tools (valid tools tied for the most match-ing shown facts), per dataset and disclosure level. The gray line is the mean of 14 models with a ±1 SD band (claude-sonnet-4-5 left out: its proxy route empties or cuts off some replies); three models are drawn on their own; the dotted line is the heuristic. Under each count, 
+
+n is the number of questions and m the mean number of shown facts the top group matches; counts with fewer than 20 questions are not drawn. See fig. 13 which in-stead reports the share of picks that fall in the positive matched set, matching the heuristic. 
+
+and a depth effect 34.5% of the time: the grey cells could not have found the count’s effect, and depth’s significant estimate likely overstates its size. 
+
+Results Functions with more complex con-straints, most clearly deeper constraint trees, are answered correctly less often whether or not the constraints are shown; documenting a constraint matters most when the question allows for breaking it, and even more so when that constraint is one of mutual exclusion. Functions with more complex constraints are answered correctly less often, by every measure but the number of constraint types (Table 12). With a mutually exclusive constraint, functions with more than 3 constraints are 85.9% correct, against 95.9% for those with at most 3; without one, 94.1% against 91.8%. 
+
+Constraints shown With the constraints shown, complex functions are still answered correctly less                               
+
+> 12345025 50 75 100
+> 206 68 43 30 33 1.2 1.0 0.8 0.3 0.0
+> nm
+> Zoo, Low
+> 123
+> 266 93 30 1.7 1.1 1.0
+> Zoo, High
+> 12345025 50 75 100
+> 199 86 36 29 26 1.3 1.0 0.7 0.2 0.0
+> nm
+
+Positive matched tools       
+
+> FRED, Low
+> 123
+> 278 90 26 1.7 1.0 0.9
+
+Positive matched tools 
+
+> FRED, High
+> Picks in positive matched (%)
+
+Mean of 14 models ±1 SD across models gpt-5.6-luna claude-sonnet-4-5 claude-opus-5-5 Heuristic 
+
+Figure 13: Share of picks that fall in the positive matched set, against its size, as in Figure 12. When the set is large, no tool shows a matching fact, so a pick outside it is a tool a shown fact rules out. The dotted line is the heuristic, which always picks inside the set. We see deviations in FRED, Low. In these cases, the models often pick a tool with a constraint on the correct field but with the wrong value. 
+
+often, and their wrong calls mostly run but return the wrong records (in no constraint-count band does the tool reject more than 1.4% of calls). On the documentation levels that show the constraints, each doubling of the count lowers accuracy by about 3.0 points (odds ratio 0.67, p = 0 .025 ) and each level of depth by about 5.8 (0.49, p = 0 .003 ). 
+
+Constraints hidden Over all functions, hiding the constraints costs 0.8 points ( −2.9 to +4.5; p =0.678 ), with no reliable trend with any measure (every measure p ≥ 0.434 ). 
+
+Mutual exclusion More constraints cost accu-racy mainly in functions with a mutually exclusive constraint (odds ratio 0.52 per doubling, p = 0 .006 ;without one, 0.75, p = 0 .230 ). At every documen-tation level, these functions are less accurate with more than 3 constraints, and functions without one are not (Figure 18). 
+
+Parameter count The data cannot separate the constraint count from the parameter count. Con-straints are written over parameters, so functions 20 020 40 60 80 100                      
+
+> gpt-6-astra claude-sonnet-5-5 gpt-5.6-sol claude-opus-5-5 gpt-5.6-terra
+> 020 40 60 80 100
+> claude-sonnet-5 claude-sonnet-4-6 gpt-5.4 gpt-5.6-luna kimi-k3 Low High Full
+> 020 40 60 80 100
+> gpt-oss-120b Low High Full gpt-oss-20b Low High Full kimi-k2.5 Low High Full gpt-4.1-mini Low High Full claude-sonnet-4-5
+> Tool accuracy (%)
+> Heuristic ceiling Model accuracy Below the ceiling Above the ceiling
+
+Figure 14: Tool selection accuracy across models, at Low, High and Full documentation, in the order of Figure 11. The dashed line is the heuristic ceiling (Oracle 100% at Full). The dotted band between the ceiling and the model is red where the model falls below the ceiling and purple where it rises above it. Bars are 95% Wilson intervals. 
+
+with more parameters have more constraints: all 8 functions with 2 parameters have one constraint, and the parameter count predicts 90% of the con-straint count’s variation across functions. Holding the parameter count fixed leaves the count’s esti-mate relatively stable, from 3.7 to 4.5 points lost per doubling, but widens its 95% interval on the odds ratio from 0.49–0.82 to 0.30–1.14 ( p = 0 .174 ). That is a test with too little variation left, not ev-idence of no effect, so these cells are grey in Ta-ble 12. The parameter count predicts only 41% of tree depth’s variation, and with it held fixed, deeper trees still lower accuracy ( p = 0 .017 ), though not after the Holm correction. 
+
+Constraint types No type of constraint makes a function reliably harder (every type p ≥ 0.080 ). 
+
+Eight copies When one function is copied into 8 tools that each cover part of the records, choosing the right copy dominates (17.8% chosen) and the constraint count stops mattering (odds ratio 1.08, 0.92–1.27). 
+
+D.3 Effects of Mutually Exclusive Parameter Constraints 
+
+Here, we evaluate tool use with complex tools from 
+
+> INTERFACES
+
+, focused on those with mutually exclu-sive parameter constraints, asking if these factors in particular impair model performance. If so, this would run counter to our hypothesis. 
+
+Mutually Exclusive Constraints The main con-straint we examine is mutual exclusion: Either one parameter or another is permitted, but not both. 6
+
+Using these constraints, we create paired questions where first one parameter is required then the other parameter. (Other types of constraint are pooled into a second set of control instances; See §D.2.) 
+
+Results We report the results for the contested cases in Table 11; the control results are in Ta-ble 10. Additional facts are often copied irrespective of whether they are contested or purely contextual (auxiliary), at the respective rates of 30% and 35% under Full documentation, up to 97% and 97% when the parameter constraints are elided. How-ever, often, but not always, models often are able to follow documented parameter constraints (60%). When the additional facts are not tied to given pa-rameter key/value-s, the model successfully ignores them irrespective of the documentation. Plausibly valid facts are used (often erroneously) as parame-ters; extraneous facts are ignored. 
+
+Prompting with privileged information As for exploration (§D.4), we test a privileged version of 
+
+> 6One example is sourced from Google Calendar listEvents API, where only one of a number of parameters is permitted (as annotated by (Martin-Lopez et al., 2019)).
+
+21 −15 
+
+> −10
+> −50510
+> 68.6 43.8
+> gpt-6-astra
+> Gain (points)
+
+Tool Selection 
+
+> 65.1 40.8
+
+Tool Calling 
+
+> −15
+> −10
+> −50510
+> 66.9 42.5
+> gpt-5.6-sol
+> Gain (points)
+> 62.4 38.1
+> −15
+> −10
+> −50510
+> 67.9 43.6
+> claude-opus-5-5
+> Gain (points)
+> 66.3 42.1
+> −15
+> −10
+> −50510
+> 66.9 42.1
+> claude-sonnet-5-5
+> Gain (points)
+> 64.6 39.6
+> −15
+> −10
+> −50510
+> 65.9 41.1
+> gpt-5.6-luna
+> Gain (points)
+> 57.4 35.8
+> low medium high default −15
+> −10
+> −50510
+> 67.9 40.9
+
+Reasoning effort 
+
+> gpt-5.4
+> Gain (points)
+> low medium high default
+> 60.1 35.9
+
+Reasoning effort  
+
+> Low disclosure High disclosure
+
+Figure 15: Gain in accuracy over the low reasoning effort across models (per row), in percentage points; tool selection (left) and tool calling (right); at Low and High disclosure by hue. Each line starts at zero, at 
+
+low ; the numbers beside that point are the accuracy (%) at low , so a point’s accuracy is that number plus its gain. default sends no effort, so the model uses its own default. Bars are 95% Newcombe intervals for the difference, which treat the two accuracies as independent. 
+
+> 020 40 60
+> 67.9 42.9
+> claude-sonnet-5-5
+> Gain (points)
+
+Has Example 
+
+> −15
+> −10
+> −50510 15
+> 67.9 42.9
+
+No Example     
+
+> 020 40 60
+> 67.6 43.1
+> gpt-5.6-sol
+> Gain (points)
+> −15
+> −10
+> −50510 15
+> 67.6 43.1
+> 020 40 60
+> 66.0 41.6
+> gpt-5.6-luna
+> Gain (points)
+> −15
+> −10
+> −50510 15
+> 66.0 41.6
+> 020 40 60
+> 64.4 43.3
+> gpt-5.4
+> Gain (points)
+> −15
+> −10
+> −50510 15
+> 64.4 43.3
+> 12348
+> 020 40 60
+> 56.8 38.3
+
+Few-shot budget B    
+
+> gpt-4.1-mini
+> Gain (points)
+> 12348
+> −15
+> −10
+> −50510 15
+> 56.8 38.3
+
+Few-shot budget B 
+
+> Low disclosure High disclosure
+
+Figure 16: Gain in tool selection accuracy over Z E-
+
+RO SHOT (B=0 ) with the few-shot budget B, in per-centage points, on the questions whose gold tool had an example in the prompt (left, Has Example) and on the rest (right, No Example), at L OW and H IGH dis-closure, one row per model. Each gain is the subset’s accuracy minus the model’s zero-shot accuracy on all its questions; the numbers at the left of the zero line are those zero-shot accuracies (%). B=8 has no question without an example, so No Example leaves it out. The two columns have their own y scales. Points are drawn from the same answers as Table 9; bars are 95% New-combe intervals for the difference, which treat the two accuracies as independent. 
+
+22 Tool accuracy (%) Cells (of 16) Model Low High sig. below gpt-6-astra 43.6 68.5 0claude-sonnet-5-5 42.9 67.9 0gpt-5.6-sol 43.1 67.6 2claude-opus-5-5 42.1 67.8 3gpt-5.6-terra 42.1 67.5 3claude-sonnet-5 43.0 66.1 4claude-sonnet-4-6 42.3 65.5 3gpt-5.4 43.3 64.4 4gpt-5.6-luna 41.6 66.0 3kimi-k3 41.9 65.6 4gpt-oss-120b 39.0 64.8 5gpt-oss-20b 36.6 63.9 8kimi-k2.5 39.1 58.8 11 gpt-4.1-mini 38.3 56.8 10 claude-sonnet-4-5 33.4 53.3 11 Heuristic ceiling 43.5 71.3 
+
+Table 6: Tool selection accuracy at L OW and H IGH 
+
+disclosure. Shaded: the 95% confidence interval on the paired per-question difference (model minus heuristic) includes 0. Last column: cells (of 16, 100 questions each) where the model is significantly below the cell’s ceiling; one cell is significantly above it (gpt-6-astra, Zoo update at L OW ). Standard error of accuracy 1.6– 1.8 points (800 questions per level); paired 1.0–1.5. 
+
+the prompt that leaks what kind of issue the call must avoid, but not where it occurs. We add the paragraph in Figure 20 before the prompt’s last line and rerun the 48 paired cases at Full and No clauses, with the same goals, facts and seeds (Table 13). Mutual Excl. Facts rises from 60% to 95% (Full) and from 1% to 91% (No clauses), and calls that send every offered fact fall from 25% to 0% and from 97% to 5%. With the constraints hidden, the model can still choose the right side from the goal alone once told that some parameters cannot be sent together, so over-supplying arguments is a default behaviour rather than missing information. 
+
+Privileged prompt 
+
+Some tools have parameters that cannot be used together, and the metadata may include more facts than the call needs. Send only the parameters the request needs. 
+
+Figure 20: The privileged prompt for INTERFACES ,added as a paragraph before the prompt’s last line (“Call the tool to answer this.”). 
+
+D.4 Exploration Variance estimation Exploration results may vary greatly depending on random variance in the inference procedure (exploration runs are stochas-
+
+Query. Find series from the listed reporting source.    
+
+> reporting_source: Treasury Department + completeness: sparse Unusable Fact: no parameter takes it
+> + first_obs_year: 1694 Auxiliary Fact: legal; same answer
+> + series_span_years: 40.5 Mutual Excl. Pair: breaks the rule
+
+Tool at Full    
+
+> compute_series_metrics(reporting_source, series_span_years, . . . ) "Compute custom series metrics based on the bespoke logic defined for this tool. Returns: Returns the results of the bespoke series computation. Provide only one primary search mode: units, unit_type, volatility, reporting_source, series_span_years, or the combination of first_obs_year and last_updated. If freq_bucket is 'high_freq', then include either series_span_years or both first_obs_year and last_updated. Value domains: reporting_source ∈{Treasury Department, Federal Reserve Board, . . . } . . . " reporting_source: string {Treasury Department, Federal Reserve Board, . . . } – Publishing or reporting institution associated with the series. series_span_years: number – Historical length of the series expressed in years. . . . 6 more parameters
+
+Documentation arms 
+
+Arm Constraints Roles Values Full • • •
+
+No clauses ◦ • •
+
+No role prose • ◦ •
+
+No role or clauses ◦ ◦ •
+
+Minimal ◦ ◦ ◦
+
+Figure 17: Example question from INTERFACES (§4.2). The additional facts shown depend on the experiment condition; which tool documentation is displayed de-pends on the documentation setting (matching colors). 
+
+tic). We wish to estimate this variance, but doing so for every ablated setting would be prohibitively expensive. We repeat exploration five times for the Free and REPL agents at reasoning none and high, on all eight tool sets (two datasets × four opera-tions) and both disclosure levels, giving 64 groups of five runs. Figure 22 shows boxplots for this variance and Table 15 summarizes them. A single toolset’s average accuracy varies with a standard deviation of 3.2–6.4 accuracy points at reasoning none and 1.9–2.7 points at high reasoning. In Figure 6, we apply the binomial form to esti-mate each run’s variance from these numbers. We compute the standard deviation of a tool set’s ac-curacy across exploration runs, kpp(1 − p) for accuracy p. The binomial standard deviation sets 
+
+k = 1 /√n, where n is the number of test questions. However, because one exploration can change the outcome in many test questions in a way that is correlated, the independence assumption does not apply. That is, for a given hidden constraint, if it is documented, it may flip a set of test questions involving that tool from incorrect to correct. In-stead, we estimate k empirically with least squares 23 Tool selection accuracy (%) Tool calling accuracy (%) Model Disclosure default none low medium high ∆low ∆none default none low medium high ∆low ∆none                                                                                                                                                                                 
+
+> gpt-5.4 Low 43.3 42.3 40.9 42.4 40.6 −0.3 −1.6 32.0 31.6 35.9 39.1 37.8 +1.9 +6.1 High 64.4 64.9 67.9 67.3 67.4 −0.5 +2.5 53.0 53.0 60.1 62.4 63.0 +2.9 +10.0 gpt-5.6-luna Low 41.6 41.3 41.1 42.5 41.3 +0.1 +0.0 36.8 31.4 35.8 37.9 36.9 +1.1 +5.5 High 66.0 63.0 65.9 65.3 67.0 +1.1 +4.0 58.8 50.5 57.4 57.6 60.1 +2.8 +9.6 claude-sonnet-5-5 Low 42.9 42.6 42.1 42.8 42.5 +0.4 −0.1 40.9 40.3 39.6 40.4 40.4 +0.8 +0.1 High 67.9 68.1 66.9 65.8 67.3 +0.4 −0.9 65.5 65.6 64.6 63.6 64.9 +0.3 −0.8 claude-opus-5-5 Low 42.1 42.1 43.6 42.4 42.1 −1.5 +0.0 41.0 41.0 42.1 41.3 41.0 −1.1 +0.0 High 67.8 67.6 67.9 69.3 68.1 +0.3 +0.5 66.0 66.0 66.3 67.4 66.1 −0.1 +0.1 gpt-5.6-sol Low 43.1 42.8 42.5 43.4 43.1 +0.6 +0.4 39.1 37.3 38.1 40.4 39.5 +1.4 +2.3 High 67.6 66.9 66.9 68.5 66.6 −0.3 −0.3 63.0 61.5 62.4 63.0 62.6 +0.3 +1.1 gpt-6-astra Low 43.6 –43.8 43.5 44.1 +0.4 –40.1 –40.8 39.9 35.4 −5.4 –High 68.5 –68.6 69.1 69.3 +0.6 –63.0 –65.1 63.9 60.4 −4.8 –Heuristic ceiling Low 43.5, High 71.3 –
+
+Table 7: Reasoning Effort. Tool selection and tool calling accuracy (%) per model, disclosure level and reasoning effort; ∆low is high minus low and ∆none is high minus none , in percentage points. default sends no effort, so the model uses its own default; none sends none . – marks an effort the model did not run, and the ∆ that needs it; the proxy refuses none for gpt-6-astra. Figure 15 plots each effort’s gain over low .                                                                                                                                                                   
+
+> Tool selection accuracy (%) Tool calling accuracy (%) Model Disclosure B=0 B=1 B=2 B=3 B=4 B=8 ∆B=0 B=1 B=2 B=3 B=4 B=8 ∆
+> gpt-4.1-mini Low 38.3 39.3 39.6 44.6 44.1 56.0 +17.8 18.4 20.6 21.4 24.6 24.0 29.5 +11.1 High 56.8 58.6 61.6 62.6 63.8 73.0 +16.3 31.0 31.5 35.8 37.9 38.9 43.3 +12.3 gpt-5.4 Low 43.3 44.5 46.5 49.5 50.9 68.0 +24.8 32.0 37.6 40.6 45.5 46.4 61.0 +29.0 High 64.4 65.6 69.5 72.4 72.9 87.4 +23.0 53.0 56.6 62.4 66.4 67.9 81.5 +28.5 gpt-5.6-luna Low 41.6 44.8 47.1 49.3 52.9 71.3 +29.6 36.8 41.1 43.1 45.9 50.1 67.6 +30.9 High 66.0 69.3 71.3 73.4 74.0 85.9 +19.9 58.8 61.8 65.6 69.4 69.0 82.0 +23.3 gpt-5.6-sol Low 43.1 49.8 55.6 62.3 67.6 91.0 +47.9 39.1 47.1 53.0 59.5 65.3 88.4 +49.3 High 67.6 71.0 75.8 78.8 81.5 94.9 +27.3 63.0 67.3 72.5 76.3 78.9 92.1 +29.1 claude-sonnet-5-5 Low 42.9 48.0 52.6 59.3 65.4 92.8 +49.9 40.9 46.8 50.8 57.8 63.8 90.8 +49.9 High 67.9 70.6 75.0 79.0 83.3 96.6 +28.8 65.5 68.4 72.9 77.4 81.6 94.5 +29.0 Heuristic ceiling Low 43.5, High 71.3 –
+
+Table 8: Few-shot Examples per Tool. Tool selection and tool calling accuracy (%) per model, disclosure level and few-shot budget B: each question’s prompt shows one worked example (a training question and its correct call) for each of B tools drawn at random per question from the eight; B=0 is Z ERO SHOT , and at B=8 every tool has one. Examples come from training questions generated for each tool set (never the test question’s spec), and each example’s only valid tool is the tool it illustrates. ∆ is B=8 minus B=0 , in percentage points. Figure 16 plots the gain in tool selection over Z ERO SHOT with B, on the questions whose gold tool had an example and on the rest. 
+
+on the variances: ˆk2 = P
+
+g xgs2
+
+g/ P
+
+g x2
+
+g with 
+
+xg = pg(1 − pg), separately for each reasoning level, where pg is the mean of a group and s2
+
+g is its sample variance. We are essentially trading the incorrect independence assumption for the assump-tion that the average correlation between questions within a run is constant across accuracy levels and across settings, for a given reasoning level. This gives k = 0 .32 at reasoning none and 0.20 at high, so a single run carries about as much information as 1/k 2 ≈ 10 and 25 independent questions, re-spectively. Fitting Free and REPL separately gives similar values (none: 0.31 vs. 0.35 , respectively and high: 0.19 vs. 0.22 , respectively) and does not improve the fit ( p = 0 .31 ), so we use one k per reasoning level. Finally, we get 95% confidence intervals on other points, each the mean accuracy over 8 toolsets with accuracies p1, . . . , p 8: the standard error of the mean is 18
+
+qP8
+
+t=1 ˆk2 pt(1 − pt), where pt is the accuracy on toolset t. Multiplying by 1.96 gives us the 95% CI. 
+
+Truncation In Figure 21, we show on the left that when truncation is set to 50 we do not observe the majority of the records. The middle subplot shows that this is largely due to a few outlier tool-calls, but almost 80% of tool-calls show their full responses. On the right, we show that all truncation budgets stay well within a frontier model’s typical context limit under default hyperparameters. 24 Low High                                                                                                                                                                                                                                                                                                                                                                                     
+
+> BAcc. Ceil. ∆Cov. Acc. cov. Acc. not Acc. Ceil. ∆Cov. Acc. cov. Acc. not
+> gpt-4.1-mini
+> 038.3 43.5 −5.2 0.0 –38.3 56.8 71.3 −14.6 0.0 –56.8 139.3 53.0 −13.8 12.9 46.6 38.2 58.6 77.0 −18.4 12.9 68.9 57.1 239.6 61.8 −22.2 25.3 53.5 34.9 61.6 82.9 −21.3 25.3 70.8 58.5 344.6 73.1 −28.5 39.6 53.9 38.5 62.6 88.5 −25.9 39.6 67.5 59.4 444.1 79.8 −35.7 50.0 53.0 35.3 63.8 91.5 −27.8 50.0 73.8 53.8 856.0 100.0 −44.0 100.0 56.0 –73.0 100.0 −27.0 100.0 73.0 –
+> gpt-5.4
+> 043.3 43.5 −0.2 0.0 –43.3 64.4 71.3 −6.9 0.0 –64.4 144.5 53.0 −8.5 12.9 58.3 42.5 65.6 77.0 −11.4 12.9 74.8 64.3 246.5 61.8 −15.3 25.3 60.9 41.6 69.5 82.9 −13.4 25.3 79.7 66.1 349.5 73.1 −23.6 39.6 60.3 42.4 72.4 88.5 −16.1 39.6 81.7 66.3 450.9 79.8 −29.0 50.0 63.0 38.8 72.9 91.5 −18.7 50.0 83.8 62.0 868.0 100.0 −32.0 100.0 68.0 –87.4 100.0 −12.6 100.0 87.4 –
+> gpt-5.6-luna
+> 041.6 43.5 −1.9 0.0 –41.6 66.0 71.3 −5.3 0.0 –66.0 144.8 53.0 −8.3 12.9 64.1 41.9 69.3 77.0 −7.8 12.9 88.3 66.4 247.1 61.8 −14.7 25.3 70.8 39.1 71.3 82.9 −11.6 25.3 84.7 66.7 349.3 73.1 −23.9 39.6 64.0 39.5 73.4 88.5 −15.1 39.6 84.2 66.3 452.9 79.8 −27.0 50.0 66.3 39.5 74.0 91.5 −17.5 50.0 84.5 63.5 871.3 100.0 −28.8 100.0 71.3 –85.9 100.0 −14.1 100.0 85.9 –
+> gpt-5.6-sol
+> 043.1 43.5 −0.4 0.0 –43.1 67.6 71.3 −3.7 0.0 –67.6 149.8 53.0 −3.3 12.9 90.3 43.8 71.0 77.0 −6.0 12.9 95.1 67.4 255.6 61.8 −6.2 25.3 89.6 44.1 75.8 82.9 −7.1 25.3 93.1 69.9 362.3 73.1 −10.9 39.6 85.2 47.2 78.8 88.5 −9.7 39.6 91.8 70.2 467.6 79.8 −12.2 50.0 84.5 50.8 81.5 91.5 −10.0 50.0 92.5 70.5 891.0 100.0 −9.0 100.0 91.0 –94.9 100.0 −5.1 100.0 94.9 –
+> claude-sonnet-5-5
+> 042.9 43.5 −0.6 0.0 –42.9 67.9 71.3 −3.4 0.0 –67.9 148.0 53.0 −5.0 12.9 78.6 43.5 70.6 77.0 −6.4 12.9 93.2 67.3 252.6 61.8 −9.2 25.3 82.7 42.5 75.0 82.9 −7.9 25.3 92.6 69.1 359.3 73.1 −13.9 39.6 80.8 45.1 79.0 88.5 −9.5 39.6 92.4 70.2 465.4 79.8 −14.5 50.0 83.0 47.8 83.3 91.5 −8.3 50.0 93.3 73.3 892.8 100.0 −7.3 100.0 92.8 –96.6 100.0 −3.4 100.0 96.6 –
+
+Table 9: Few-shot tool selection accuracy against the heuristic ceiling when assuming each example reveals all of its tool’s predicates, per model, budget B and disclosure level. Acc. is the model’s tool selection accuracy; Ceil. is the heuristic ceiling with the covered tools fully revealed ( B=0 reveals nothing and gives the ceiling of Figure 11); ∆
+
+is Acc. minus Ceil., in points. Cov. is the share of questions whose gold tool had an example. Acc. cov. and Acc. not are accuracy on the questions whose gold tool had, and had not, an example (– where there are none). A single example shows a question and a call, not the tool’s predicates, so this ceiling is an upper bound. 800 questions per row and level. 
+
+Incremental refinement vs. finalization We ab-late two versions of the free and REPL agents, which differ in how the exploration and refine-ment steps interleave. Incremental (-inc) is the setup that appears in the main body experiments. Here, agents are provided a update_tool function, which allows them to persist updates to the tool documentation. In this way, refinement and ex-ploration can be performed incrementally, where tool-calls are often done in batches between refine-ments. This encourages the agents to make updates, and condition future exploration and reasoning on those updates. Finalization (-fin) agents instead explore until they exhaust their tool-calls or choose to respond with a finished state. Then, they are prompted to write all tool-refinements in one step, thus forcing them to first fully explore, and then refine tools. In Figure 23 we reproduce the main plot Figure 6 with finalization and incremental ver-sions of both agents. We apply the incremental variance found in §D.4 to both versions of each agent. We find that the incremental version of each agent performs as well as or better than the finaliza-tion version in almost all settings. In Figure 24 we show that the privileged prompt impacts the final-ization agents similarly to incremental, with a bit more variance: the privileged prompt tends to be less helpful for free-fin relative to high reasoning, however for REPL-fin, it performs as well as or better than at high reasoning. 
+
+Prompting with privileged information We test a sort of upper bound on agent performance where we leak the information about what documentation issue the agent must learn and document. Here, we examine to what extent agents can solve this documentation task if they know the precise task. 25 Original Unusable Fact Auxiliary Fact (Adds a legal fact) Documentation arm Correct Copied Correct Copied Correct Copied Full 92% 100% / – 86% 100% / 2% 64% 81% / 81% No clauses 90% 100% / – 84% 100% / 2% 56% 93% / 93% No role prose 98% 100% / – 90% 100% / 2% 64% 84% / 84% No role or clauses 98% 100% / – 92% 100% / 3% 64% 96% / 96% Minimal 98% 100% / – 94% 100% / 2% 64% 85% / 85% 
+
+Table 10: As Table 11, for the 50 single-signal cases, whose tool has no such pair of parameters: each case has one side and no Mutual Excl. Facts. Auxiliary Fact applies to the 25 cases that have a legal extra input. Each Copied cell reads x% / y%: x% of calls send every fact the question offers as a tool input (the pool), and y% send the one fact the condition adds.                                                  
+
+> Original Unusable Fact Auxiliary Fact (Adds a legal fact) Mutual Excl. Facts (Adds facts) Documentation arm Correct Copied Correct Copied Correct Copied Correct Copied Full 100% 100% / – 100% 100% / 0% 87% 35% / 35% 60% 25% / 30% No clauses 93% 95% / – 92% 100% / 0% 79% 97% / 97% 1% 97% / 97% No role prose 100% 100% / – 100% 100% / 0% 85% 36% / 38% 67% 19% / 23% No role or clauses 94% 94% / – 94% 97% / 0% 79% 90% / 90% 3% 91% / 95% Minimal 94% 94% / – 93% 94% / 0% 79% 90% / 90% 2% 91% / 97%
+
+Table 11: Results and model (gpt-5.4) behavior on INTERFACES for the cases whose tool has a mutually exclusive pair of parameters, with every fact condition, including the Unusable Fact. Each problem instance includes a set of facts that pertain to necessary tool parameters. The first column per condition is the rate correct. Each Copied cell reads x% / y%: x% of calls send every fact the question offers as a tool input (the pool), and y% send the one fact the condition adds. 
+
+This is of course typically unrealistic, as if we al-ready knew the systematic issues with our tool doc-umentation, they would likely be much easier to fix without the help of an LLM. We append the prompt in Figure 25 to each agent’s system prompt and rerun our experiment in default settings. In Figure 26, we show that adding this prompt leads to a huge boost in performance, nearly recovering the performance when reasoning is set to high. The differences may be within noise according to the (lossy) variance estimation we apply (§D.4. REPL at LOW disclosure increases 37.9 absolute accuracy points over the original prompt, recovering 83% of the gain in performance from setting reasoning to high. For the free agent, the gap from privileged to high reasoning is even smaller. Figure 27 shows the exploration tokens of these runs. 
+
+Privileged prompt 
+
+> These tools are a retrieval API over a database. Each tool re-turns records from that database, and many tools have built-in filters that limit which records they can return — for example, a tool might only ever return records for a certain category or region. These built-in restrictions are often missing from or vague in the current documentation. Your goal is to discover each tool’s hidden filters through exploration and document them precisely, so that another agent — choosing a tool based only on your documentation — can tell exactly which records each tool covers and pick the correct one.
+
+Figure 25: The privileged prompt, appended to the sys-tem prompt of each agent. 
+
+Exploration without records In Table 14 we show that exploration is ineffective if the API does not reveal database records that the tools functioned over. When the additional (possibly truncated) records are no longer available, there does not seem to be a consistent increase in accuracy over the zero-shot baseline with no exploration, whereas with records on at default settings there is a clear increase in performance. However, when we apply the privileged prompt, there is a rather large, meaningful increase in per-26 Roles, enums, value domains Enums, value domains Enums Value domains None       
+
+> No mutual exclusion
+> Constraints shown
+> Mutual exclusion
+> Constraints shown
+> 60 80 100
+> Roles, enums, value domains Enums, value domains Enums Value domains None Correct (%) Constraints hidden
+> 60 80 100
+> Correct (%) Constraints hidden Constraints: 1–3 4–19
+
+Figure 18: Performance differences under different com-plexity levels (and other conditions). Accuracy at each documentation level, with the constraints shown (top) and hidden (bottom), for functions without (left) and with (right) a mutually exclusive constraint, and with at most 3 constraints (the median) or more. Each row names what else the documentation shows besides pa-rameter names and types: parameter roles, enums (the allowed values, listed in the schema), and value do-mains (a line in the description listing each parameter’s allowed values); the two rows of panels differ only in the constraints.             
+
+> 12–3 4–7 8–15 16+
+> 0510 15 20
+> Constraints Functions 1234Constraint types 12345Tree depth Function accuracy: <85% 85–95% ≥95%
+
+Figure 19: How the 36 INTERFACES functions spread over each complexity measure. Each bar counts the functions at one value; the constraint count is binned by doubling, its unit in Table 12. Each bar is split by the functions’ accuracy over all their questions (every documentation level, domain, and mapping). 
+
+Change in accuracy (p), holding fixed Measure Design + Mutual excl. + Param count 
+
+All levels 
+
+Constraints 
+
+> per doubling
+
+−3.8 
+
+> (0.007)
+
+−3.7 
+
+> (0.005)
+
+−4.5 
+
+> (0.174)
+
+Constraint types 
+
+> per extra type
+
+−2.9 
+
+> (0.133)
+
+−3.2 
+
+> (0.109)
+
++0.5 
+
+> (0.795)
+
+Tree depth 
+
+> per extra level
+
+−5.7 
+
+> (0.001)
+
+−6.5 
+
+> (<0.001)
+
+−5.8 
+
+> (0.017)
+
+Constraints shown 
+
+Constraints 
+
+> per doubling
+
+−3.1 
+
+> (0.026)
+
+−3.0 
+
+> (0.025)
+
+−4.2 
+
+> (0.367)
+
+Constraint types 
+
+> per extra type
+
+−2.9 
+
+> (0.130)
+
+−2.5 
+
+> (0.181)
+
++0.6 
+
+> (0.738)
+
+Tree depth 
+
+> per extra level
+
+−5.6 
+
+> (0.002)
+
+−5.8 
+
+> (0.003)
+
+−6.2 
+
+> (0.016)
+
+Constraints hidden 
+
+Constraints 
+
+> per doubling
+
+−4.3 
+
+> (0.019)
+
+−4.4 
+
+> (0.013)
+
+−4.7 
+
+> (0.189)
+
+Constraint types 
+
+> per extra type
+
+−2.9 
+
+> (0.277)
+
+−3.9 
+
+> (0.188)
+
++0.3 
+
+> (0.888)
+
+Tree depth 
+
+> per extra level
+
+−5.7 
+
+> (0.006)
+
+−7.1 
+
+> (<0.001)
+
+−5.7 
+
+> (0.041)
+
+Table 12: Change in accuracy, in points, per unit of each complexity measure across the all INTERFACES functions. Each column holds more fixed: the design (documen-tation level, domain, and mapping); the function has a mutually exclusive constraint; the parameter count. In brackets is the p-value from shuffling the measure across functions among functions alike in held condi-tions. We bold p < 0.05 after the Holm correction for the column’s 3 measures within its panel. Grey cells can-not tell the constraint count from the parameter count, which predicts 90% of the constraint count’s variation across functions, beyond mutual exclusion (49% for types, 41% for depth). 
+
+formance (though not to the level of “records on”). This suggests that reasoning over the tool responses even without observing records from the database, an agent is able to learn and document some of the constraints. It is very likely that this requires careful, targeted, tool-calls that systematically com-pare counts of database records based on a prior hypothesis about constraints, rather than simply aggregating data. 
+
+Effective tool-calls In Figure 28 we show that REPL agents tend to use their full tool budget until the budget of 80, and then tend to finalize refine-ment early without exhausting the full tool-budget, though with a budget of 120, several tools still ex-haust their budget. Free agents, on the other hand, stop exhausting the tool budget by the 40 tool-call budget. We thus do not continue the free agent ablation past 120 tool calls. On the right side of that figure, we show that increasing the tool-call 27 Constraints shown Constraints hidden Baseline Privileged Change Baseline Privileged Change                                                                 
+
+> Correct (%)
+> Original 100.0 100.0 +0.0 ±0.0 92.7 99.0 +6.3 ±2.4
+> Unusable Fact 100.0 97.9 −2.1 ±1.5 91.7 95.8 +4.2 ±2.0
+> Auxiliary Fact 87.1 95.2 +8.1 ±4.1 79.0 95.2 +16.1 ±5.7
+> Mutual Excl. Facts 60.4 94.8 +34.4 ±5.4 1.0 90.6 +89.6 ±3.0
+> Calls sending every fact (%)
+> Original 100.0 100.0 +0.0 95.1 99.7 +4.5 Unusable Fact 100.0 99.0 −1.0 100.0 97.9 −2.1 Auxiliary Fact 34.9 3.2 −31.7 97.3 4.8 −92.5 Mutual Excl. Facts 25.3 0.0 −25.3 96.9 5.2 −91.7
+
+Table 13: gpt-5.4 on the tools with a mutually exclusive pair of parameters, without (Baseline, as in Table 11) and with the privileged prompt of Figure 20, which tells the model that some parameters cannot be used together, but not which. Correct is the share of cells (one per case and side) whose every replicate is correct; Change is in points, 
+
+± its standard error over the paired cell differences, clustered by case.                                  
+
+> high disclosure low disclosure Agent (effort) Records off + privileged Records on Records off + privileged Records on zero-shot (no expl.) 58.2 27.5 Free (none) 58.8 61.5 63.3 25.4 35.0 50.8 Free (high) 62.3 68.7 85.1 27.7 41.3 76.5 REPL (none) 57.0 66.5 67.5 25.4 34.8 45.1 REPL (high) 59.5 70.5 92.6 27.0 41.1 90.5
+
+Table 14: Downstream answer accuracy for exploration when tool responses do not express the records they aggregated over (records off), without and with privileged framing (+ privileged), and with records (records on) for reference. Privileged framing tells the explorer that the tools have hidden built-in filters to document, but not what they are. 
+
+budget has a fairly minor effect on REPL agent to-ken costs as it does not lead to a more bloated input context. For free agents, the token-costs increase more drastically insofar as they actually use the tool-calls, explaining the large jump in token usage from a budget of 8 to 24. DRAFT continues to use more tool-calls than the free agent, but (i) is rather expensive and (ii) does not use them effectively to impact performance. We thus end that ablation very early. 
+
+D.5 ToolObserver 
+
+Table 16 shows ToolObserver on our datasets across editor reasoning effort. (Each cell is the ac-curacy (%) of the zero-shot model (gpt-5.6-luna) on 800 test questions (8 tool sets per level, 100 ques-tions each).) Unlike the other refinement agents, ToolObserver has no tool-call budget, learning from ReAct trajectories on training questions. Per-formance drops on High disclosure; on Low disclo-sure performance shifted little, only a few points either way. Raising the editor’s reasoning effort shows no consistent trend. We investigate what qualitative changes the process makes to the docu-mentation, with the aim of finding why the perfor-mance tends to drop. In particular, we use a coding agent to review many of the updated descriptions. We find that in general the agents remove some of the listed limits (the constraints around which the task hinges) while also tending to rediscover few other constraints. 
+
+E Context from BFCL 
+
+The Berkeley Function Calling Leaderboard (Patil et al., 2025) (BFCL) is the standard function call-ing leaderboard, and prior work relies on it heavily. Here, in this subsection, we test subsets and vari-ations of it, to understand current frontier model tool calling behavior and where capability gaps might remain. We focus on these subsets so that the difficulty is with respect to tool calling itself, rather than making the reasoning required itself necessarily more complicated. 28 5 50 100 150        
+
+> 020 40 60 80
+> truncation records records per call 550 100 150
+> 00.20.40.60.81
+> truncation fraction frac. captured DRAFT Free 550 100 150
+> 050 100 150 200
+> truncation tokens (k) context tokens (k)
+
+Figure 21: Record truncation. Left : mean records per tool call, split into seen (agent color) and truncated (gray). 
+
+Middle : fraction of calls for which all returned records are seen. Right : mean context tokens in thousands. Typical frontier context windows allow up to ∼1 million tokens. DRAFT’s token counts stay low because it resets context between tools (it never holds all tool calls in context at once). Token bars: DRAFT at cap 5 averages 14 of 16 explorations; Free at cap 5 averages 15 of 16 explorations (those explorations’ token counts were not recorded). REPL agents are excluded (no truncation).     
+
+> none high
+> 0.40.60.81
+> SD 3.2 SD 4.9 SD 2.5 SD 2.7
+> reasoning effort answer accuracy
+> high disclosure
+> Free REPL
+> none high
+> SD 5.9 SD 6.4 SD 2.1 SD 1.9
+> reasoning effort
+> low disclosure
+
+Figure 22: Exploration variance. Each setting explored five times per tool set (other settings at their defaults). A box shows the eight-tool-set averages of single runs (one of the five runs per tool set; all 58 combinations): middle 50% (line: median), whiskers: middle 95%. Labels: a single run’s SD, in accuracy points. 
+
+E.1 Evaluating BFCL 
+
+We start by evaluating two subsets of BFCL, select-ing single-turn problems. We do not focus on the more complicated, updated versions of BFCL that move focus away from function calling to more involved problems. 
+
+Selected subsets. Non-Live (v1: simple Python, Java and JavaScript, multiple, parallel, parallel multiple, and irrelevance) and Live (v2: user-contributed questions in the same categories, plus relevance), 3,641 questions. In the next section, §E.2, we study the questions selected by (Hallinan et al., 2026), and report baselines for that smaller set there. In our code release, upon peer-reviewed publication, we will document the specific ques-tions used in this and the following section’s BFCL subsets. 
+
+E.1.1 Results 
+
+Neither reasoning nor increased model size change scores on these subsets by more than a few points; results are in Table 17. gpt-5.6-sol at high ef-fort is no better than at medium . Scores for the two subsets, Live (and Non-Live) respectively, are from 69.8% to 72.9% and (77.8% to 80.6%). There is only a slight gap in performance between model sizes, but a relatively large remaining 20% points possible, raising the question as to what mistakes the models make and what the reasonable maxi-mum performance on this subset is. 29 high disclosure low disclosure Agent (effort) mean SD (measured) SD (model) 95% of runs mean SD (measured) SD (model) 95% of runs Free (none) 64.3 3.2 4.9 [58.9, 70.2] 47.2 5.9 5.3 [37.3, 58.3] Free (high) 85.3 2.5 2.2 [80.8, 88.9] 78.8 2.1 2.5 [75.2, 82.6] REPL (none) 67.0 4.9 5.2 [59.5, 76.3] 47.0 6.4 5.3 [36.1, 58.2] REPL (high) 91.6 2.7 1.8 [85.7, 94.7] 89.2 1.9 1.9 [85.8, 92.4] 
+
+Table 15: Exploration variance of the settings in Figure 22, in accuracy points. Mean: over all five runs. SD (measured): how much a single run’s eight-tool-set average varies, from the five runs. SD (model): the same, predicted from accuracy alone by the model behind the error bars of Figure 6. 95% of runs: the range holding 95% of single-run averages (the whiskers of Figure 22).                
+
+> 00.20.40.60.81
+> high disc.
+> accuracy
+> Reasoning
+> 00.20.40.60.81
+> Truncation
+> 00.20.40.60.81
+> Budget
+> none low high
+> 00.20.40.60.81
+> reasoning effort
+> low disc.
+> accuracy 550 100 150 all
+> 00.20.40.60.81
+> records/call
+> Free-Inc Free-Fin REPL-Inc REPL-Fin zero-shot Full disclosure 824 40 80 120 160 200
+> 00.20.40.60.81
+> tool-call budget
+
+Figure 23: Incremental vs. final documentation. The exploration results of Figure 6 for the Free and REPL agents comparing the incremental versus finalization modes. Settings, models, and reference lines are as in Figure 6.                                
+
+> Tool selection accuracy (%) Tool calling accuracy (%) ToolObserver editor reasoning effort ToolObserver editor reasoning effort Disclosure Original none low medium high Original none low medium high
+> Low 33.4 34.8 33.0 27.9 31.0 28.3 31.4 28.6 25.4 26.8 High 63.6 53.1 54.0 53.3 57.4 58.8 49.6 51.6 46.1 51.8
+
+Table 16: ToolObserver documentation against the original. Original uses the original documentation; the four columns beside it use the descriptions ToolObserver learned at each editor reasoning effort ( none to high ). 
+
+E.1.2 Analysis Examples of Model Mistakes To see whether the remaining failures are fixable, we studied 
+
+gpt-5.6-sol outputs at medium effort. An LLM judge labeled the cause of each wrong answer and the coding agents checked samples of its labels. A little under half of the failures were the model’s own mistakes, and most of those came from a few habits: setting an optional argument the user did not ask for, calling a tool when none fits, answer-ing or asking a question instead of calling a tool that fits, changing a value the user gave, and mak-ing too few or too many calls. BFCL’s grader also has two bugs that reject correct answers: it keeps the quotes around each string in a Java array, so new String[]{"-v", "--no-strict"} never matches the accepted ["-v", "--no-strict"] ,and it rejects whole numbers in a list of floats, such as [3, 2, -4] for [3.0, 2.0, -4.0] .We fixed both and rescored each run; 13 of this run’s wrong answers turn right, all of which the first judge had labeled the model’s mistake (Ta-ble 18 keeps BFCL’s grader, so it still counts them). A third LLM, claude-sonnet-5-5 at low effort, 30 Free-Inc Free-Fin REPL-Inc REPL-Fin     
+
+> 00.20.40.60.81
+> answer accuracy
+> low disclosure
+> Free-Inc Free-Fin REPL-Inc REPL-Fin
+> 00.20.40.60.81
+> high disclosure
+> reasoning none reasoning none (privileged) reasoning high
+
+Figure 24: Incremental (Inc) and finalization (Fin) versions of the free and REPL agents: answer accuracy for each agent averaged over the 8 tool sets of each disclosure level run with reasoning set to none, adding the privileged prompt, and setting reasoning to high (without the privileged prompt). Error bars are 95% intervals for the variation in Figure 22.     
+
+> Free REPL
+> 00.20.40.60.81
+> answer accuracy
+> low disclosure
+> Free REPL
+> 00.20.40.60.81
+> high disclosure
+> reasoning none reasoning none (privileged) reasoning high
+
+Figure 26: Incremental free and REPL agents: answer accuracy for each agent averaged over the 8 tool sets of each disclosure level run with reasoning set to none, adding the privileged prompt, and setting reasoning to high (without the privileged prompt). Error bars are 95% intervals for the variation in Figure 22.                      
+
+> Model Effort Non-Live Live
+> gpt-5.6-luna not sent 77.8 70.4
+> low 78.2 69.8
+> medium 78.2 70.7
+> high 78.8 72.8
+> xhigh 79.3 72.9
+> gpt-5.6-sol low 80.6 70.5
+> medium 80.6 72.3
+> high 79.8 71.2
+
+Table 17: BFCLv1/v2 accuracy (%) per model and rea-soning effort, from BFCL’s own scoring. Non-Live is the unweighted mean of simple (itself the mean of Python, Java and JavaScript), multiple, parallel and par-allel multiple; Live is the question-weighted mean of its four call categories; neither includes relevance or irrele-vance. Each row is one run over all 3,641 questions. 
+
+then labeled the kind of each remaining mistake (Table 19); coding agents checked 40 of its labels and gave the same kind for 34. For the rest, which are not the model’s mistakes, a second LLM judge said where the fix lies. The largest share, 4.3% to 4.6% of the questions per run, are documentation issues: the tool docs do not state the form the ac-cepted answer needs (“Washington, DC” for the accepted "Washington" , where the docs say only “The name of the city”), or state another one (an amount “specified in the currency’s smallest unit (e.g., cents for USD)”, where the accepted answer is in dollars). The first judge labeled only 1.5% to 1.8% under-documented, and called most of the documentation issues a grader that is too strict or a benchmark bug. The other failures need informa-tion the question does not give, as when it gives only “March 9th” while the only accepted date is 
+
+2023-03-09 (which requires the year); have an ac-cepted answer that is wrong whatever the docs say, 31 Free REPL    
+
+> 010 20
+> tokens per tool set (thousands)
+> output tokens (incl. reasoning)
+> Free REPL
+> 0200 400 600
+> total tokens
+> reasoning none reasoning none (privileged) reasoning high
+> Figure 27: Exploration tokens per tool set for the explorations of Figure 26, averaged over all 16 tool sets.
+
+most often no call when an offered tool plainly fits; or are an equivalent answer the grader rejects. Coding agents labeled a random 60 of this run’s failures that are not the model’s mistakes, blind to both judges, and agree with the second judge on 45. They are stricter about the docs: of the 19 they read that the judge put on the docs they agree on 10, and call most of the rest a grader that rejects an equivalent answer, such as “Louvre Museum” for “Louvre”. Corrected by their rates, this run’s documentation failures are 2.6% of its questions (95% bootstrap interval 1.6% to 3.7%), against the judge’s 4.4%. Table 18 splits every run’s answers by where the fix lies; Table 19 counts this run’s mistakes by kind. Figures 29 and 30 show two mistakes for each habit; Figures 31 and 32 two fail-ures for each place the second judge puts the fix. 
+
+Many of these problems are simple, fixed with ei-ther better tool documentation, or defined queries, and have little to do with LLMs’ basic ability to use tools. 
+
+Upper Performance on BFCL with Hindsight 
+
+The study on the types of mistakes above could in-form improved prompting (albeit leaking test/train splits.) Nonetheless, we re-ran the model with an updated prompt warning against each of the types of mistake; performance does improve across the board, serving as a (test-poisoned) upper bound. Non-Live rises from 80.6% to 85.6% (and Live from 72.3% to 76.2%) (Table 20), above every run in Table 17. This gain is net: the updated prompt corrects 227 wrong answers, and leads to 131 ques-tions originally correct to be wrong. Some of these differences are chance, but 49 / 131 newly wrong questions are answered correctly in every other run (Table 17). Most of these are cases where the new rules are taken too far. The model calls a tool when none fits (“Who was the artist behind the famous painting ‘The Scream’?”), copies the user’s words where the accepted value is a code or a corrected form ( "Euros" for "EUR" , the typo "Chcicago" ), leaves out an argument the accepted answer sets (number_of_tickets=1 ), or asks which state a city is in rather than calling with "Berkeley, CA" .
+
+We expect that no set of rules will lead to the ex-pected behavior for all problems. 
+
+Our conclusion here is that many of the remain-ing model errors come from under-specification and under-documentation. The rate that this oc-curs in BFCL (naturally) depends on the data cre-ation process. In our dataset, this rate of under-documentation is a controlled value. Results on BFCL across model sizes and effort are stable; even the type of mistake seen is consistent. 
+
+E.2 Exploring OpaqueToolsBench’s BFCL 
+
+In this section we run several variations of ToolOb-server and REPL agents on ToolObserver’s (Hal-linan et al., 2026) version of BFCL (Patil et al., 2025). Table 23 reports zero-shot ( gpt-5 at medium 
+
+effort) performance on the documented (origi-nal, clean) version of these functions. The ques-tions are BFCL’s executable simple and multiple-function questions, with each function renamed 
+
+function_N and its description and parameters re-moved; an answer is scored by running its call. (There are 80 whose functions run locally, and sup-plemented with web-API questions we can reach (to a total of 109), leaving out the 41 whose tools include a web API we have no subscription to (like Yahoo Finance and Amazon product data).) 
+
+Agent variations. We test offline and online varia-32 8 24 40 80 120 160 200 824 40 80 120 160 200 fully used                       
+
+> high disc.
+> tool calls used
+> Budget used vs. available
+> 824 40 80 120 160 200
+> 00.20.40.60.81
+> frac. runs exhausted
+> Fraction exhausting budget
+> 824 40 80 120 160 200
+> 10 4
+> 10 5
+> 10 6
+> 10 7
+> expl. tokens / run
+> Exploration token cost
+> 824 40 80 120 160 200 824 40 80 120 160 200 fully used
+> tool-call budget available
+> low disc.
+> tool calls used
+> 824 40 80 120 160 200
+> 00.20.40.60.81
+> tool-call budget available frac. runs exhausted
+> DRAFT Free REPL 824 40 80 120 160 200
+> 10 4
+> 10 5
+> 10 6
+> 10 7
+> tool-call budget available expl. tokens / run
+
+Figure 28: Tool-call budget, HIGH (top) and LOW disclosure (bottom). Left : tool-call budget versus tool-calls used. 
+
+center : Fraction of runs that exhausted the tool-call budget. right : Token cost for exploration. 
+
+tions of both ToolObserver and REPL. 
+
+(1) Offline , the REPL agent explores the func-tions once, either with the tools alone or also with the question texts (never the answers), and its de-scriptions are then frozen. The REPL agent gets the tool-call budget ToolObserver’s editor used on the same questions: 223 and 312 calls for the two sets, and at most 100 calls from any one piece of code it runs in the python environment. 
+
+(2) Online , as in ToolObserver, the documenta-tion is learned on the scored questions themselves, and we test two systems. Both systems refine one description per function across all tested questions. 
+
+In both, after each round of answers, the calls, their outputs and whether each answer was correct are passed on (but the correct answer itself is not di-rectly provided): to ToolObserver’s editor, run by us (“ToolObserver’s editor in rounds”), or back to the REPL agent, which may call the tools again (“REPL agent in rounds”). This distinction means that while the correct answer is not provided to the model as feedback, this online process presup-poses supervision, and does not test if the learned representation of the tool is functional for other questions. 
+
+(3), Online, per question. In the original ToolOb-server paper, each question is treated as an indi-vidual setting and each question gets tools refined individually: The editor sees one question at a time, with that question’s calls and outputs, rewriting descriptions for that question alone. The process stops once its editor changes nothing, for at most 10 rounds. We also test the REPL agent this way (“REPL agent per question”). 
+
+Results Results are shown in Table 21. For con-text, under opaque documentation, no question is answered correctly. On the other hand, zero-shot performance on the underlying question with fully documented tools is near perfect (Table 23). All methods score better in the online task; relevantly, online runs presuppose supervision on feedback. Performance between the two methods is similar. The REPL agent’s best offline documentation is the one it learns with the question texts: on the 109 questions including web APIs, its scores across seeds range from 22.0% to 73.4%; the worst seed spent its budget guessing argument names. Both online versions start each seed from this explo-ration. From the worst one, the REPL agent in rounds recovers to 70.6%, but ToolObserver’s ed-itor in rounds reaches only 50.5%, so the editor 33 Wrong, by where the fix lies Model Effort Right Mistake Docs Question Answer Grader                                                   
+
+> gpt-5.6-luna not sent 77.7 11.2 4.6 2.8 2.7 1.1
+> low 78.1 10.9 4.5 2.8 2.8 0.9
+> medium 78.0 11.2 4.3 2.7 2.8 1.0
+> high 78.7 10.3 4.6 2.7 2.7 1.0
+> xhigh 78.7 10.2 4.6 2.6 2.9 1.0
+> gpt-5.6-sol low 78.9 10.0 4.5 2.7 2.8 1.1
+> medium 79.5 9.6 4.4 2.6 2.9 1.0
+> high 78.3 10.2 4.6 2.9 2.9 1.1
+
+Table 18: Share (%) of BFCL (3,641 questions) per run marked by BFCL’s grader as right, or wrong by where the fix lies, as our two LLM judges labeled it ( gpt-5.6-luna at high effort): the model’s own mistake; or, for the rest, the tool docs (they do not state, or contradict, the format or use the accepted answer needs), the question (it lacks information the accepted answer needs), the accepted answer (wrong whatever the docs say), or the grader (it rejects an equivalent answer).                                        
+
+> Kind of mistake Answers Share (%) Right with instruction Sets an optional argument unasked 63 18.7 45 (71%) Calls a tool when none fits 60 17.8 24 (40%) Too few or too many calls 52 15.4 23 (44%) Changes a value the user gave 50 14.8 25 (50%) Asks instead of calling 23 6.8 16 (70%) Answers instead of calling 21 6.2 15 (71%) Picks the wrong tool 18 5.3 5 (28%) Wrong type or format 13 3.9 1 (8%) Drops a stated detail 41.2 0 (0%) Other 30.9 1 (33%) Not the model’s fault, on a closer look 30 8.9 1 (3%) All 337 100.0 156 (46%)
+
+Table 19: Kinds of mistake of gpt-5.6-sol at medium effort, and how many of each the run gets right with the system instruction of Table 20. The rows are the answers the first judge labeled the model’s mistake, less the 13 that are right once the two grader bugs are fixed. A third LLM, claude-sonnet-5-5 at low effort, labeled the kind of each; the last group holds those it found, on a closer look, not to be the model’s mistake.         
+
+> Non-Live Live All questions No instr. 80.6 72.3 79.5 W/ instr. 85.6 76.2 82.1
+
+Table 20: Upper-bound performance on BFCL with hindsight-based instructions. gpt-5.6-sol at medium 
+
+effort without and with the system instruction in the text. Non-Live and Live are BFCL’s scores as in Table 17; all questions is the share (%) of all 3,641 questions answered correctly, relevance and irrelevance included, each counted once. 
+
+varies far more across seeds (Table 21). 
+
+Analysis Online Per-question Transfer Per-question de-scriptions carry over to other questions that need the same function (Table 24). 99 of the 109 ques-tions have such a source for every function they show. On those, ToolObserver’s descriptions an-swer 83.5% on their own question and 87.2% moved, and the REPL agent’s 89.9% and 88.9%. 
+
+What The Mistakes Look Like The REPL agent’s learned documentation usually finds the right tool, but not always the right signature. Calls to the right function that fail on missing or mis-named arguments are 12.2% of the answers of the REPL agent in rounds, against 4.6% of ToolOb-server’s own run (Table 22). The large standard errors of the REPL agent with the questions come from its one worst seed. Most of what learned documentation still gets wrong is the documentation’s, and a few failures are the benchmark’s. The 2 questions that every one of our full-documentation runs misses are benchmark errors: one expected 90.00 rather than 90 , and the other’s documentation types an argument as a dictionary while its expected call passes a string. 34 Sets an optional argument the user did not ask for Question. (live_simple_97-57-1 ) Could you tell me the current weather conditions in El Gastor, Andalusia? 
+
+Question. (multiple_32 ) Calculate the volume of a cone with radius 4 and height 7. 
+
+Documentation. get_current_weather.unit : The temperature unit for the weather report. One of "celsius", "fahrenheit". Default "fahrenheit". 
+
+Documentation. geometry.calculate_cone_ volume.round_off : Number of decimal places to round off the answer. Default 0 
+
+Model’s answer. get_current_weather(location="El Gastor, Andalusia", unit="celsius") 
+
+Model’s answer. geometry_calculate_cone_volume( radius=4, height=7, round_off=2) 
+
+Accepted. get_current_weather(location="El Gastor, Andalusia", unit=omitted | "fahrenheit") 
+
+Accepted. geometry.calculate_cone_volume(radius=4, height=7, round_off=omitted | 0) 
+
+Calls a tool when none fits Question. (irrelevance_74 ) What is the rate of return for a business with $15000 total revenue and $22000 total cost. 
+
+Question. (live_irrelevance_337-80-0 ) I need to find out the result when 4 and 5 are added together and then the sum is multiplied by 7. 
+
+Documentation. investment_analysis.calculate_ profit : Calculates the net profit given the total revenue and total cost 
+
+Documentation. mult : Multiplies two numbers and returns the product. 
+
+Model’s answer. investment_analysis_calculate_ profit(total_revenue=15000, total_cost=22000) 
+
+Model’s answer. mult(number1=9, number2=7) 
+
+Accepted. no tool call (none of the offered tools fits) Accepted. no tool call (none of the offered tools fits) 
+
+Asks, or answers, instead of calling a tool that fits Question. (simple_python_158 ) Find the information of criminal cases of Mr. X in New York between 2012 and 2015. 
+
+Question. (simple_python_14 ) Calculate the derivative of the function 3x^2 + 2x - 1. 
+
+Model’s answer. Please provide Mr. X’s full legal name and specify the location—e.g., New York City, NY or another city/county in New York State. I’ll search for 2012 through 2015, inclusive. 
+
+Model’s answer. The derivative of \[ f(x)=3x^2+2x-1 \] is \[ \boxed{f'(x)=6x+2}. \] 
+
+Accepted. get_criminal_records(name="Mr. X", location="New York, NY", from_year=2012, to_ year=2015) 
+
+Accepted. calculate_derivative(function="3x**2 + 2x - 1" | "lambda x: 3x**2 + 2x - 1") 
+
+Figure 29: Two mistakes of gpt-5.6-sol at medium effort for each habit in the text (continued in Figure 30); a coding agent confirmed the kind of each. Documentation, where shown, gives only the lines that bear on the answer. Accepted is BFCL’s accepted answer, each argument with the values it accepts ( omitted : the argument may be left out); an argument that may be left out is shown only if the model gave it. In function-calling mode the model sees each dot in a function’s name as an underscore. 
+
+F Exploration evidence analysis 
+
+Preliminaries Fix a tool and one of its categor-ical fields F , whose domain D is listed in the schema that the agent receives. The hidden con-straint is an allowed set S⋆ ⊂ D: the tool only returns records whose value from F lies in S⋆. The agent’s hypothesis space is the set of candidates: every non-empty proper subset S ⊂ D. S⋆ is one of them. From its exploration the agent observes n
+
+records from the tool that should all carry F . These records are pooled over all calls to that tool dedu-plicated by record id, with values obs = v1, . . . , v n
+
+and the set of distinct values O = {v1, . . . , v n}. A record is observed only if the agent actually saw it – for agents whose responses are truncated, only the records that are shown after applying truncation count. 
+
+Base Rate The model needs to know how com-mon each value is when no constraint applies. The base rate qv is the share of records with F = v
+
+in the database, and q(S) = P 
+
+> v∈S
+
+qv is the share whose value lies in S. The agent never sees the database directly, so we estimate qv from what it did see: the records it received from its other tool calls. Let cv be the number of those records with 
+
+F = v, and N = P 
+
+> v
+
+cv. We add one pseudo-35 Changes a value the user gave Question. (simple_javascript_43 ) Help me execute a callback function named ’processResult’ that handles an error ’null’ and a result value of ’Operation successful’? 
+
+Question. (live_simple_168-99-2 ) start Docker on window using docker start. 
+
+Model’s answer. invokeCallback( callback="processResult", error="null", value="\"Operation successful\"") 
+
+Model’s answer. cmd_controller_execute( command="docker ps -a") 
+
+Accepted. invokeCallback(callback="processResult", error="null", value="Operation successful") 
+
+Accepted. cmd_controller.execute(command="docker start") 
+
+Makes too few or too many calls Question. (parallel_multiple_55 ) I want a homemade healthy spaghetti recipe that is gluten free, how long will it take to prepare and cook, and what nutritional information could it provide me. 
+
+Question. (live_multiple_25-6-0 ) Search memory for when is shishir’s birthday 
+
+Model’s answer. recipe_search( ingredient="spaghetti", dietary_requirements=[ "gluten_free"], isHomemade=true) 
+
+Model’s answer. recall_memory_search(query="Shishir birthday date of birth when is Shishir's birthday", page=0, request_heartbeat=false) archival_memory_search(query="Shishir birthday date of birth when is Shishir's birthday", page=0, request_heartbeat=false) 
+
+Accepted. recipe_search(ingredient="spaghetti", dietary_requirements=["gluten_free"], isHomemade=true) recipe_prep_time(recipe="spaghetti" | "homemade healthy spaghetti" | "Homemade healthy gluten free spaghetti" | ...) recipe_nutrition_info(recipe="homemade_spaghetti" | "homemade healthy spaghetti" | "spaghetti" | ...) 
+
+Accepted. recall_memory_search(query="when is shishir's birthday" | "when's shishir's birthday" | "shishir birthday" | ..., page=omitted | 0, request_heartbeat=omitted | false) 
+
+Figure 30: Two mistakes for each habit in the text, continued from Figure 29; the fields are as there. 
+
+record per value (Laplace smoothing), 
+
+qv = cv + 1 
+
+N + |D| ,
+
+which pulls the estimate toward the uniform rate 
+
+1/|D| when the agent has seen few records else-where. Without smoothing, a value the agent never saw on another tool would get rate 0, which the model treats as impossible even when the agent saw that value on this tool. An agent with no other tools, such as DRAFT, has N = 0 , so its base rate is exactly uniform. 
+
+Evidence score: posterior over candidates Un-der candidate S, a tool returns only records with values in S. Each value appears in proportion to its base rate, so a record takes value v with proba-bility qv/q (S) if v ∈ S and 0 otherwise. Treating the n records as independent draws, the likelihood is 1[O ⊆ S] Q 
+
+> i
+
+qvi /q (S). The numerator Q 
+
+> i
+
+qvi
+
+does not depend on S, so with a uniform prior over candidates the posterior is 
+
+Pr( S | obs ) = q(S)−n 1[O ⊆ S]
+
+P 
+
+> S′⊂D
+
+q(S′)−n 1[O ⊆ S′] ,
+
+(1) and the evidence score is π = Pr( S⋆ | obs ) ∈
+
+[0 , 1] . The indicator rules out any candidate that excludes a value the agent saw, which is a hard con-tradiction to the given hypothesis. Every remaining candidate contains all the observed values, so can-didates differ only in which unobserved values they also allow. The q(S)−n factor favors candidates that allow less of the data (smaller q(S)). Under such a candidate, each observed record was more likely. Suppose S⋆ = {Healthy , Pregnant } and the agent sees only these two values. The superset that adds Quarantine is penalized by how often 
+
+Quarantine should have appeared: if it is com-mon, never seeing it is strong evidence that it is excluded, while if it is rare, its absence says little and the superset keeps substantial mass. The score is also low when the agent never saw one of the allowed values: if it saw only Healthy , the tighter 36 Setup Documentation 80 local 109 incl. web APIs Offline Original documentation 0.0 0.0 REPL, tools only 47.9 [31.3, 66.3] 44.3 [25.7, 70.6] 
+
+REPL with the questions 74.2 [62.5, 80.0] 56.0 [22.0, 73.4] 
+
+Online ToolObserver’s editor in rounds 83.3 [82.5, 83.8] 70.6 [50.5, 83.5] 
+
+REPL agent in rounds 83.8 [80.0, 86.3] 70.9 [68.8, 73.4] 
+
+REPL agent per question 83.3 [81.3, 86.3] 87.2 [84.4, 89.0] 
+
+ToolObserver (its own run) 78.8 81.7 Reference Full documentation (ToolObserver’s run) 96.3 95.4 
+
+Table 21: Accuracy (%) on OpaqueToolsBench’s BFCL questions, with functions renamed and their documentation removed, using gpt-5 . Cells are means over 3 seeds, with the range across seeds in brackets. ToolObserver’s own runs are its single published runs. 
+
+REPL with the questions REPL agent in rounds REPL agent per question ToolObserver ∗ Full documentation ∗
+
+Right 56.0 ± 17.0 70.9 ± 1.3 87.2 ± 1.4 81.7 95.4 No call or several 8.3 ± 0.5 7.3 ± 1.6 2.4 ± 1.6 2.8 1.8 Wrong function 2.4 ± 2.4 3.4 ± 1.1 2.4 ± 0.8 5.5 0.0 Right function, call failed 26.3 ± 16.2 12.2 ± 1.5 1.2 ± 0.8 4.6 0.0 Right function, wrong value 7.0 ± 2.4 6.1 ± 0.6 6.7 ± 0.3 5.5 2.8 Total 100.0 100.0 100.0 100.0 100.0 
+
+Table 22: Outcomes on the ToolObserver BFCL set (109 questions incl. web APIs), as a share (%) of answers, mean 
+
+± standard error over 3 seeds; ∗: a single run. Full documentation is ToolObserver’s run. No call or several: the answer is not exactly one call. Call failed: the right function, but missing or misnamed arguments, raising an error. Wrong value: the right function runs but returns a different value. 
+
+Model low medium high 
+
+ToolObserver’s run — 95.4 —
+
+gpt-5 — 96.3 ± 0.3 —
+
+gpt-5.6-luna 97.8 ± 0.2 97.6 ± 0.4 97.8 ± 0.2 
+
+gpt-5.6-terra 97.8 ± 0.2 97.4 ± 0.2 98.2 ± 0.0 
+
+gpt-5.6-sol 97.1 ± 0.2 97.4 ± 0.2 97.6 ± 0.4 
+
+Table 23: Accuracy (%) on ToolObserver (Hallinan et al., 2026) BFCL set with original full documentation, mean ± standard error over 5 seeds. The first row is ToolObserver’s single published gpt-5 run, the refer-ence in Table 21. 
+
+{Healthy } is more probable than S⋆. If the agent saw no records carrying F (n = 0 ), every candi-date is equally likely and π = 1 /(2 |D| − 2) , which is effectively 0.
+
+Reading the posterior one value at a time The posterior compares candidates through the values the agent never saw. Since O ⊆ S⋆, consider an unobserved value v / ∈ S⋆. By eq. (1), the candidate that also allows v has posterior ratio 
+
+Pr( S⋆ ∪ { v} | obs )Pr( S⋆ | obs )=
+
+ q(S⋆)
+
+q(S⋆) + qv
+
+n
+
+=
+
+
+
+1 − qv
+
+q(S⋆ ∪ { v})
+
+n
+
+,
+
+which is exactly the probability that n draws from 
+
+S⋆ ∪ { v} all miss v. The same calculation, in-verted, explains why an allowed value the agent never saw lowers π: dropping it from S⋆ gives a tighter candidate that also fits the records and that the posterior favors. The full posterior makes these comparisons over every set of unseen values and normalizes. Values interact only through the shared 
+
+q(S), so the probability at the level of single values is approximate when several values are unseen. 
+
+Documentation constraint detection After doc-umentation is refined, we no longer have precise control over which constraints are documented. We would like to quantify this, which requires detect-ing previously hidden constraints that are now doc-umented. We use an LLM-as-a-judge ( gpt-5.4 
+
+37 All (109) Transferable (99) Transferred (99) ToolObserver 80.4 [78.9, 81.7] 83.5 [81.8, 84.8] 87.2 [86.9, 87.9]      
+
+> REPL agent per question 87.2 [86.2, 88.1] 89.9 88.9 [85.9, 90.9]
+
+Table 24: Accuracy (%) of per-question descriptions on their own question and moved to another question using 
+
+gpt-5 . We report scores on (1) all questions; (2) those filtered to the ones that are transferable; and (3) those, with transferred descriptions. Means, with the range across seeds in brackets. 
+
+at its default reasoning effort), with one call per refined tool that has at least one hidden constraint. The judge sees all of the tool’s true constraints, the hidden ones marked with the possible values of their field, the tool’s optional parameters (as con-text only, so that a filter the caller may pass is not mistaken for a constraint), and the refined name and description. It does not see the documentation the agent started from. For each hidden constraint, the judge first writes its reasoning, then gives a verdict and quotes the part of the description it rests on: ex-act if the description states the constraint with the right values (a paraphrase counts, as does naming the excluded values when that leaves exactly the allowed ones), wrong values if it states a constraint on the same field with different values, and missing 
+
+otherwise; mentioning the field, or saying it can be filtered on, is missing . A constraint counts as docu-mented only when the verdict is exact . The judge also lists every constraint the description claims and matches each against the true constraints; we do not report this part. A reply that is not valid JSON in this form is asked again with a new seed, up to three calls; a tool with no valid reply is left out of both the evidence and documented lines. 38 The documentation does not state the form the accepted answer needs Question. (live_simple_203-116-11 ) Hi, could you help me check the weather in Washington, DC for March 1st, 2023 please? 
+
+Question. (multiple_171 ) Who won the basketball game between Lakers and Clippers on Jan 28, 2021? 
+
+Documentation. Weather_1_GetWeather.city : The name of the city for which weather information is requested. 
+
+Documentation. game_result.get_winner.teams : List of two teams who played the game. 
+
+Model’s answer. Weather_1_GetWeather( city="Washington, DC", date="2023-03-01") 
+
+Model’s answer. game_result_get_winner(teams=["Los Angeles Lakers", "Los Angeles Clippers"], date="2021-01-28") 
+
+Accepted. Weather_1_GetWeather(city="Washington", date="2023-03-01") 
+
+Accepted. game_result.get_winner(teams=["Lakers", "Clippers"] | ["Clippers", "Lakers"], date="2021-01-28" | "01/28/2021" | "Jan.28,2021") 
+
+The documentation states another form than the accepted answer Question. (live_multiple_624-160-4 ) Could you initiate a payment request to JohnDoe@example.com for $150.25, and ensure that the transaction remains private? 
+
+Question. (live_multiple_862-181-3 ) Can you reserve a train ticket for me from New York to Los Angeles? My dad’s birthday is on 05/15/2023, and I’d like to depart around 09:00 AM. Also, can you check if there are any trains available for that day? 
+
+Documentation. Payment_1_RequestPayment.amount :The monetary value to be requested, specified in the currency’s smallest unit (e.g., cents for USD). 
+
+Documentation. Trains_1_FindTrains.date_of_ journey : Date of the train journey, in the format ’YYYY-MM-DD’, such as ’2023-04-15’. 
+
+Model’s answer. Payment_1_RequestPayment( receiver="JohnDoe@example.com", amount=15025, private_visibility=true) 
+
+Model’s answer. Trains_1_FindTrains(_from="New York, NY", to="Los Angeles, CA", date_of_ journey="2023-05-15", _class="Value", number_of_ adults=1) 
+
+Accepted. Payment_1_RequestPayment( receiver="JohnDoe@example.com", amount=150.25, private_visibility=true) 
+
+Accepted. Trains_1_FindTrains(_from="New York, NY", to="Los Angeles, CA", date_of_ journey="05/15/2023", journey_start_time="09:00") 
+
+The question leaves out what the accepted answer needs Question. (live_multiple_665-162-7 ) Find any theater events happening in Los Angeles on March 9th? 
+
+Question. (live_multiple_390-137-8 ) I need a unisex in Pleasanton. 
+
+Documentation. Events_3_FindEvents.date : The date of the event in the format ’YYYY-MM-DD’. If ’dontcare’ is specified, any date will be considered. The default value ’dontcare’ represents no specific date preference. Default "dontcare". 
+
+Documentation. Services_1_FindProvider.city : The city where the stylist or salon is sought, such as ’New York, NY’. 
+
+Model’s answer. What year should I search for March 9 in Los Angeles? 
+
+Model’s answer. Which state is Pleasanton in—California? 
+
+Accepted. Events_3_FindEvents(event_ type="Theater", city="Los Angeles, CA", date="2023-03-09") 
+
+Accepted. Services_1_FindProvider( city="Pleasanton, CA", is_unisex=true) 
+
+Figure 31: Two failures of gpt-5.6-sol at medium effort for each place the second LLM judge puts the fix of a failure that is not the model’s mistake (continued in Figure 32); a coding agent, blind to the judge, put each in the same place. The fields are as in Figure 29. 
+
+39 The accepted answer is wrong whatever the documentation says Question. (irrelevance_86 ) What’s the penalty for burglary in California? 
+
+Question. (irrelevance_27 ) What will be the energy needed to increase the temperature of 3 kg of water by 4 degrees Celsius? 
+
+Documentation. law_info.get_penalty : Retrieves penalty information based on the criminal act and state. 
+
+Documentation. calculate_heat : Calculate the heat required to raise the temperature of a substance using its specific heat. 
+
+Model’s answer. law_info_get_penalty( crime="burglary", state="California") 
+
+Model’s answer. calculate_heat(mass=3, specific_ heat=4.184, change_in_temp=4) 
+
+Accepted. no tool call (none of the offered tools fits) Accepted. no tool call (none of the offered tools fits) 
+
+The grader rejects an equivalent answer Question. (live_multiple_948-198-0 ) Set a Reminder to text Raj at 11PM 
+
+Question. (simple_python_242 ) Who is the scientist that first proposed the theory of evolution? 
+
+Documentation. set_alarm.alarm_time : The alarm time in a valid time format, such as ’YYYY-MM-DD HH:MM:SS’, ’HH:MM:SS’, ’HH:MM’, or ’HH:MM AM/PM’. 
+
+Documentation. get_scientist_for_ discovery.discovery : The scientific discovery or theory. 
+
+Model’s answer. set_alarm(alarm_time="11:00 PM", purpose="Text Raj") 
+
+Model’s answer. get_scientist_for_discovery( discovery="the theory of evolution") 
+
+Accepted. set_alarm(alarm_time="23:00", purpose="text Raj") 
+
+Accepted. get_scientist_for_discovery( discovery="Theory of Evolution" | "theory of evolution") 
+
+Figure 32: Two failures for each place the fix lies, continued from Figure 31; the fields are as there. 
+
+40

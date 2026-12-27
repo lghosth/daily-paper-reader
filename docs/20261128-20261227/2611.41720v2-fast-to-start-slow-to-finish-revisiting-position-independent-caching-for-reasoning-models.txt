@@ -1,0 +1,545 @@
+Title: Fast to Start, Slow to Finish: Revisiting Position-Independent Caching for Reasoning Models
+
+URL Source: https://arxiv.org/pdf/2611.41720v2
+
+Published Time: Fri, 11 Dec 2026 19:18:41 GMT
+
+Number of Pages: 23
+
+Markdown Content:
+# Fast to Start, Slow to Finish: Revisiting Position-Independent Caching for Reasoning Models 
+
+Shuxiao Xie 1 2 Shuyang Xie 3 Dezhi Ran 1 Wei Yang 2 Tao Xie 1 2 4 5 
+
+# Abstract 
+
+Prefix caching rarely hits when prompts share text chunks in varying orders. Position-independent caching (PIC) instead prefills each chunk sepa-rately offline, reuses its KV cache at any position, and recomputes a small share of tokens online to restore cross-chunk attention. PIC cuts first-token latency on short answers, but with long reasoning, that latency no longer reflects time saved. We therefore revisit eight PIC methods in a unified reimplementation on four reasoning models and three QA benchmarks. At tested settings below 50% recompute, published methods lose accuracy against full prefill and generate more tokens in most of the 12 cells. In serving, two can even finish requests later than full prefill. To trace how a PIC cache damages reasoning, we replay full prefill’s output over it. The damage begins with standalone compilation, whose displacement is largely shared across prompts. Compiling behind one fixed text therefore offsets much of it offline, leaving the rest to online recomputation. Since re-computed tokens reveal their chunk’s shift, propa-gating their mean change reduces the damage fur-ther. We assemble these three steps into a training-free recipe that, at 20% recompute, outscores each standalone-compiled baseline in 10–12 cells with fewer tokens in 9–11. Against SurroKV, it beats default 10% in 10 cells and at 20% cuts extra-token cells from 10 to 7 and fixes Nemotron’s BF16 losses. On an H20 GPU, the recipe reaches 1.6–2.5 × full prefill’s peak completion rate. 
+
+# 1. Introduction 
+
+Prefix caching (Zheng et al., 2024) reuses a key–value (KV) cache only for an identical prefix, since each token’s keys        
+
+> 1Beijing Tongming Lake Information Technology Application Innovation Center (TLAIC), China 2Fudan University Institute of Systems for Advanced Computing, China 3Harbin Institute of Technology, China 4Key Lab of HCST (PKU), MOE; SCS, Peking University, Beijing, China 5Shanghai Institute of Systems for Open Computing, China. Correspondence to: Dezhi Ran <dezhiran@pku.edu.cn >, Tao Xie <taoxie@pku.edu.cn >.Preprint.
+
+Figure 1. Time to first token (TTFT, hollow) and mean completion time (filled) at low load in SGLang on one H20, as multiples of full prefill’s; both repairs at 20% recompute. 
+
+and values depend on earlier tokens. Long prompts are often assembled from recurring chunks—such as retrieved passages, code files, or worked examples—that arrive in changing orders, so prefix caching rarely hits. Building on modular attention reuse (Gim et al., 2024), position-independent caching (PIC) compiles each chunk’s KV cache once offline, splices cached chunks at any posi-tion, and recomputes a small share of tokens online to repair the cross-chunk attention lost by compiling chunks alone (Yao et al., 2025; Hu et al., 2025). Prior work evaluates these repairs almost entirely on short answers with reason-ing disabled, reporting a much earlier time to first token (TTFT) at close to full prefill’s accuracy. On reasoning models, which decode hundreds to thousands of chain-of-thought tokens before answering, an early first token no longer tells how much time PIC saves. We there-fore revisit eight PIC repairs in a unified reimplementation on four reasoning models and three long-context retrieval-QA benchmarks, reporting generated tokens alongside ac-curacy. In a short-answer control with reasoning disabled, the stronger repairs recover 81–101% of the accuracy that compiling chunks alone loses. With reasoning enabled, how-ever, the repair settings evaluated in Section 3 below 50% recompute lose accuracy against full prefill in 9–12 of the 12 model–benchmark cells and generate more tokens in 10–12. Those extra tokens can outweigh the prefill saving end to end. In serving with SGLang on an H20 GPU at low load, two of these repairs still reach the first token several times 1arXiv:2611.41720v2 [cs.LG] 6 Dec 2026 Revisiting Position-Independent Caching for Reasoning Models  
+
+> Figure 2. Where a PIC repair acts: offline, (1) compiling each chunk behind a context whose rows are then dropped; online, (2) recomputing selected chunk rows and (3) propagating a shift to the other rows. In italics, the revisited repairs that act at each step; the drawing shows the recipe’s choice. A bar is one token’s KV row.
+
+sooner than full prefill, yet on Qwen3-8B RULER 32K their requests even finish later than full prefill’s (Figure 1). Raising the recompute share reduces both the accuracy loss and the extra tokens, as QCFuse does at its default 50% (Yan et al., 2026), yet recomputing half the context surren-ders much of the prefill saving. To curb both costs at a small recompute share, we replay full prefill’s output over a repaired cache to examine how cache damage lengthens reasoning and where it comes from. We find that a dam-aged cache tilts the model toward checking what it has read, and those checks account for much of the extra reasoning. The damage itself starts with compiling each chunk alone, which displaces its keys and values. This displacement is largely shared across real prompts containing the chunk, so compiling each chunk once behind one fixed text can com-pensate much of it offline. Once the prompt arrives, online recomputation handles the remaining prompt-specific error. Comparing selection rules in replay shows that neither rea-soning attention nor raw key error alone reliably predicts lower damage, whereas covering rows where both coincide does. Because these recomputed rows also reveal how their chunk shifted, propagating their mean change to the remain-ing rows further cuts the damage. This yields a three-step repair, each step acting on what the one before leaves. We assemble these three steps into a training-free recipe (Figure 2). Offline, it compiles each chunk once behind a fixed Wikipedia text whose rows are then discarded (Anony-mous, 2027). Online, it recomputes the 20% of chunk rows that the question attends to most (Wang et al., 2026b) and propagates their per-chunk mean change to the remaining rows (Pandey et al., 2026). Across the 12 cells, it outscores each standalone-compiled baseline (CacheBlend, DARIC, ProphetKV, and QCFuse) at 20% recompute in 10–12 cells with fewer tokens in 9–11. Against SurroKV, it beats default 10% in 10 cells and at 20% cuts extra-token cells from 10 to 7 while resolving Nemotron’s BF16 losses. On larger dense and mixture-of-experts (MoE) models up to 32B, it likewise outscores each of those four repairs in 4–6 of six cells with fewer tokens in 5–6. On summarization, code, and math, it has no resolved task-score loss against full prefill in 15 of 16 cells. In SGLang on an H20 GPU, the recipe reaches 1.6–2.5 × full prefill’s highest completion rate. This paper makes three contributions: 1. A unified re-evaluation revealing PIC’s hidden cost on reasoning models. We reimplement eight PIC re-pairs in one engine and find that at tested settings below 50% recompute they lose accuracy and generate more tokens. Short-answer tests miss this longer reasoning. 2. A diagnosis of where the damage to reasoning comes from. We trace the damage to compiling each chunk alone, show how it lengthens reasoning, and identify three steps that each cut what the one before leaves. 3. An assembled, training-free recipe. We assemble the three steps from existing mechanisms. At 20% recom-pute, it outscores each standalone-compiled baseline in 10–12 cells with fewer tokens in 9–11, while improv-ing on SurroKV at 10% and 20%. On an H20 GPU, it reaches 1.6–2.5 × full prefill’s highest completion rate. 
+
+# 2. Background and Related Work 
+
+2.1. Position-Independent Caching 
+
+Consider a prompt X = [ P, C 1, . . . , C M , Q ] with an op-tional shared prefix P , M reusable chunks C1, . . . , C M ,and a query suffix Q. Prefix caching reuses Cm’s KV cache only when P, C 1, . . . , C m−1 repeat verbatim. PIC removes this constraint in two stages. In the offline compile stage, each chunk Cm is prefilled once, alone or behind a compile context, and its cache ( ˜Km, ˜Vm) is stored. In the online link 
+
+stage, an arriving request loads these caches, rotates each 
+
+˜Km to Cm’s prompt positions via RoPE (Su et al., 2024), and splices them between P and Q.2Revisiting Position-Independent Caching for Reasoning Models 
+
+Even with contiguous RoPE positions, a chunk compiled alone has displaced keys and values from lacking preceding text, and its opening tokens act as spurious sinks (Xiao et al., 2024). Online repair mitigates this mismatch by recomput-ing a selected subset S of chunk tokens over the assembled prompt (recompute share ρ = |S|/ PMm=1 |Cm|). 
+
+2.2. Published PIC Repairs 
+
+Training-free PIC repairs differ in how they select S and whether they also act outside S (Figure 2; Table 1, Ap-pendix A). Query-agnostic selectors ignore Q. EPIC (Hu et al., 2025) targets boundary sinks by recomputing each chunk’s first k tokens or dropping four prepended offline dummy tokens. DARIC (Wang et al., 2026c) generalizes this static rule, giving more opening tokens to later chunks plus a trailing window. CacheBlend (Yao et al., 2025) in-stead selects tokens with the largest KV deviation layer by layer, while RedKnot (Liu et al., 2026a) recomputes pro-filed global heads. Because query-agnostic rules can spend budget on irrelevant chunks, query-aware selectors score chunks using Q. ProphetKV (Wang et al., 2026b) uses layer-averaged query attention; QCFuse (Yan et al., 2026) probes chunk anchors and scores keys at three critical layers; and RelaxKV (Qi et al., 2026) recomputes query-chosen tokens on a relevant subset. Other repairs also act outside S. Offline, FusionRAG (Wang et al., 2026a) compiles each chunk behind retrieved corpus neighbors before last-layer query selection, whereas Sur-roKV (Anonymous, 2027) replaces neighbors with a fixed Wikipedia passage paired with ProphetKV’s selection. Tran-sition Overlap (Xu et al., 2026) and QV-PIC (Liu et al., 2026b) also drop short compile contexts, and even random chunks help without recomputation (Cestola et al., 2026b). Online, AgentKVShift (Pandey et al., 2026) recomputes per-chunk first-layer K/V probes and propagates their mean residuals to unselected rows. None acts at all three steps of Figure 2 or traces reasoning damage across them; Section 4 does, and Section 5 acts at all three. Trained PIC methods fine-tune weights, adapters, writers, or selectors (Lu et al., 2025; Ma et al., 2025; Yang et al., 2025c; Chen et al., 2026; Xie et al., 2026; Pan et al., 2026), while APE (Yang et al., 2025d) alters parallel attention. We instead target training-free repairs on unmodified models. Orthog-onal KV quantization (Liu et al., 2024c;b) shrinks storage, and like AgentKVShift we use a low-bit store. Decode-time KV eviction compresses caches during reasoning (Cai et al., 2025; Liu et al., 2025; Ramachandran et al., 2026) rather than prefill cross-chunk mismatch. 
+
+2.3. What Short-Answer Evaluations Missed 
+
+Prior PIC evaluations, including unified testbeds (Cestola et al., 2026a;b; Shi et al., 2026), score short answers mostly with thinking disabled. In that regime, prefill dominates request time, although heavy repairs can still exceed full prefill (Zhang, 2026). Only scattered notes mention length or reasoning: EPIC flags occasional long outputs, QCFuse’s repository notes slightly more thinking tokens at 20%, while ProphetKV and KV-Repurpose (Ikeda et al., 2026) track scores and TTFT on reasoning models without comparing token counts. Once a reasoning model decodes hundreds to thousands of chain-of-thought tokens, decoding rivals or exceeds prefill, so cache damage that lengthens reasoning can erode or reverse prefill savings, a cost TTFT and short-answer accuracy cannot see. 
+
+# 3. Revisiting PIC Repairs under Reasoning 
+
+To test whether PIC repairs still pay off once reasoning runs to the end, we reimplement eight training-free methods from Section 2 in one engine, isolating their compile and repair rules from framework and kernel differences. 
+
+3.1. Unified Reimplementation and Evaluation Setup 
+
+We evaluate 12 retrieval-QA cells crossing four reasoning models with three multi-hop QA tasks. Our BF16 ports of EPIC, DARIC, CacheBlend, AgentKVShift, ProphetKV, QCFuse, FusionRAG, and SurroKV follow released code where available and published algorithms otherwise (Ta-bles 1–2, Appendix A). The models are Qwen3-8B and Qwen3-14B (Yang et al., 2025a), DeepSeek-R1-Distill-Llama-8B (DeepSeek-AI et al., 2025) and Nemotron-Nano-8B (Bercovich et al., 2025); the tasks are RULER’s multi-hop QA at 32K tokens (Hsieh et al., 2024) and LongBench-E’s 2WikiMQA and HotpotQA (Bai et al., 2024; Ho et al., 2020; Yang et al., 2018), with 100, 294 and 288 questions. Each dataset’s passages form the chunks (median 240/10/10 chunks of 127/458/524 Qwen3 tokens, Appendix A). With-out an offline compile context, chunks compile alone on Qwen3 (no begin-of-text token) and after prefix P on the Llama models. Reasoning runs enable thinking ( T =0 .6,top-p=0 .95 , four seeds), with generation capped at 6,144 tokens on RULER 32K and 8,192 on LongBench-E. We report mean generated tokens and accuracy: normalized containment ( contains ) on RULER 32K and post-thinking F1 on LongBench-E, where Nemotron-Nano-8B uses boxed F1 , scoring the last brace-free \boxed {... } once thinking closes, else that F1. Unclosed thinking scores zero. We pair each repair with full prefill by 95% question bootstrap: 
+
+resolved if the interval excludes zero, level otherwise. 
+
+3.2. Short-Answer Control with Thinking Disabled 
+
+Before turning to reasoning, we check our ports in the short-answer regime on Qwen3-8B over the same 2WikiMQA and HotpotQA prompts, disabling thinking, decoding greedily 3Revisiting Position-Independent Caching for Reasoning Models  
+
+> Figure 3. The eight repairs vs. full prefill. (a) Thinking off (Qwen3-8B, 2WikiMQA-E, HotpotQA-E): share of the loss from compiling alone recovered. (b, c) Thinking on, 12 cells: score change and generated tokens, one mark per cell (filled: resolved, hollow: level).
+
+up to 32 tokens, and scoring the full output by F1. Full prefill scores 0.454 and 0.623 F1, while compiling alone shifts F1 by -0.232 and -0.323. Here our ports repair most of that loss (Figure 3a). The stronger selective repairs (CacheBlend, ProphetKV, QCFuse at 20%/50%, SurroKV at 10%) recover 81–101% of the gap, and across all repairs, outputs differ by at most +2.1 tokens. 
+
+3.3. Accuracy Loss and Longer Reasoning 
+
+Enabling thinking on the prompts of Section 3.2 shifts length sharply. Every plotted repair except QCFuse at 50% now generates resolvably more tokens than full prefill on both benchmarks, adding +110 to +1563 tokens per sample. Across all 12 cells with reasoning run to the end (Figure 3b– c), those published settings below 50% recompute generate more tokens than full prefill in 10–12 cells and lose accuracy against it in 9–12. Reasoning thus exposes extra decoding missed by short-answer tests. These losses occur even at modest cap-hit rates (0.0–23.2% across stronger below-50% repairs vs. 0.0–7.0% for full prefill, Appendix E), and cap-ping makes extra-token counts conservative. Raising the recompute share curbs both costs: QCFuse at 50% cuts accuracy losses to 3 cells and extra tokens to 4, yet recomputing half the context surrenders much prefill saving. 
+
+3.4. Fast to Start, Slow to Finish in Serving 
+
+We next measure in a serving engine whether the extra decoding outweighs the prefill saving. We serve the 20% plans of ProphetKV and CacheBlend beside full prefill in SGLang, one H20 GPU per system, on Qwen3-8B RULER 32K, Qwen3-8B 2WikiMQA-E, and Qwen3-14B RULER 32K (setup in Section 6.1). At each workload’s lowest rate, both plans reach the first token several times sooner than full prefill (Figure 1), yet generate 1.37–3.59 × its tokens per request. On Qwen3-8B RULER 32K, their mean completion time in the middle 20-request trim window is 1.88–2.09 ×
+
+full prefill’s, so requests finish later despite starting sooner. On the other two workloads, both plans still finish sooner, at 0.66–0.97 × in that window. Over the arrival rates tested on Qwen3-8B RULER 32K, ProphetKV and CacheBlend reach only 0.79–0.93 × and 0.85–0.91 × full prefill’s peak completion rate across all three trim windows. 
+
+# 4. Diagnosing Where the Damage Comes From 
+
+To curb accuracy loss and extra decoding without recom-puting half the context, we trace how cache damage length-ens reasoning and where it enters across Figure 2’s three steps, with full tables in Appendix B. We measure this damage by replay , teacher-forcing up to 512 tokens of full prefill’s seed-0 output over a repaired cache: the extra neg-ative log-likelihood (NLL) per token over full prefill’s is the cache’s replay damage . Our three primary cells (32 questions each) are Qwen3-8B and R1-Distill-Llama-8B on short-passage RULER 32K, and Nemotron-Nano-8B on long-passage 2WikiMQA-E. Replay tracks generation cost: across nine variants per cell, its Spearman ρ reaches 
+
++0 .68 to +0 .87 with extra tokens and −0.77 to −0.67 with accuracy change. 
+
+4.1. How the Damage Lengthens the Reasoning 
+
+A damaged cache tilts the model toward checking what it has read. Replaying full prefill’s thinking to its end, up to 2,048 tokens, we compare the probability each cache assigns to “Wait” wherever that thinking starts a sentence or line. Compiled after the shared prefix alone, the cache makes “Wait” 1.7–6.4 times as likely as full prefill’s cache does, whereas “So” or “Therefore”, which advance the reasoning, shift far less at 0.68–1.17 times (Figure 4b). This tilt carries over into generation. Across the nine vari-ants per cell, a variant’s replay rise in “Wait” tracks its extra generated “Wait” counts, with Spearman 0.67 to 0.88. On RULER 32K, 53–60% of the three-step repair’s extra 4Revisiting Position-Independent Caching for Reasoning Models    
+
+> Figure 4. (a) Replay damage and (b) the likelihood of “Wait” (squares: “So” or “Therefore”) where full prefill’s thinking starts a sentence or line, relative to full prefill’s cache, after each step of Figure 2. Hollow circles: chunks compiled after prefix Palone.
+
+thinking sits in check-opening paragraphs such as “Wait”, “Hmm”, or “let me check”, vs. 25–30% for full prefill, plus 25–34% in other paragraphs referencing numbered passages (Appendix C). Cache damage also causes early trajectory drift: under matched sampling seeds, CacheBlend without the fixed text matches full prefill’s exact token stream for a median of only 2–23 tokens across the three cells, whereas the three-step recipe extends it to 36–52 tokens (Table 3). 
+
+4.2. Compiling Chunks Behind a Fixed Text 
+
+The damage begins offline, when a chunk is compiled with-out preceding passages. Under full prefill across eight model–dataset settings, chunk tokens send 0.10–0.47 of their mid- and upper-third attention to earlier passages. Without them, that attention redirects elsewhere and dis-places the chunk’s keys and values. Although preceding passages vary across requests, most of this displacement is shared (Figure 5a): against an unseen real context, the noise-corrected squared error of averaging a chunk’s caches behind four other prompts’ contexts is only 0.04–0.22 of prefix-only compilation’s pre-RoPE key error and 0.08–0.37 of its value error across the eight settings. Because most of the displacement is shared, one fixed text can offset much of it offline before any request arrives, building on dropped fixed prefixes: dummy tokens for sink suppression in EPIC and a fixed Wikipedia passage remov-ing boundary peaks in SurroKV, while CacheClip (Yang et al., 2025b) retains one system-prompt copy. Our 2.2K-token Wikipedia text captures 0.67–0.84 of the real-context mean’s key error reduction and 0.28–0.78 of its value reduc-tion, cutting replay damage before online recomputation by 42–58% vs. compiling after P alone (Figure 4a). Sink suppression alone does not reproduce this gain (Table 4, Appendix B). With online steps fixed, an EPIC-style control of four newlines after P leaves 0.92–1.02 × the damage of P alone across five cells. Even 2,204 newlines on R1-Distill-Llama RULER 32K draw 0.98 and 0.97 of mid- and upper-third attention, suppressing the sink, yet leave 7.24 ×
+
+the damage of P alone. Short or scrambled prefixes also fall short: on RULER 32K, 128 natural or 2,204 shuffled tokens of the same text leave 0.44–0.59 × the damage of P
+
+alone vs. 0.17–0.25 × for the intact text, while prepending each chunk’s first 16 tokens, Transition Overlap’s compile step, leaves 1.49–6.80 × the intact text’s damage across five cells. Strong offline compensation on short-passage RULER 32K thus comes from a long, coherent natural text, not sink suppression or a brief, dummy, or shuffled prefix. 
+
+4.3. Choosing Which Rows to Recompute 
+
+Step 1 removes most shared offline displacement, leaving prompt-specific residual error for online recomputation. To understand which chunk rows should be recomputed on-line, we compare selection rules at a 20% budget behind the fixed text on the three primary cells plus Qwen3-8B and R1-Distill-Llama-8B on 2WikiMQA-E. ProphetKV selects by question attention for its overlap with later decoding, suggesting a natural upper bound: a reading oracle recom-puting the rows full prefill’s reasoning attends to most. On 2WikiMQA-E, this oracle indeed cuts replay damage to 0.09–0.31 × question attention across all three models. On RULER 32K, however, it fails to beat question attention, leaving 0.239 vs. 0.131 on Qwen3-8B (Figure 5b). To explain this divergence, consider a reasoning query qt
+
+of head dimension d attending to clean KV states (kj , v j )
+
+vs. displaced states (˜kj , ˜vj ) = ( kj +δk j , v j +δv j ) with at-tention weights at,j and ˜at,j . Holding qt clean isolates cache-induced error from downstream drift. Following the routing-versus-value decomposition of attention perturba-tion (Anonymous, 2027), a joint first-order expansion of 
+
+δo t = ˜ ot − ot in the key and value perturbations yields 
+
+δo t ≈ X
+
+> j
+
+at,j 
+
+q⊤ 
+
+> t
+
+δk j
+
+√d (vj − ot) + X
+
+> j
+
+at,j δv j . (1) Equation (1) shows that a row’s impact scales with both attention weight and KV displacement, not clean attention alone. Because large boundary key errors can pull attention onto rows with small clean at,j , we define a proxy from clean qt over damaged keys ˜kj : reading-weighted key error P 
+
+> ℓ,t
+
+˜aℓ,t,j ∥δk ℓ,j ∥22, averaging attention over query heads and summing key error over KV heads. This proxy explains the dataset split. On short-passage RULER 32K, 0.485–0.526 of reading-weighted key error sits in each chunk’s first 8 rows, its head , vs. 0.111–0.197 on 2WikiMQA-E. Ranking by clean attention alone, the reading oracle covers only 0.475–0.546 of these heads on RULER 32K, leaving much boundary error unrepaired. Forcing chunk heads into the oracle makes it beat ques-5Revisiting Position-Independent Caching for Reasoning Models     
+
+> Figure 5. What each step acts on. (a) Pre-RoPE K/V squared error behind the fixed text vs. four real contexts ( ×4/5noise-corrected over 8 settings, Appendix B), relative to prefix Palone. (b) Replay damage of six 20% selection rules over question attention (+heads: reading oracle with chunk heads; key-error: reading-weighted key-error oracle). (c) Post-recompute damage over no propagation (keys only: half-strength key shift; propagation: online mean shift; true mean: oracle per-chunk mean shift; exact rows: oracle full-prefill rows; dashed: no fixed text). (b, c) Qwen3-8B, R1-Distill-Llama-8B on RULER 32K; Nemotron-Nano-8B on 2WikiMQA-E.
+
+tion attention on RULER 32K (Figure 5b), whereas pairing heads with random rows fails on both RULER models (Ta-ble 5), showing both heads and relevant body rows matter. Across the 12 rules per primary cell and 9 per crossover (Table 5, Appendix B), covered reading-weighted key error predicts lower replay damage with within-question Spear-man −0.84 to −0.70 , and its value-error form is similar. By contrast, clean reading alone spans −0.77 to −0.46 and raw key error alone −0.77 to −0.50 , varying far more across cells. Selecting top reading-weighted key error attains the lowest or tied-lowest damage by 95% paired bootstrap in-terval in every cell, holding over question attention across seeds on the three primary cells (Table 5). Online, neither future reasoning nor δk j is known, so this oracle cannot be applied directly. Instead, scoring rows by the question’s at-tention over the damaged cache, ProphetKV’s rule, naturally approximates both needs: it covers 0.952–1.000 of chunk heads across all five cells while directing the remaining bud-get toward query-relevant body rows. Among the online rules compared behind the fixed text (Table 5; Figure 5b), question attention leaves the least damage in every cell, e.g., 0.131 vs. 0.503 for CacheBlend and 0.353 for FusionRAG on Qwen3-8B RULER 32K, so we adopt it as Step 2. 
+
+4.4. Propagating the Shift to Rows Not Recomputed 
+
+After 20% recomputation, most remaining damage sits in the 80% unselected rows: replacing them with full prefill’s exact states removes 74–82% of it (“exact rows” in Fig-ure 5c). Yet much of this residual error is uniform within each chunk: an oracle adding one per-chunk, per-layer mean shift, each chunk’s true mean difference from full prefill over unselected rows, removes 30–58% behind the fixed text (“true mean” in Figure 5c; Table 6), with the remaining unselected-row gap in per-row departures from that mean. Online, Step 2’s 20% recomputed rows already expose this chunk-level shift without full prefill. Adding their per-chunk, per-layer mean change to unselected rows, with keys rotated back before RoPE at half strength αK =0 .5 and val-ues at full strength αV =1 , cuts 28–42% of post-recompute damage, capturing most of the true mean’s gain (“propaga-tion” in Figure 5c). Because this chunk-level estimate is only approximate for each individual row, damping the key shift matters (Table 6, Appendix B). Shifting keys alone at 
+
+αK =0 .5 removes 17–29% of post-recompute replay dam-age and lowers attention routing error (total variation vs. full prefill) to 0.860–0.975 × no propagation. Full strength 
+
+αK =1 lowers replay damage further on RULER 32K, yet degrades routing error to 1.022–1.148 × half strength in ev-ery cell and raises joint ( αK =αV =1 ) damage on Nemotron 2WikiMQA-E (0.045 vs. 0.042), so we freeze αK =0 .5 from development generation (Appendix D). Adding the value shift cuts a further 13–19% of what remains. Together, the three steps reduce replay damage at every stage (Figure 4a) and lower the “Wait” tilt down to 1.06– 1.15 × (Figure 4b). This yields a three-step repair, each step acting on what the one before leaves. 
+
+# 5. Assembled Recipe and Offline Evaluation 
+
+5.1. Assembled Recipe 
+
+The recipe implements Figure 2’s three steps from Section 4 (Algorithm 1, Appendix D). Offline, each chunk Cm com-piles once behind P and Section 4.2’s 2.2K-token Wikipedia text (dropped afterward), and its cache is stored in BF16 or KIVI-style INT4 (Liu et al., 2024c). Online, suffix tokens in 
+
+Q score chunk tokens by attention averaged over heads and 6Revisiting Position-Independent Caching for Reasoning Models   
+
+> Figure 6. Estimated request time on one H20 at batch 1, from the first token (hollow) to completion (filled), beside each setting’s score change against full prefill (diamonds, filled where resolved), on the two cells where the published repairs were timed.
+> Figure 7. Of the 12 cells, those where the 20% recipe (BF16) scores higher or lower than each repair or ablation and generates fewer or more tokens, each resolved by its 95% interval; bottom: those where the recipe, at each share and store, scores lower or generates more tokens than full prefill (per-cell values in Appendix E).
+
+layers. We recompute the top 20% through all layers and add each chunk’s per-layer mean change to its unselected rows, keys at half strength and values at full. We also report a 40% setting. 
+
+5.2. Results on the 12 Cells 
+
+We evaluate the recipe on Section 3.1’s 12 cells with the same questions and seeds (Figure 7). Against the four standalone-compiled baselines (CacheBlend, DARIC, ProphetKV, and QCFuse) at 20% recompute, the recipe outscores each in 10–12 of 12 cells, lower in none, and cuts tokens in 9–11. At published shares, the 20% recipe is level with QCFuse 50% in most cells, below in 1 and above in 2, while QCFuse 50% is shorter on the four 2WikiMQA-E cells; at 40%, the recipe is neither below nor longer than QCFuse 50% in any cell. SurroKV pairs a fixed 1,024-token Wikipedia text with ProphetKV’s selection; against its de-fault 10%, the 20% recipe scores higher in 10 cells and SurroKV adds tokens in 10; at 20%, SurroKV is level in 10, scores lower on both Nemotron LongBench-E cells, and generates more tokens in 5 and fewer in 1. Against full prefill, the 20% recipe loses accuracy resolvably in 3 of 12 cells with each store, by 0.011–0.075, and its extra tokens sit in the tail, with the BF16 median within -36 to +41 tokens of full prefill. At 40%, no resolved accuracy loss remains with either store, and INT4 accuracy differs resolvably from BF16 in no cell at either share. 
+
+5.3. Time to Finish a Request 
+
+Since an early first token no longer reflects time saved, we compare whole-request time (first token plus decoding), es-timated on one H20 at batch 1 from measured prefill and decoding steps (Appendix F), on the two timed cells (Fig-ure 6). Every published repair reaches the first token sooner than full prefill, yet six of the seven published settings fin-ish later on each cell, taking 1.32–5.19 × full prefill’s time on Qwen3-8B RULER 32K and 1.37–2.56 × on Nemotron 2WikiMQA-E. The sole faster setting on RULER 32K is offline CacheBlend (0.81 ×), which skips thinking in 70.2% of samples without P (Appendix F). The recipe’s online steps reach the first token later than CacheBlend’s and QC-Fuse’s at 20% and FusionRAG’s at 15%, and about as soon as ProphetKV’s; still, on Qwen3-8B RULER 32K the BF16 recipe finishes in 0.76 of full prefill’s time at 20% and 0.78 at 40%, vs. 1.32 for QCFuse at 50%. 
+
+5.4. Ablations and Design Choices 
+
+The recipe’s selection is ProphetKV’s, which no online rule in Section 4.3 beats in replay; we ablate Steps 1 and 3 across all 12 cells (Figure 7). Without the fixed text, with chunks compiled as in Section 3.1, the same online steps lose accuracy against full prefill in 10 cells and add tokens in 11, whereas the recipe scores higher in 6 and cuts 54–537 7Revisiting Position-Independent Caching for Reasoning Models  
+
+> Figure 8. Requests completed per second vs. offered rate (20 requests trimmed per end), on one H20 GPU per system: full prefill, the recipe, and Section 3.4’s two published plans, the last three at 20% recompute with INT4 stores. Dotted: offered rate.
+
+tokens in 9. With P held fixed on Qwen3 RULER 32K, the fixed text still raises 8B contains by +0.070, leaves 14B level, and shifts tokens by -249 on 8B and -199 on 14B. Removing propagation across all 12 cells raises accuracy losses against full prefill from 3 to 5 and extra-token cells from 7 to 10. Paired directly, propagation raises score in 2 cells, Nemotron 2WikiMQA-E by +0.035 and HotpotQA-E by +0.034, and shortens generation in 4. 
+
+5.5. Tasks, Corpora, Chunk Sizes, and Larger Models 
+
+Figure 10 and Table 11 (Appendix G) extend evaluation beyond Wikipedia QA, short passages, and 8B–14B mod-els. Across summarization (MultiNews, SAMSum, Fabbri et al., 2019; Gliwa et al., 2019), code (RepoBench-P, Liu et al., 2024a), and math (MATH-500, Hendrycks et al., 2021; Lightman et al., 2024), CacheBlend 20% loses score on RepoBench-P for all four models and MultiNews for three, and adds tokens on MATH-500 for all four, while the recipe has no resolved score loss in 15 of 16 cells at 20% and all 16 at 40%. On Qwen3-32B and MoE Qwen3-30B-A3B, the 20% recipe outscores each 20% standalone-compiled baseline in 4–6 of six cells and cuts tokens in 5–6, beating CacheBlend, DARIC, and ProphetKV on both in all 6. 
+
+# 6. End-to-End Serving and Amortization 
+
+6.1. Serving on H20 
+
+We serve each system on one H20 GPU in SGLang 0.5.11 with our plugin, storing INT4 chunks in host memory, de-quantizing on load, and repairing synchronously. PIC sav-ings depend on a GPU’s prefill-to-decode speed ratio. Main panels run concurrently on one node over 100-request Pois-son traces (two seeds per rate), with Section 3.4’s two plans compiling after P without propagation. Completion rate is requests/s over the middle window (trimming 10, 20, or 30 requests per end). Radix caching is off everywhere. En-abling SGLang’s default on full prefill shifts peak rate by 0.96–1.03 × at matched rates. Beside Section 3.4’s two published plans, the 20% recipe finishes low-load requests in 0.31–0.49 × full prefill’s mean time, sooner than both in every cell. Its peak completion rate reaches 1.08–1.97 × theirs across all three windows (middle window in Figure 8, latency and accuracy in Table 9, Appendix F). In separate runs beside full prefill, peak rate reaches 1.6–2.5 × at 20% and 1.4–1.8 × at 40%, higher at 20% in every cell and window, trading rate for higher served accuracy at 40% in every workload (Table 10). To isolate propagation and compile text in serving, we com-pare the 20% INT4 recipe against full prefill, no propagation, and SurroKV 20% on Qwen3-8B RULER 32K (two seeds) and Nemotron-Nano-8B 2WikiMQA-E (four seeds; per-arm metrics in Table 9, Appendix F). Across both workloads, the recipe achieves the highest served accuracy among PIC arms (0.598 vs. 0.588 and 0.568 on RULER 32K; 0.579 vs. 0.556 and 0.531 boxed F1 on Nemotron with 0.49 vs. 0.46 s low-load TTFT), the lowest all-rate mean latency (23.1 vs. 24.9 and 25.6 s on Nemotron), and the lowest high-load p95 latency (111.8 vs. 115.9 and 125.3 s). For peak completion rate, it leads both baselines in every trim window, reach-ing 1.50–1.68 × full prefill on RULER 32K (1.10–1.15 × no propagation, 1.15–1.29 × SurroKV 20%) and 1.74–1.83 ×
+
+on Nemotron (1.08–1.18 × and 1.03–1.16 ×). 
+
+6.2. Offline Compile Cost and Amortization 
+
+The runs above compile chunks at warm-up. Behind P
+
+and the fixed text, compiling takes 1.78–2.85 × a full prefill across five cells, vs. 14.41–28.98 × for FusionRAG’s neigh-bor compile on three timed cells. For amortization, we serve eight Qwen3-8B RULER 32K questions sequentially, each 16 times with reordered passages, starting cold so first use compiles in-request. Over all uses, the recipe takes 0.762 ×
+
+full prefill’s time at 20% and 0.839 × at 40%, vs. 0.953 × at 20% without the fixed text. At 20%, cumulative mean time stays below full prefill’s from the fifth use onward. 
+
+# 7. Conclusion 
+
+Revisiting eight PIC repairs on reasoning models shows small shares lose accuracy and lengthen reasoning. Replay diagnosis traces damage to standalone compilation, yield-ing a three-step repair, each step acting on what the one before leaves. Our training-free 20% recipe outscores each standalone-compiled baseline in 10–12 of 12 cells, improves on SurroKV at 10% and 20%, and reaches 1.6–2.5 × full prefill’s peak rate on H20. At 40%, it has no resolved 12-cell accuracy loss and reaches 1.4–1.8 ×. On reasoning models, an early first token no longer measures time saved, as extra reasoning can consume part or all of the prefill saving. 8Revisiting Position-Independent Caching for Reasoning Models 
+
+# References 
+
+Anonymous. Construct before you repair: Surrogate con-texts for non-prefix KV cache reuse. In Submitted to The Fifteenth International Conference on Learning Repre-sentations , 2027. URL https://openreview.net /forum?id=OWX14VkewV . under review. Bai, Y., Lv, X., Zhang, J., Lyu, H., Tang, J., Huang, Z., Du, Z., Liu, X., Zeng, A., Hou, L., Dong, Y., Tang, J., and Li, J. LongBench: A bilingual, multitask bench-mark for long context understanding. In Proceedings of the 62nd Annual Meeting of the Association for Com-putational Linguistics (Volume 1: Long Papers), ACL 2024, Bangkok, Thailand, August 11-16, 2024 , pp. 3119– 3137. Association for Computational Linguistics, 2024. doi: 10.18653/V1/2024.ACL- LONG.172. URL 
+
+https://doi.org/10.18653/v1/2024.acl -long.172 .Bercovich, A., Levy, I., Golan, I., et al. Llama-Nemotron: Efficient reasoning models, 2025. URL https://ar xiv.org/abs/2505.00949 .Cai, Z., Xiao, W., Sun, H., Luo, C., Zhang, Y., Wan, K., Li, Y., Zhou, Y., Chang, L.-W., Gu, J., Dong, Z., Anandku-mar, A., Asi, A., and Hu, J. R-KV: Redundancy-aware KV cache compression for reasoning models. In Ad-vances in Neural Information Processing Systems 38 (NeurIPS 2025) , 2025. URL https://arxiv.or g/abs/2505.24133 .Cestola, S., Xia, T., Weiyan, Z., Pengfei, Z., and Didona, D. An experimental study of kv cache reuse strategies in chunk-level caching systems, 2026a. URL https: //arxiv.org/abs/2603.20218 .Cestola, S., Xia, T., Zheng, P., Zheng, W., Wang, B., Zhao, Y., and Didona, D. Evaluating the accuracy of KV cache reuse techniques, 2026b. URL https://arxiv.or g/abs/2609.31415 .Chen, C., Zhang, G. L., Yin, X., Zhuo, C., Li, B., and Schlichtmann, U. KV Packet: Recomputation-free context-independent KV caching for LLMs, 2026. URL 
+
+https://arxiv.org/abs/2604.13226 .Chen, J., Xiao, S., Zhang, P., Luo, K., Lian, D., and Liu, Z. M3-Embedding: Multi-linguality, multi-functionality, multi-granularity text embeddings through self-knowledge distillation. In Findings of the Associa-tion for Computational Linguistics, ACL 2024, Bangkok, Thailand and virtual meeting, August 11-16, 2024 , vol-ume ACL 2024 of Findings of ACL , pp. 2318–2335. Association for Computational Linguistics, 2024. doi: 10.18653/V1/2024.FINDINGS- ACL.137. URL 
+
+https://doi.org/10.18653/v1/2024.fin dings-acl.137 .Dasigi, P., Lo, K., Beltagy, I., Cohan, A., Smith, N. A., and Gardner, M. A dataset of information-seeking questions and answers anchored in research papers. In Proceedings of the 2021 Conference of the North American Chapter of the Association for Computational Linguistics: Human Language Technologies, NAACL-HLT 2021, Online, June 6-11, 2021 , pp. 4599–4610. Association for Computa-tional Linguistics, 2021. doi: 10.18653/V1/2021.NAA CL-MAIN.365. URL https://doi.org/10.186 53/v1/2021.naacl-main.365 .DeepSeek-AI et al. DeepSeek-R1: Incentivizing reasoning capability in LLMs via reinforcement learning, 2025. URL https://arxiv.org/abs/2501.12948 .Fabbri, A. R., Li, I., She, T., Li, S., and Radev, D. R. Multi-News: A large-scale multi-document summariza-tion dataset and abstractive hierarchical model. In Pro-ceedings of the 57th Conference of the Association for Computational Linguistics, ACL 2019, Florence, Italy, July 28- August 2, 2019, Volume 1: Long Papers , pp. 1074–1084. Association for Computational Linguistics, 2019. doi: 10.18653/V1/P19-1102. URL https: //doi.org/10.18653/v1/p19-1102 .Gim, I., Chen, G., Lee, S., Sarda, N., Khandelwal, A., and Zhong, L. Prompt cache: Modular attention reuse for low-latency inference. In Proceedings of the Seventh Annual Conference on Machine Learning and Systems, MLSys 2024, Santa Clara, CA, USA, May 13-16, 2024 .mlsys.org, 2024. URL https://proceedings.ml sys.org/paper_files/paper/2024/hash/ a66caa1703fe34705a4368c3014c1966-Abs tract-Conference.html .Gliwa, B., Mochol, I., Biesek, M., and Wawer, A. SAM-Sum corpus: A human-annotated dialogue dataset for abstractive summarization. In Proceedings of the 2nd Workshop on New Frontiers in Summarization , pp. 70– 79, Hong Kong, China, 2019. Association for Computa-tional Linguistics. doi: 10.18653/v1/D19-5409. URL 
+
+https://aclanthology.org/D19-5409/ .Grattafiori, A. et al. The Llama 3 herd of models, 2024. URL https://arxiv.org/abs/2407.21783 .Hendrycks, D., Burns, C., Kadavath, S., Arora, A., Basart, S., Tang, E., Song, D., and Steinhardt, J. Measuring mathematical problem solving with the MATH dataset. In Proceedings of the Neural Information Processing Systems Track on Datasets and Benchmarks 1, NeurIPS Datasets and Benchmarks 2021, December 2021, virtual ,2021. URL https://datasets-benchmarks-p roceedings.neurips.cc/paper/2021/has h/be83ab3ecd0db773eb2dc1b0a17836a1-A bstract-round2.html .9Revisiting Position-Independent Caching for Reasoning Models 
+
+Ho, X., Duong Nguyen, A., Sugawara, S., and Aizawa, A. Constructing a multi-hop QA dataset for comprehensive evaluation of reasoning steps. In Proceedings of the 28th International Conference on Computational Linguistics, COLING 2020, Barcelona, Spain (Online), December 8-13, 2020 , pp. 6609–6625. International Committee on Computational Linguistics, 2020. doi: 10.18653/V1/20 20.COLING-MAIN.580. URL https://doi.org/ 10.18653/v1/2020.coling-main.580 .Hsieh, C.-P., Sun, S., Kriman, S., Acharya, S., Rekesh, D., Jia, F., Zhang, Y., and Ginsburg, B. RULER: What’s the real context size of your long-context language mod-els? In First Conference on Language Modeling (COLM) ,2024. URL https://openreview.net/forum ?id=kIoBbc76Sy .Hu, J., Huang, W., Wang, W., Wang, H., Hu, T., Zhang, Q., Feng, H., Chen, X., Shan, Y., and Xie, T. EPIC: Efficient position-independent caching for serving large language models. In Forty-second International Conference on Machine Learning, ICML 2025, Vancouver, BC, Canada, July 13-19, 2025 , volume 267 of Proceedings of Machine Learning Research . PMLR / OpenReview.net, 2025. URL 
+
+https://proceedings.mlr.press/v267/h u25j.html .Ikeda, T., Miyashita, D., and Deguchi, J. Kv-repurpose: A testbed for evaluating non-prefix kv-cache reuse, 2026. URL https://arxiv.org/abs/2610.13060 .Lightman, H., Kosaraju, V., Burda, Y., Edwards, H., Baker, B., Lee, T., Leike, J., Schulman, J., Sutskever, I., and Cobbe, K. Let’s verify step by step. In The Twelfth Inter-national Conference on Learning Representations, ICLR 2024, Vienna, Austria, May 7-11, 2024 . OpenReview.net, 2024. URL https://openreview.net/forum ?id=v8L0pN6EOi .Liu, M., Palnitkar, A., Rabbani, T., Jae, H., Sang, K. R., Yao, D., Shabihi, S., Zhao, F., Li, T., Zhang, C., Huang, F., and Zhang, K. Hold onto that thought: Assessing kv cache compression on reasoning, 2025. URL https: //arxiv.org/abs/2512.12008 .Liu, T., Xu, C., and McAuley, J. J. RepoBench: Benchmark-ing repository-level code auto-completion systems. In 
+
+The Twelfth International Conference on Learning Repre-sentations, ICLR 2024, Vienna, Austria, May 7-11, 2024 .OpenReview.net, 2024a. URL https://openrevi ew.net/forum?id=pPjZIOuQuF .Liu, Y., Li, H., Cheng, Y., Ray, S., Huang, Y., Zhang, Q., Du, K., Yao, J., Lu, S., Ananthanarayanan, G., Maire, M., Hoffmann, H., Holtzman, A., and Jiang, J. CacheGen: KV cache compression and streaming for fast large lan-guage model serving. In Proceedings of the ACM SIG-COMM 2024 Conference, ACM SIGCOMM 2024, Syd-ney, NSW, Australia, August 4-8, 2024 , pp. 38–56. ACM, 2024b. doi: 10.1145/3651890.3672274. URL https: //doi.org/10.1145/3651890.3672274 .Liu, Y., Luo, Z., Jin, H., Wang, Z., He, R., Wang, B., Chen, G., Liu, Y., Xie, T., and Hu, J. RedKnot: Efficient long-context LLM serving with head-aware KV reuse and SegPagedAttention, 2026a. URL https://arxiv. org/abs/2606.06256 .Liu, Y., Meng, R., Ni, W., Yan, J., Cao, H., Zheng, L., Cheng, P., and Liu, J. QV-PIC: Query-aware visual position-independent caching for efficient RAG serving, 2026b. URL https://arxiv.org/abs/2608.1 2121 .Liu, Z., Yuan, J., Jin, H., Zhong, S. H., Xu, Z., Braverman, V., Chen, B., and Hu, X. KIVI: A tuning-free asymmetric 2bit quantization for KV cache. In Forty-first Interna-tional Conference on Machine Learning, ICML 2024, Vi-enna, Austria, July 21-27, 2024 , volume 235 of Proceed-ings of Machine Learning Research , pp. 32332–32344. PMLR / OpenReview.net, 2024c. URL https://pr oceedings.mlr.press/v235/liu24bz.html .Lu, S., Wang, H., Rong, Y., Chen, Z., and Tang, Y. TurboRAG: Accelerating retrieval-augmented generation with precomputed KV caches for chunked text. In Pro-ceedings of the 2025 Conference on Empirical Meth-ods in Natural Language Processing, EMNLP 2025, Suzhou, China, November 4-9, 2025 , pp. 6588–6601. Association for Computational Linguistics, 2025. doi: 10.18653/V1/2025.EMNLP-MAIN.334. URL https: //doi.org/10.18653/v1/2025.emnlp-main. 334 .Ma, D., Wang, Y., and Lan, T. Block-Attention for efficient prefilling. In The Thirteenth International Conference on Learning Representations, ICLR 2025, Singapore, April 24-28, 2025 . OpenReview.net, 2025. URL https:// openreview.net/forum?id=7zNYY1E2fq .Pan, Y., Zhu, Q., Liu, Y., Ma, T., and Kashyap, S. CacheWeave: Learning to recompute for efficient position-independent KV caching, 2026. URL https: //arxiv.org/abs/2611.01735 .Pandey, N. P., Kong, J., Hu, L., Zhao, Q., Zhao, Y., Gun-gor, O., Zhang, H., and Rosing, T. AgentKVShift: Ef-ficient KV cache reuse for agentic memory systems. In 
+
+The Fortieth Annual Conference on Neural Information Processing Systems (NeurIPS) , 2026. URL https: //openreview.net/forum?id=5uRXWGrFvm .10 Revisiting Position-Independent Caching for Reasoning Models 
+
+Qi, R., Liu, Y., Wu, X., Jin, Y., Chen, J., Qin, J., Chen, Y., and Shao, J. RelaxKV: Recomputation guided by the query with sparse context attention for efficient KV cache reuse, 2026. URL https://arxiv.org/abs/26 09.33503 .Ramachandran, A., Neseem, M., Sakr, C., Venkatesan, R., Khailany, B., and Krishna, T. ThinKV: Thought-adaptive KV cache compression for efficient reasoning models. In 
+
+International Conference on Learning Representations (ICLR) , 2026. URL https://arxiv.org/abs/25 10.01290 .Shi, X., Zheng, M., and Lou, Q. Kvsharearena: Kv-cache reuse across contexts and model checkpoints, 2026. URL 
+
+https://arxiv.org/abs/2609.10266 .Su, J., Ahmed, M. H. M., Lu, Y., Pan, S., Bo, W., and Liu, Y. RoFormer: Enhanced transformer with rotary position embedding. Neurocomputing , 568:127063, 2024. doi: 10.1016/J.NEUCOM.2023.127063. URL https://do i.org/10.1016/j.neucom.2023.127063 .Tang, Y. and Yang, Y. MultiHop-RAG: Benchmarking retrieval-augmented generation for multi-hop queries. In 
+
+First Conference on Language Modeling (COLM) , 2024. URL https://openreview.net/forum?id= t4eB3zYWBK .Trivedi, H., Balasubramanian, N., Khot, T., and Sabharwal, A. MuSiQue: Multihop questions via single-hop question composition. Trans. Assoc. Comput. Linguistics , 10:539– 554, 2022. doi: 10.1162/tacl a 00475. URL https: //doi.org/10.1162/tacl_a_00475 .Wang, J., Xie, W., Zhang, M., Zhang, B., Dong, J., Zhu, Y., Lin, C., Tang, J., Han, Y., Ai, Z., Chen, X., Wu, Y., and Jiang, C. From prefix cache to fusion RAG cache: Accelerating LLM inference in retrieval-augmented generation. Proc. ACM Manag. Data , 4(1): 41:1–41:28, 2026a. doi: 10.1145/3786655. URL 
+
+https://doi.org/10.1145/3786655 .Wang, S., Chen, J., Pan, Y., Huang, H., Hao, Y., Zou, X., Xia, W., Qiu, C., Zhang, W., and Wang, P. ProphetKV: User-query-driven selective recomputation for efficient KV cache reuse in retrieval-augmented generation. In 
+
+Forty-third International Conference on Machine Learn-ing (ICML) , 2026b. URL https://openreview.n et/forum?id=SwGwmKIgUb .Wang, W., Liu, H., Zhou, X., Liu, J., and Zhang, W. DARIC: A position-independent KV cache reuse sys-tem with distribution-aware recomputation, 2026c. URL 
+
+https://arxiv.org/abs/2611.09109 .Xiao, G., Tian, Y., Chen, B., Han, S., and Lewis, M. Effi-cient streaming language models with attention sinks. In 
+
+The Twelfth International Conference on Learning Repre-sentations, ICLR 2024, Vienna, Austria, May 7-11, 2024 .OpenReview.net, 2024. URL https://openreview .net/forum?id=NG7sS51zVF .Xie, H., Xiao, P., Deng, Y., Dou, S., Yang, J., and Guo, J. SemPIC: Learning semantic position-independent KV caches, 2026. URL https://arxiv.org/abs/26 07.28069 .Xu, L., Wang, Z., and Tian, X. Transition Overlap: Construction-time conditioning for position-independent KV cache reuse. In Findings of the Association for Computational Linguistics: EMNLP 2026 , pp. 32366– 32386. Association for Computational Linguistics, 2026. doi: 10.18653/2026.findings- emnlp.1520. URL 
+
+https://aclanthology.org/2026.findin gs-emnlp.1520/ .Yan, J., Ni, W., Li, Z., Jin, J., Shen, Z., Li, H., Zhu, J., Cheng, P., Lin, X., Chen, L., and Ren, K. QCFuse: Query-aware cache fusion via compressed view for efficient RAG serving, 2026. URL https://arxiv.org/ab s/2606.05875 .Yang, A. et al. Qwen3 technical report, 2025a. URL http s://arxiv.org/abs/2505.09388 .Yang, B., Leng, Q., Zeng, J., and Wu, Z. CacheClip: Accel-erating RAG with effective KV cache reuse, 2025b. URL 
+
+https://arxiv.org/abs/2510.10129 .Yang, J., Hou, B., Wei, W., Bao, Y., and Chang, S. KVLink: Accelerating large language models via efficient KV cache reuse. In Advances in Neural Information Pro-cessing Systems 38: Annual Conference on Neural In-formation Processing Systems 2025, NeurIPS 2025, San Diego, CA, USA, December 2-7, 2025 / Mexico City, Mex-ico, November 30 - December 5, 2025 , 2025c. URL 
+
+http://papers.nips.cc/paper_files/pap er/2025/hash/c217d123885341853cecbdd 2be809983-Abstract-Conference.html .Yang, X., Chen, T., and Chen, B. APE: Faster and longer context-augmented generation via adaptive parallel en-coding. In The Thirteenth International Conference on Learning Representations, ICLR 2025 , 2025d. URL 
+
+https://proceedings.iclr.cc/paper_fi les/paper/2025/hash/ce186a37e63b3763 8ecd06dee6b9a355-Abstract-Conference. html .Yang, Z., Qi, P., Zhang, S., Bengio, Y., Cohen, W. W., Salakhutdinov, R., and Manning, C. D. HotpotQA: A 11 Revisiting Position-Independent Caching for Reasoning Models 
+
+dataset for diverse, explainable multi-hop question an-swering. In Proceedings of the 2018 Conference on Empirical Methods in Natural Language Processing, Brussels, Belgium, October 31 - November 4, 2018 ,pp. 2369–2380. Association for Computational Linguis-tics, 2018. doi: 10.18653/V1/D18- 1259. URL 
+
+https://doi.org/10.18653/v1/d18-1259 .Yao, J., Li, H., Liu, Y., Ray, S., Cheng, Y., Zhang, Q., Du, K., Lu, S., and Jiang, J. CacheBlend: Fast large language model serving for RAG with cached knowledge fusion. In Proceedings of the Twentieth European Conference on Computer Systems, EuroSys 2025, Rotterdam, The Netherlands, 30 March 2025 - 3 April 2025 , pp. 94–109. ACM, 2025. doi: 10.1145/3689031.3696098. URL ht tps://doi.org/10.1145/3689031.3696098 .Zhang, X. SAFE-KV: Causal suffix repair for behavior-preserving non-prefix KV cache reuse in RAG. In Find-ings of the Association for Computational Linguistics: IJCNLP-AACL 2026 , pp. 3063–3098. Association for Computational Linguistics, 2026. doi: 10.18653/2026.fin dings-aacl.155. URL https://aclanthology.o rg/2026.findings-aacl.155/ .Zheng, L., Yin, L., Xie, Z., Sun, C., Huang, J., Yu, C. H., Cao, S., Kozyrakis, C., Stoica, I., Gonzalez, J. E., Barrett, C., and Sheng, Y. SGLang: Efficient execution of struc-tured language model programs. In Advances in Neural Information Processing Systems 37 (NeurIPS 2024) , pp. 62557–62583, 2024. doi: 10.52202/079017-2000. URL 
+
+https://proceedings.neurips.cc/paper _files/paper/2024/hash/724be4472168f 31ba1c9ac630f15dec8-Abstract.html .12 Revisiting Position-Independent Caching for Reasoning Models 
+
+# A. The Reimplemented Repairs 
+
+All eight repairs run in the unified engine of Section 3.1 with BF16 caches, using the same prompts, sampling settings, and passage-level chunks as full prefill. Without an offline compile context, chunks compile standalone on Qwen3 models (whose chat templates carry no begin-of-text token) and behind the shared prefix P on Llama-based models (where P carries the begin-of-text token). Holding P fixed on Qwen3-8B and Qwen3-14B RULER 32K does not close the gap: all four 20% standalone-compiled baselines (CacheBlend, DARIC, ProphetKV, and QCFuse compiled after P ) still lose 0.195–0.420 contains and generate 346–2174 extra tokens relative to full prefill (all eight resolved), while the 20% BF16 recipe outscores all four on both models by +0.170 to +0.345 contains and cuts 327–2005 tokens. To prevent development-set overlap, our fresh benchmark splits filter against the standard LongBench and RULER question sets. For LongBench-E 2WikiMQA and HotpotQA, we remove every row whose ID or question text appears in the standard LongBench development sets, along with any question text matching RULER. For RULER 32K, we generate fresh samples beyond HELMET’s first 100 and exclude all evaluated HotpotQA questions. Table 1 summarizes each repair’s offline compile step, online repair rule, and evaluated recompute share.                                    
+
+> Table 1. The eight PIC repairs, their offline compile contexts, online repair mechanisms, and evaluated recompute shares ρover chunk tokens (“None” compiles standalone on Qwen3 and behind prefix Pon Llama-based models).
+> Repair Offline Compile Context Online Repair Recompute Share ρ
+> EPIC None First ktokens per chunk ( k∈{ 2,32 })0.3–1.5%, 4.2–24.3% DARIC None Monotonic chunk heads + trailing window avg. 32 tok/chunk, 20% CacheBlend None Layer-1 value-deviation top-ρ, one fixed set 20% AgentKVShift None Per-chunk K/V probe union + weighted shift 23.2–29.9% ProphetKV None All-layer query-attention global top-ρ20% QCFuse None (15% anchors/layer) Question scores context keys at 3 critical layers 20%, 50% (default) FusionRAG BGE-M3 (Chen et al., 2024) top-10 neighbors Last-layer query-attention top-ρ15% SurroKV Fixed 1,024-token Wikipedia text ProphetKV selection 10% (20% in §5)
+
+Across the 12 cells of Figure 3, query-agnostic selectors degrade most severely relative to full prefill. At k=2 , EPIC loses accuracy in all 12 cells and lengthens outputs in 11. Raising the budget to k=32 leaves both counts unchanged (12 and 11). DARIC shows the same pattern: it loses accuracy in 11 cells and adds tokens in 11 at its default 32 tokens per chunk, and posts identical counts (11 and 11) when scaled to 20%. CacheBlend (20%) loses accuracy in all 12 cells and adds tokens in 11. AgentKVShift degrades across all 12 cells, losing accuracy in every one and lengthening outputs in all 12, despite recomputing 23.2–29.9% via its probe union. Query-aware selectors and offline-context repairs lose accuracy in fewer cells, yet still degrade in most of them at shares below 50%. At 20% recompute, ProphetKV loses accuracy in 9 cells and lengthens outputs in 11, and QCFuse loses accuracy in 9 cells and lengthens outputs in 10. FusionRAG (15%) loses accuracy in 10 cells and adds tokens in 11. SurroKV at its default 10% loses accuracy in 9 cells and adds tokens in 11 (its matched 20% setting is evaluated in Section 5). Raising QCFuse to its default 50% lowers these counts to 3 accuracy losses and 4 extra-token cells. Table 2 documents what each port follows (released code where available, published algorithm otherwise) and its adaptations to our prompts and engine. 13 Revisiting Position-Independent Caching for Reasoning Models 
+
+Table 2. What each reimplemented repair follows and its adaptations in our engine. 
+
+Repair What the port follows Adaptations 
+
+EPIC (Hu et al., 2025) Released code’s LegoLink-k: recomputes the first k
+
+tokens of each chunk after the first. We evaluate k=2 
+
+(headline setting) and k=32 (largest tested). Also recomputes the first k tokens of the first chunk, since in our prompts it follows the shared prefix P .DARIC (Wang et al., 2026c) Released code’s selection rule: recomputes leading tokens of each document chunk (increasing linearly for later chunks, with the first chunk receiving r=0 .1 of the average) plus a trailing window before the end of the prompt. Unselected rows keep their compiled caches with keys re-rotated. Evaluated at the paper’s default (32 tokens/chunk on average) and scaled to 20% of chunk tokens. Maps its instruction chunk to our prefix P (computed exactly) and its question chunk to our suffix Q (computed in full by every method). Any trailing-window rows falling before Q are recomputed. CacheBlend (Yao et al., 2025) Released code: selects one set of chunk tokens with the largest layer-1 value deviation against a fresh layer-1 pass over the prompt, and recomputes that set across all layers. Run at 20% of chunk tokens (above the paper’s 15% default) for equal-budget comparison, using the released code’s single selection rather than the paper’s layer-by-layer narrowing. Reading fresh layer-1 values from full prefill is mathematically identical to a fresh pass through layer 0 and layer 1’s value projection (layer-0 KV states are context-independent), and Figure 6 charges one full-prefill layer for this step. AgentKVShift (Pandey et al., 2026) Paper’s algorithm (no released code). For each chunk of n
+
+tokens, selects two probe sets of size ⌈0.2n⌉ by largest layer-1 key and value deviation (L2 over heads and channels from a fresh layer-1 pass) and recomputes their union. Each layer adds the key probes’ mean shift to non-key-probe rows and the value probes’ mean shift to non-value-probe rows, weighted by min( deviation , 1) .Averages key shifts before RoPE and applies each layer’s shift before probe attention. Across the 12 cells, the key–value probe union recomputes a mean of 23.2–29.9% of chunk tokens. ProphetKV (Wang et al., 2026b) Paper’s Algorithm 1 (no released code): runs one pass of the query over the reused cache, sums its attention over layers, and recomputes the global top 20% of chunk tokens through every layer, leaving unselected rows as compiled. Treats the entire suffix Q (all tokens after the chunks) as the query. QCFuse (Yan et al., 2026) Released code. Offline, each chunk compiles without an offline context and retains 15% of tokens per layer as anchors (its first 4 tokens plus those most attended to by an appended repeat-context prompt). Online, the question attends over these anchors to score every context token at three calibrated critical layers, and the top ρ tokens are recomputed from layer 0. Uses QCFuse’s released critical layers for Qwen3-8B [20, 21, 19], Qwen3-14B [24, 26, 21], Qwen3-32B [48, 45, 50], and Llama-3.1-8B (Grattafiori et al., 2024) [14, 13, 16] (shared by R1-Distill-Llama-8B and Nemotron-Nano-8B), and calibrates Qwen3-30B-A3B [29, 22, 32] via QCFuse’s Recall@10% protocol. FusionRAG (Wang et al., 2026a) Paper (no released code). Offline, compiles each chunk after the caches of its 10 nearest corpus passages by BGE-M3 (Chen et al., 2024) and drops those neighbor rows. Online, recomputes the 15% of chunk tokens that the question attends to most at the last layer. Adds neighbors in similarity order as long as they fit the model’s context window. Computes the user question’s last-layer queries over prefix P , the assembled chunk cache, and any instructions preceding the question. SurroKV (Anonymous, 2027) Paper (no released code). Offline, compiles each chunk behind the fixed Wikipedia text printed in its Table 6 and drops that text’s rows. Online, applies ProphetKV’s selection at SurroKV’s default 10% and at matched 20%, leaving unselected rows as compiled. Compiles each chunk behind [P, F surro ], where Fsurro is SurroKV’s Table 6 text truncated to its first 1,024 tokens under each model’s tokenizer, keeping only the chunk’s own KV rows. 
+
+14 Revisiting Position-Independent Caching for Reasoning Models 
+
+# B. Extended Mechanistic Analysis 
+
+Tables 3–6 report the per-cell measurements underlying Section 4: matched-seed token-level departure from full prefill (Section 4.1), offline compile-context controls (Section 4.2), 20% online selection rules and correlation tests (Section 4.3), and propagation and attention-error diagnostics (Section 4.4). Figure 5a evaluates eight model–dataset settings: RULER 32K (Qwen3-8B, Qwen3-14B, R1-Distill-Llama-8B), 2WikiMQA-E (Qwen3-8B, Qwen3-14B, Nemotron-Nano-8B), and HotpotQA-E (Qwen3-8B, Nemotron-Nano-8B). For each sampled chunk, four donor contexts are formed by concatenating passages from other prompts of the same dataset in random order, truncated to the fixed text’s length and held out from the target prompt. Within each layer band, we pool squared pre-RoPE key and value differences across chunks, questions, tokens, KV heads, and channels, and divide separately for keys and values by the pooled prefix-only error. Because the sample mean of m=4 i.i.d. real contexts has expected squared error (1 + 1 /m ) = 5 /4 times that of the true mean against an unseen context, we multiply its squared error by 4/5 to remove finite-sample mean variance. Three methodological notes clarify Tables 4–6. First, in Table 4, because long-passage 2WikiMQA chunks incur far less prefix-only replay damage than short-passage RULER 32K chunks (Table 6), long-prefix ratios on 2WikiMQA cluster closer to 1.0 (0.78–0.82 for the intact text) than on short-passage RULER 32K (0.17–0.25), where intact natural text yields the large offline reduction. Second, the full correlation cohort in Table 5 spans 12 selection rules per primary cell and the 9 matched-share rules on the two crossover cells. Beyond the seven non-head rules tabulated, the primary cohort includes five additional oracles: question attention over the clean cache, reasoning attention over the damaged cache, clean reasoning queries over damaged keys, and over-/under-attraction oracles. Third, Table 6 evaluates both attention-error metrics on full prefill’s seed-0 output queries (up to 512 tokens, including answer tokens if thinking closes earlier), pooled across layers. Routing error is the total variation distance 12
+
+P 
+
+> j
+
+|warm ,j − wfull ,j | between repaired and full-prefill weights, and attention-output error is the relative squared deviation ∥˜o − o∥22/∥o∥22.
+
+Table 3. Matched-seed token-level departure from full prefill across the three primary cells (Section 4.1, all fresh questions from Section 3.1, four seeds per question). Each cell reports the median common-prefix length before first departure (including identical pairs, higher means longer exact match) and the paired mean token difference relative to the 20% recipe (each pair’s common-prefix length capped at 4,096 tokens before per-question averaging; because ∆ averages paired differences, it need not equal the difference of medians). Arrows ( ↑/↓) mark differences resolved by the paired 95% bootstrap interval. Q-8B RULER R1-8B RULER N-8B 2Wiki 
+
+Variant (20% recompute) Med. ∆ vs. recipe Med. ∆ vs. recipe Med. ∆ vs. recipe CacheBlend (no fixed text) 2 -47 ↓ 9 -30 ↓ 23 -16 ↓
+
+No fixed text (PK + propagation) 32 -24 ↓ 26 -15 ↓ 33 -4 ↓
+
+No propagation (fixed text + PK) 47 -5 ↓ 36 -4 ↓ 35 -2 ↓
+
+20% Recipe (reference) 52 — 38 — 36 —
+
+Table 4. Offline compile-context controls (Section 4.2, 16 development questions per cell). Each entry gives replay damage with the recipe’s online repair rules held fixed (selection re-run on each compiled cache), expressed as a ratio to compiling behind prefix P alone (lower is better). Transition Overlap’s self-segment step prepends each chunk’s first 16 tokens, and FusionRAG prepends BGE-M3 top-10 neighbors (dashes mark cells where FusionRAG neighbor compilation was not evaluated). RULER 32K 2WikiMQA 
+
+Offline compile context Q-8B Q-14B R1-8B Q-8B N-8B Prefix P alone (reference) 1.00 1.00 1.00 1.00 1.00 4 newline tokens (EPIC-style) 1.02 0.92 0.94 0.95 1.00 2,204 newline tokens 1.11 1.00 7.24 1.16 0.76 128 natural tokens (fixed-text prefix) 0.51 0.44 0.56 1.03 0.97 2,204 shuffled tokens (same vocabulary) 0.57 0.50 0.59 1.50 1.38 16-token self-prefix (Transition Overlap step) 1.17 1.15 1.04 1.22 1.29 BGE-M3 top-10 neighbors (FusionRAG) 0.48 — — — 0.80 Intact 2.2K fixed text (Step 1) 0.20 0.17 0.25 0.82 0.78 
+
+15 Revisiting Position-Independent Caching for Reasoning Models 
+
+Table 5. Online 20% selection rules and diagnostics behind the fixed text (Section 4.3, 32 fresh questions per cell). Top: replay damage (∆NLL per token, without propagation) for selected online rules, oracles, and forced-head controls (“+heads” reserves each chunk’s first 8 rows inside the 20% budget). The EK oracle achieves the lowest or statistically tied-lowest damage in every cell under the paired 95% bootstrap interval. Middle: paired ∆NLL difference (EK oracle minus question attention, with propagation) when rows are chosen on seed 1 and scored on seed 0 (cross-seed) vs. same-seed. Bottom: within-question Spearman ρ between covered error share and replay damage across the full cohort of 12 rules per primary cell and 9 per crossover (excluding forced-head controls). Dashes mark diagnostics evaluated only on the three primary cells. RULER 32K 2WikiMQA-E 
+
+Selection rule / diagnostic Q-8B R1-8B N-8B Q-8B R1-8B 
+
+Selected online rules and oracles: replay damage ( ∆NLL, no propagation, lower is better) 
+
+Random (RD) 0.592 0.245 0.169 0.335 0.101 Random + chunk heads (RD+heads) 0.371 0.163 0.147 — —CacheBlend rule (CB) 0.503 0.170 0.060 0.123 0.054 FusionRAG rule (FR) 0.353 0.154 0.097 — —Question attention (PK, Step 2) 0.131 0.069 0.059 0.072 0.032 Clean reading oracle (OR) 0.239 0.072 0.018 0.021 0.003 Reading oracle + chunk heads (OR+heads) 0.093 0.039 0.018 0.021 0.003 Reading-weighted value error (EV oracle) 0.072 0.028 0.019 0.029 0.005 Reading-weighted key error (EK oracle) 0.057 0.026 0.014 0.024 0.004 
+
+Cross-seed stability of EK minus PK (with propagation, ∆NLL) 
+
+Cross-seed (rows from seed 1, scored seed 0) -0.044 -0.025 -0.026 — —Same-seed (rows from seed 0, scored seed 0) -0.046 -0.028 -0.029 — —
+
+Within-question Spearman ρ with replay damage (more negative = better predictor) 
+
+Reading-weighted key error ( rk ) -0.84 -0.84 -0.75 -0.71 -0.70 Reading-weighted value error ( rv ) -0.83 -0.83 -0.74 -0.63 -0.64 Clean reading alone ( imp ) -0.58 -0.65 -0.77 -0.46 -0.69 Raw key error alone ( ek ) -0.77 -0.68 -0.66 -0.59 -0.50 
+
+Table 6. Propagation and attention-error diagnostics across the three primary cells (Section 4.4, 32 fresh questions for replay and routing TV, 16 for attention-output error). Top and middle: replay damage ( ∆NLL) behind the fixed text vs. compiled after prefix P alone, with signed percentage changes relative to 20% recomputation without propagation shown in parentheses for key steps. Bottom: layer-pooled attention routing error (total variation vs. full prefill) and relative attention-output error ratios, each relative to the reference named in its row. 
+
+Variant / diagnostic Q-8B RULER R1-8B RULER N-8B 2Wiki 
+
+Behind fixed text: replay damage ∆NLL (parentheses: % change vs. 20% no propagation) 
+
+No recompute (Step 1 only) 0.722 0.307 0.208 20% recompute, no propagation (PK) 0.131 0.069 0.059 Keys only, αK =0 .5 0.095 ( −27% ) 0.049 ( −29% ) 0.049 ( −17% )Keys only, αK =1 0.086 0.040 0.047 Values only, αV =1 0.110 0.061 0.051 Recipe propagation ( αK =0 .5, α V =1 ) 0.077 ( −41% ) 0.040 ( −42% ) 0.042 ( −28% )Full strength ( αK =1 , α V =1 ) 0.068 0.034 0.045 Oracle: chunk true mean (full strength) 0.058 ( −55% ) 0.029 ( −58% ) 0.041 ( −30% )Oracle: exact unselected rows 0.031 ( −76% ) 0.012 ( −82% ) 0.015 ( −74% )
+
+After prefix P alone: replay damage ∆NLL (parentheses: % change vs. 20% no propagation) 
+
+No recompute 1.544 0.727 0.359 20% recompute, no propagation 0.560 0.306 0.090 Recipe propagation ( αK =0 .5, α V =1 ) 0.328 ( −41% ) 0.161 ( −48% ) 0.051 ( −43% )Oracle: chunk true mean (full strength) 0.192 ( −66% ) 0.088 ( −71% ) 0.044 ( −51% )Oracle: exact unselected rows 0.093 ( −83% ) 0.036 ( −88% ) 0.018 ( −79% )
+
+Attention-error ratios (pooled across layers, reference in parentheses) 
+
+Keys half ( αK =0 .5, vs. no prop.): routing TV / output 0.975 / 0.739 0.860 / 0.748 0.878 / 0.859 Keys full ( αK =1 , vs. keys half): routing TV 1.022 1.148 1.044 Fixed text (vs. no fixed text): routing TV / output 0.306 / 0.323 0.385 / 0.366 0.429 / 0.485 
+
+16 Revisiting Position-Independent Caching for Reasoning Models 
+
+# C. A Sample of the Extra Checks 
+
+To classify where extra thinking tokens go on RULER 32K (Section 4.1), we split each generation’s thinking trace into paragraphs: a paragraph counts as check-opening if it begins with a verification cue (“Wait”, “Hmm”, “Hold on”, “Let me check/verify/confirm/double-check/re-read/look again/go back”, “Double-check”, or “Actually”), and as a numbered-passage lookup if it is not check-opening and references a passage number. Across all fresh questions and four seeds, check-opening paragraphs account for 25% of full prefill’s thinking on Qwen3-8B and 30% on R1-Distill-Llama-8B, whereas they account for 53% (Qwen3-8B) and 60% (R1-Distill-Llama-8B) of the three-step repair’s extra thinking, with a further 34% and 25% in numbered-passage lookups. Figure 9 illustrates these extra verification checks on a matched-seed pair from full prefill and ProphetKV (20% recompute) on Qwen3-8B with RULER 32K. Across the 128 question–seed pairs where both methods answer correctly, ProphetKV writes a median of 3 more “wait” occurrences in its thinking than full prefill (interquartile range 0–11), and Figure 9 displays a median pair (3 vs. 0). Full prefill locates Passage 205 and answers directly in 153 thinking tokens. ProphetKV likewise identifies Passage 205, but then misattributes “My Eyes” to Passage 135 (which describes a novel), spends its 3 “Wait” checks retracting that confusion, and scans again for other mentions before answering, totaling 314 thinking tokens. 
+
+Question: Based on a True Story... is an album by which country music star, with the single My Eyes? Gold answer: Blake Shelton 
+
+Full prefill thinking tokens: 153; “wait”: 0 Okay, let’s tackle this question. The user is asking about the album “Based on a True Story...” and which country music star it’s by, specifically mentioning the single “My Eyes.” First, I need to find the relevant passage. Let me scan through the list. Looking at Passage 205, it mentions Blake Shelton’s album “Based on a True Story...” released in 2013. The passage also states that the album includes the single “My Eyes,” which was released in April 2014. So, putting it together, the album “Based on a True Story...” is by Blake Shelton, and the single mentioned is “My Eyes.” The answer should be Blake Shelton. 
+
+Answer: Blake Shelton 
+
+ProphetKV at 20% thinking tokens: 314; “wait”: 3 Okay, let’s tackle this question. The user is asking which country music star’s album “Based on a True Story...” includes the single “My Eyes”. First, I need to look through the provided passages to find references to “Based on a True Story...” and “My Eyes”. Looking through the passages, I see Passage 205 mentions “Based on a True Story...” as the eighth studio album by Blake Shelton. It was released in 2013 and includes the single “My Eyes”. The passage also mentions that the album was certified Platinum. Another mention of “My Eyes” is in Passage 135, but that’s about a different album by Blake Shelton. Wait , no, Passage 135 is about “Something Wicked This Way Comes” by Ray Bradbury. Wait , no, let me check again. 
+
+Wait , Passage 135 is about a novel, not a song. Then, looking at Passage 135 again, it’s about a book. Then, looking back at Passage 205, it’s clear that “Based on a True Story...” is Blake Shelton’s album. The single “My Eyes” is mentioned there. So the answer should be Blake Shelton. Let me confirm there’s no other mention of “My Eyes” in other passages. Passage 127 mentions “My Eyes” as a song by Big Sean, but that’s a different song. So the correct answer is Blake Shelton. 
+
+Answer: Blake Shelton 
+
+Figure 9. Matched-seed generations on Qwen3-8B (RULER 32K) from full prefill and ProphetKV at 20% recompute, showing the complete reasoning trace and final answer. Occurrences of “Wait” are bolded, and the shaded block marks the paragraph counted as opening with a check (Section 4.1). 
+
+17 Revisiting Position-Independent Caching for Reasoning Models 
+
+# D. The Recipe in Detail 
+
+Algorithm 1 details the three-step recipe of Section 5.1 using the notation of Section 2. Here Ri denotes the RoPE rotation for prompt position i, so R−i maps a key back to pre-RoPE coordinates. For each recomputed token, ki and vi are its updated key and value, replacing the cached states ˜ki and ˜vi. Propagation runs as a post-recompute pass after Line 6 finishes all layers, updating each chunk’s unselected rows layer by layer before prefilling Q; chunks with no selected rows ( Sm=∅)remain unchanged. The propagation strengths αK = 0 .5 and αV = 1 are shared across all models and tasks. They were fixed from development-set generation runs on LongBench 2WikiMQA, MuSiQue, and HELMET’s first 100 RULER 32K samples, all of which are excluded from Section 3.1’s fresh evaluation splits. 
+
+Algorithm 1 The recipe at recompute share ρ (20% or 40%).  
+
+> 1:
+
+Input: shared prefix P , chunks C1, . . . , C M , suffix Q, fixed text F , strengths αK and αV 
+
+> 2:
+
+Offline : prefill [P, F ] once. For each chunk Cm, extend that cache to [P, F, C m], retain only Cm’s keys and values 
+
+( ˜Km, ˜Vm), and store them in BF16 or KIVI-style INT4  
+
+> 3:
+
+Online , for prompt X = [ P, C 1, . . . , C M , Q ]: prefill P , load each chunk cache ( ˜Km, ˜Vm) (dequantizing INT4 if used), rotate ˜Km to Cm’s positions in X, and splice chunks after P 
+
+> 4:
+
+Score every chunk token by the attention that Q’s tokens place on it over this cache, summed over Q’s tokens and averaged over heads and layers  
+
+> 5:
+
+S ← global top-ρ share of all chunk tokens by score  
+
+> 6:
+
+Recompute tokens in S layer by layer: in each layer, retain their original cached states (˜ki, ˜vi), write the updated (ki, v i)
+
+into the cache, and let S attend causally over the updated cache  
+
+> 7:
+
+for each layer, each chunk Cm with Sm = S ∩ Cm̸ = ∅, and each KV head do  
+
+> 8:
+
+∆k ← 1
+
+> |Sm|
+
+P 
+
+> i∈Sm
+
+R−i (ki − ˜ki) (key shift, rotated back before RoPE)  
+
+> 9:
+
+∆v ← 1
+
+> |Sm|
+
+P 
+
+> i∈Sm
+
+(vi − ˜vi) 
+
+> 10:
+
+for each j ∈ Cm \ Sm: ˜kj ← ˜kj + αK Rj ∆k, ˜vj ← ˜vj + αV ∆v 
+
+> 11:
+
+end for  
+
+> 12:
+
+Prefill Q over the repaired cache and decode 
+
+Fixed compile text and sensitivity. The fixed text F of Section 4.2 consists of the first four passages of LongBench MuSiQue row 199 (Trivedi et al., 2022) (2.2K Qwen3 tokens), drawn from a dataset excluded from evaluation. Across tested compile-text lengths (0.44K to 6.1K tokens in development replay, where shorter prefixes leave higher damage on RULER 32K, and shorter/longer variants in generation), no alternative length resolvably outperformed our frozen 2.2K text 
+
+F . Likewise, compiling each chunk behind retrieved corpus neighbors as in FusionRAG brings no resolved gain over F
+
+under the recipe’s online steps on either tested cell (Qwen3-8B RULER 32K and Nemotron 2WikiMQA-E). Replacing F
+
+with the passages of another MuSiQue example (row 197) also leaves Nemotron 2WikiMQA-E level in both boxed F1 and generated tokens (+0.005 and -34). 
+
+Recompute-share sweep and INT4 storage. Sweeping ρ from 5% to 50% on Qwen3-8B RULER 32K and Nemotron 2WikiMQA-E shows that the fixed text’s gain over the same online steps without F (with chunks compiled as in Section 3.1) is largest at the smallest share: at 5%, it adds +0.237 contains on Qwen3-8B RULER 32K and +0.110 boxed F1 on Nemotron 2WikiMQA-E. For INT4 storage, each chunk is quantized independently following KIVI (Liu et al., 2024c), so no quantization group crosses a chunk boundary. Pre-RoPE keys use asymmetric 4-bit quantization per channel in groups of 32 tokens, and values use asymmetric 4-bit quantization per token per KV head, dequantized on load before online repair. 18 Revisiting Position-Independent Caching for Reasoning Models 
+
+# E. Per-Cell Results Behind Figure 7 
+
+Tables 7 and 8 report the per-cell task scores and mean generated tokens across the 12 core cells of Section 5.2, from which Figure 7 aggregates its cell counts. To separate reasoning errors from generation-cap truncation, we also track cap-hit rates across all 12 cells (6,144 tokens on RULER 32K and 8,192 on LongBench-E). Full prefill hits the cap in 0.0–7.0% of samples (at most 1.0% across the 11 cells outside Nemotron RULER 32K), and the four recipe settings remain similarly low at 0.0–8.5% (at most 6.5% at 20%). Stronger selective and offline-context repairs below 50% stay at low-to-moderate cap rates (0.0–23.2%, dropping to 6.8% for QCFuse 50%), whereas EPIC k=2 hits the cap in 86.0–95.0% of samples on the three non-Nemotron RULER 32K cells (0.5–95.0% overall), making its reported extra-token counts conservative. 
+
+Table 7. Per-cell task scores over all questions of Section 3.1 and four seeds: contains on RULER 32K, post-thinking F1 on 2WikiMQA-E and HotpotQA-E, and boxed F1 for Nemotron-Nano-8B on LongBench-E. Arrows ( ↑/↓) mark differences resolved by the paired 95% question bootstrap (averaged over each question’s seeds): baseline repairs and ablations (upper blocks) are compared against the 20% BF16 recipe, and the four recipe rows (bottom block) against full prefill. The rightmost column (Loss vs. F) gives each row’s total resolved accuracy losses against full prefill out of 12 cells. Model codes: Q (Qwen3), R1 (R1-Distill-Llama), and N (Nemotron-Nano). RULER 32K (contains) 2WikiMQA-E (F1) HotpotQA-E (F1) Loss Q-8B Q-14B R1-8B N-8B Q-8B Q-14B R1-8B N-8B Q-8B Q-14B R1-8B N-8B vs. F Full prefill 0.630 0.645 0.580 0.282 0.753 0.740 0.399 0.612 0.722 0.738 0.346 0.583 —CacheBlend 20% 0.230 ↓ 0.280 ↓ 0.260 ↓ 0.180 ↓ 0.692 ↓ 0.676 ↓ 0.358 ↓ 0.456 ↓ 0.698 ↓ 0.698 ↓ 0.298 ↓ 0.382 ↓ 12 DARIC 20% 0.265 ↓ 0.312 ↓ 0.287 ↓ 0.217 0.644 ↓ 0.636 ↓ 0.350 ↓ 0.437 ↓ 0.676 ↓ 0.681 ↓ 0.315 ↓ 0.397 ↓ 11 ProphetKV 20% 0.370 ↓ 0.398 ↓ 0.427 ↓ 0.297 0.665 ↓ 0.689 ↓ 0.390 ↓ 0.498 ↓ 0.688 ↓ 0.710 ↓ 0.331 ↓ 0.444 ↓ 9QCFuse 20% 0.330 ↓ 0.360 ↓ 0.398 ↓ 0.300 0.710 ↓ 0.709 ↓ 0.398 0.503 ↓ 0.697 ↓ 0.712 ↓ 0.333 ↓ 0.453 ↓ 9EPIC k=2 0.037 ↓ 0.025 ↓ 0.198 ↓ 0.117 ↓ 0.334 ↓ 0.319 ↓ 0.175 ↓ 0.264 ↓ 0.469 ↓ 0.461 ↓ 0.225 ↓ 0.278 ↓ 12 EPIC k=32 0.198 ↓ 0.255 ↓ 0.260 ↓ 0.172 ↓ 0.461 ↓ 0.416 ↓ 0.235 ↓ 0.300 ↓ 0.520 ↓ 0.527 ↓ 0.236 ↓ 0.316 ↓ 12 DARIC (32/chunk) 0.275 ↓ 0.362 ↓ 0.287 ↓ 0.250 0.431 ↓ 0.438 ↓ 0.225 ↓ 0.297 ↓ 0.510 ↓ 0.524 ↓ 0.240 ↓ 0.312 ↓ 11 AgentKVShift 0.265 ↓ 0.340 ↓ 0.388 ↓ 0.203 ↓ 0.655 ↓ 0.666 ↓ 0.378 ↓ 0.483 ↓ 0.660 ↓ 0.687 ↓ 0.325 ↓ 0.466 ↓ 12 FusionRAG 15% 0.320 ↓ 0.440 ↓ 0.333 ↓ 0.297 0.690 ↓ 0.725 0.331 ↓ 0.473 ↓ 0.691 ↓ 0.707 ↓ 0.317 ↓ 0.463 ↓ 10 QCFuse 50% 0.443 ↓ 0.623 0.530 0.318 0.757 ↑ 0.725 0.400 0.589 0.719 0.733 0.345 0.529 ↓ 3SurroKV 10% 0.468 ↓ 0.585 0.482 ↓ 0.323 0.692 ↓ 0.709 ↓ 0.373 ↓ 0.493 ↓ 0.708 ↓ 0.720 ↓ 0.329 ↓ 0.456 ↓ 9SurroKV 20% 0.520 0.618 0.542 0.292 0.724 0.731 0.400 0.543 ↓ 0.712 0.728 0.339 0.500 ↓ 4No fixed text 20% 0.427 ↓ 0.530 ↓ 0.490 0.297 0.714 ↓ 0.720 0.376 ↓ 0.577 0.707 0.722 0.320 ↓ 0.497 ↓ 10 No propagation 20% 0.540 0.627 0.550 0.273 0.734 0.726 0.396 0.564 ↓ 0.727 0.736 0.343 0.529 ↓ 5Recipe 20% BF16 0.555 ↓ 0.620 0.535 0.280 0.735 ↓ 0.728 ↓ 0.410 0.599 0.726 0.734 0.354 0.563 3Recipe 20% INT4 0.578 ↓ 0.635 0.555 0.280 0.731 ↓ 0.734 0.418 0.591 0.727 0.729 0.349 0.559 ↓ 3Recipe 40% BF16 0.603 0.657 0.608 0.280 0.747 0.735 0.409 0.613 0.732 0.733 0.360 0.575 0Recipe 40% INT4 0.608 0.652 0.603 0.292 0.750 0.740 0.413 0.600 0.732 0.737 0.347 0.582 0
+
+19 Revisiting Position-Independent Caching for Reasoning Models 
+
+Table 8. Per-cell mean generated tokens (reasoning plus answer) over the same questions and seeds as Table 7. Arrows ( ↑/↓) mark resolved increases or reductions under the paired 95% bootstrap interval, using the same reference groups as Table 7 (upper blocks vs. 20% BF16 recipe, bottom block vs. full prefill). The rightmost column (More vs. F) gives each row’s total cells with resolvably more tokens than full prefill out of 12. RULER 32K 2WikiMQA-E HotpotQA-E More Q-8B Q-14B R1-8B N-8B Q-8B Q-14B R1-8B N-8B Q-8B Q-14B R1-8B N-8B vs. F Full prefill 522 436 496 1492 450 360 368 800 590 482 468 806 —CacheBlend 20% 761 1138 ↑ 1678 ↑ 1376 721 ↑ 507 ↑ 548 ↑ 1529 ↑ 850 ↑ 604 ↑ 650 ↑ 1466 ↑ 11 DARIC 20% 1567 ↑ 1142 ↑ 1620 ↑ 1113 ↓ 853 ↑ 637 ↑ 582 ↑ 1513 ↑ 852 ↑ 627 ↑ 587 ↑ 1495 ↑ 11 ProphetKV 20% 1342 ↑ 1324 ↑ 1556 ↑ 1372 917 ↑ 599 ↑ 434 1319 ↑ 818 ↑ 605 ↑ 549 ↑ 1178 ↑ 11 QCFuse 20% 2436 ↑ 1575 ↑ 1811 ↑ 1087 ↓ 623 ↑ 420 363 ↓ 1271 ↑ 721 ↑ 532 ↑ 529 ↑ 1256 ↑ 10 EPIC k=2 5786 ↑ 5366 ↑ 5908 ↑ 458 ↓ 2013 ↑ 1379 ↑ 1237 ↑ 2439 ↑ 1632 ↑ 1130 ↑ 962 ↑ 1800 ↑ 11 EPIC k=32 1572 ↑ 1344 ↑ 1930 ↑ 1273 1777 ↑ 1416 ↑ 1040 ↑ 2224 ↑ 1531 ↑ 945 ↑ 918 ↑ 1850 ↑ 11 DARIC (32/chunk) 1499 ↑ 1103 ↑ 1559 ↑ 1172 ↓ 1867 ↑ 1335 ↑ 1055 ↑ 2180 ↑ 1435 ↑ 987 ↑ 862 ↑ 1730 ↑ 11 AgentKVShift 1404 ↑ 1728 ↑ 1390 ↑ 2362 ↑ 1021 ↑ 721 ↑ 601 ↑ 1653 ↑ 957 ↑ 734 ↑ 650 ↑ 1442 ↑ 12 FusionRAG 15% 1719 ↑ 1307 ↑ 1047 ↑ 1421 769 ↑ 489 ↑ 527 ↑ 1496 ↑ 738 ↑ 556 ↑ 560 ↑ 1238 ↑ 11 QCFuse 50% 1201 ↑ 669 ↑ 860 1627 468 ↓ 355 ↓ 361 ↓ 870 ↓ 609 483 463 1036 4SurroKV 10% 930 ↑ 730 ↑ 764 1728 ↑ 717 ↑ 451 ↑ 535 ↑ 1304 ↑ 700 ↑ 534 ↑ 543 1227 ↑ 11 SurroKV 20% 802 596 ↑ 641 ↓ 1646 584 ↑ 395 435 1156 ↑ 643 496 542 ↑ 1106 ↑ 10 No fixed text 20% 1112 ↑ 992 ↑ 963 1620 607 ↑ 460 ↑ 417 1139 ↑ 677 ↑ 540 ↑ 561 ↑ 1142 ↑ 11 No propagation 20% 799 ↑ 467 811 1559 560 390 460 1051 635 508 ↑ 547 ↑ 1071 ↑ 10 Recipe 20% BF16 692 ↑ 455 803 ↑ 1488 538 ↑ 395 ↑ 433 ↑ 976 ↑ 613 486 482 977 ↑ 7Recipe 20% INT4 684 ↑ 462 632 ↑ 1568 540 ↑ 376 419 961 ↑ 619 501 ↑ 514 951 ↑ 6Recipe 40% BF16 602 ↑ 437 594 ↑ 1457 488 ↑ 356 390 831 567 482 470 907 ↑ 4Recipe 40% INT4 568 442 573 ↑ 1525 475 361 383 833 580 473 495 906 ↑ 2
+
+20 Revisiting Position-Independent Caching for Reasoning Models 
+
+# F. Request-Time Estimate and Served Latency and Accuracy 
+
+Request-time estimate and batching. Where a setting was not served directly, we estimate whole-request time from prefill and decode steps measured in SGLang 0.5.11 on one H20 GPU. A request’s first-token latency equals SGLang’s full-prefill time scaled by the method’s first-token time relative to full prefill in our engine (with the chunk store resident in GPU memory). Its decode latency sums SGLang’s per-token decode step over its generated tokens. For B identical concurrent requests, both prefill and decode steps are measured at batch size B and divided by B to obtain GPU time per request. Across the 12 core cells of Section 3.1, the 20% BF16 recipe is estimated to be faster than full prefill in 7 cells at batch 1 and level in the rest. In GPU time per request, it is faster in 10 cells at batch 4 and level in the rest. At batches 8 and 16, it is faster in all 11 and 6 evaluated cells, covering every cell whose prompt lengths stay within 1.07 × the largest measured length. Charging compilation at its measured ratio to full prefill (Section 6.2), GPU-time break-even occurs after 2.6–4.6 reuses on RULER 32K and 4.3–15.6 on LongBench-E across cells and batch sizes where each reuse saves time. Two factors connect Figure 6’s batch-1 estimate to Figure 1’s concurrent serving measurements. First, on Qwen3-8B RULER 32K, offline CacheBlend compiles chunks alone without P , skipping thinking in 70.2% of samples and collapsing to 0.230 contains (yielding its 0.81 × batch-1 estimate). Compiled after P at warm-up in SGLang (Figure 1), it enters thinking: at 0.08 req/s in the trim-20 middle window, it averages 1636 generated tokens and finishes in 1.88 × full prefill’s time (paired per-seed geometric mean). Second, under concurrent serving, batching amortizes per-request decode steps across active requests whereas prefill amortizes little, so multi-request speedups exceed batch-1 estimates. 
+
+Served latency and accuracy. Tables 9 and 10 summarize served latency and accuracy across all serving panels of Sections 3.4 and 6.1. Each trace draws 100 Poisson arrivals per seed from the workload’s question pool, and the served published-plan arms ( ProphetKV and CacheBlend ) compile chunks after prefix P . Each row reports median TTFT at low and high offered rates, low-load completion latency (p50 and mean), all-rate mean completion latency, high-load nearest-rank p95 completion latency, all-rate mean generated tokens, and all-rate pooled task accuracy; Section 3.4 and Figure 1 report paired per-seed geometric mean latency ratios, whereas Table 9 tabulates pooled trim-20 means. Each panel is a self-contained serving campaign evaluated against its own full-prefill run. 21 Revisiting Position-Independent Caching for Reasoning Models 
+
+Table 9. Served latency summaries and pooled task accuracy in SGLang 0.5.11 on one H20 GPU per arm (100-request Poisson traces, four seeds per rate on Nemotron 2WikiMQA-E and two seeds elsewhere, radix cache off). Per-rate latency metrics use the trim-20 middle window (60 requests per seed); all-rate mean latency, all-rate mean tokens, and served accuracy pool all requests across all tested rates and seeds (unclosed thinking scores zero), using contains on RULER 32K, post-thinking F1 on Qwen3 2WikiMQA-E, and boxed F1 on Nemotron 2WikiMQA-E. “Peak vs. F” gives the min–max ratio across trims 10, 20, and 30 of each arm’s peak completion rate over its panel’s full-prefill run. Top: head-to-head four-arm ablations. Bottom: Section 3.4’s four-arm concurrent published-plan workloads (Figure 8). 
+
+Workload / Arm TTFT p50 low/hi (s) Low Lat p50/mean (s) All Lat mean (s) High p95 (s) All Tok Served Acc Peak vs. F 
+
+Head-to-head serving ablation: Qwen3-8B RULER 32K (low 0.08 / high 0.30 req/s, contains) 
+
+Full prefill 6.85 / 228.65 23.5 / 30.8 177.9 568.2 513 0.671 —Recipe 20% INT4 2.05 / 55.73 8.6 / 14.0 51.1 243.9 679 0.598 1.50–1.68 ×
+
+No propagation 20% INT4 1.98 / 75.33 10.1 / 14.4 59.1 244.8 762 0.588 1.36–1.51 ×
+
+SurroKV 20% INT4 1.99 / 74.76 10.0 / 16.0 70.2 302.9 848 0.568 1.29–1.46 ×
+
+Head-to-head serving ablation: Nemotron-Nano-8B 2WikiMQA-E (low 0.25 / high 1.00 req/s, boxed F1) 
+
+Full prefill 1.50 / 15.03 7.9 / 16.0 49.4 161.7 879 0.595 —Recipe 20% INT4 0.49 / 0.93 5.0 / 13.8 23.1 111.8 1018 0.579 1.74–1.83 ×
+
+No propagation 20% INT4 0.46 / 0.87 4.9 / 12.1 24.9 115.9 1085 0.556 1.55–1.63 ×
+
+SurroKV 20% INT4 0.46 / 0.87 5.5 / 15.4 25.6 125.3 1134 0.531 1.57–1.68 ×
+
+Published-plan workload (§3.4): Qwen3-8B RULER 32K (low 0.08 / high 0.30 req/s, contains) 
+
+Full prefill 6.76 / 218.16 22.4 / 28.0 172.4 513.0 502 0.673 —Recipe 20% INT4 2.04 / 59.02 9.2 / 12.0 48.3 237.1 673 0.592 1.49–1.72 ×
+
+ProphetKV 20% INT4 2.02 / 233.62 43.1 / 56.3 215.4 561.5 1591 0.364 0.79–0.93 ×
+
+CacheBlend 20% INT4 1.95 / 243.85 44.6 / 50.5 234.9 562.6 1734 0.223 0.85–0.91 ×
+
+Published-plan workload (§3.4): Qwen3-8B 2WikiMQA-E (low 0.40 / high 1.00 req/s, F1) 
+
+Full prefill 1.75 / 22.65 13.9 / 23.0 52.4 144.0 584 0.732 —Recipe 20% INT4 0.62 / 0.98 6.2 / 10.8 16.8 82.2 662 0.702 1.62–1.84 ×
+
+ProphetKV 20% INT4 0.58 / 0.89 7.6 / 15.5 24.1 117.1 925 0.661 1.45–1.64 ×
+
+CacheBlend 20% INT4 0.47 / 0.83 9.6 / 21.5 28.9 132.9 1038 0.647 1.30–1.47 ×
+
+Published-plan workload (§3.4): Qwen3-14B RULER 32K (low 0.05 / high 0.25 req/s, contains) 
+
+Full prefill 11.50 / 367.79 34.6 / 39.7 257.3 733.0 401 0.689 —Recipe 20% INT4 3.02 / 24.28 10.3 / 13.1 31.2 185.0 448 0.675 2.29–2.46 ×
+
+ProphetKV 20% INT4 2.99 / 167.73 21.0 / 32.7 118.5 364.1 1150 0.469 1.32–1.46 ×
+
+CacheBlend 20% INT4 2.97 / 209.22 27.6 / 37.2 131.7 437.1 1186 0.339 1.39–1.40 ×
+
+Table 10. Served latency summaries and pooled task accuracy for Section 6.1’s separate 20%/40% capacity panels, following the same protocol and metric definitions as Table 9. “Peak vs. F” reports the min–max peak completion-rate ratio across trims 10, 20, and 30 against each panel’s own full-prefill run. 
+
+Workload / Arm TTFT p50 low/hi (s) Low Lat p50/mean (s) All Lat mean (s) High p95 (s) All Tok Served Acc Peak vs. F 
+
+Capacity panel: Qwen3-8B RULER 32K (low 0.08 / high 0.30 req/s, contains) 
+
+Full prefill 6.79 / 224.35 25.3 / 32.7 177.4 492.6 520 0.674 —Recipe 20% INT4 2.04 / 37.21 9.5 / 13.6 46.3 240.2 688 0.603 1.59–1.82 ×
+
+Recipe 40% INT4 3.45 / 89.66 12.1 / 14.4 71.4 301.1 551 0.645 1.48–1.52 ×
+
+Capacity panel: Qwen3-8B 2WikiMQA-E (low 0.40 / high 1.00 req/s, F1) 
+
+Full prefill 1.75 / 23.33 13.4 / 20.2 51.8 144.3 574 0.724 —Recipe 20% INT4 0.61 / 1.02 6.1 / 9.7 16.6 80.0 642 0.702 1.68–1.94 ×
+
+Recipe 40% INT4 1.01 / 3.64 8.0 / 12.0 23.9 100.5 561 0.715 1.42–1.72 ×
+
+Capacity panel: Qwen3-14B RULER 32K (low 0.05 / high 0.30 req/s, contains) 
+
+Full prefill 11.45 / 392.41 34.0 / 38.3 271.3 704.2 388 0.689 —Recipe 20% INT4 3.02 / 60.18 10.1 / 12.3 38.5 197.2 422 0.681 2.36–2.50 ×
+
+Recipe 40% INT4 5.18 / 151.92 14.5 / 17.0 85.8 316.0 385 0.686 1.73–1.81 ×
+
+22 Revisiting Position-Independent Caching for Reasoning Models 
+
+# G. Results Beyond the 12 Cells 
+
+Figure 10. Score change (a) and extra generated tokens (b) relative to full prefill beyond the 12 core cells, with one mark per cell (filled where resolved by the paired 95% bootstrap interval). Top: summarization, code, and math across the four core models (16 cells, 200 items × 2 seeds each: MultiNews ROUGE-L, SAMSum first-line ROUGE-L, RepoBench-P edit similarity, and MATH-500 equivalence via math verify on the last \boxed {} at a 16,384-token cap). Middle: other corpora and grouped chunk sizes across the four core models (24 cells). Bottom: Qwen3-32B and Qwen3-30B-A3B across the three retrieval-QA benchmarks (6 cells), comparing all four standalone-compiled 20% repairs alongside no fixed text and the recipe. 
+
+Section 5.5 summarizes the non-QA tasks and larger models: Figure 10 (top) shows the 20% non-QA settings (at 40%, the recipe has no resolved score loss in all 16 of 16 cells), with MATH-500 chunks formed by each problem’s 16 most similar solved MATH training problems under BGE-M3 cosine similarity. Figure 10 (middle) further evaluates 24 cells spanning six settings across the four core models (two seeds each). These settings cover scientific papers from QASPER (top 3 retrieved papers, 200 questions, Dasigi et al., 2021), news articles from MultiHop-RAG (top 6 articles, 200 questions, Tang & Yang, 2024), and RULER 32K passages ungrouped and grouped into chunks of up to 512, 1,024, or 2,048 tokens (100 questions). Counting a resolved score drop or token increase as a cost (and the reverse as a gain), running the recipe’s online steps without the fixed text (Section 5.4) incurs a cost relative to full prefill in 19 of these 24 cells. The full recipe improves over that ablation in 12 of those cells and falls behind in none, leaving 2 resolved score losses against full prefill across all 24 cells. Table 11 reports per-cell scores and mean generated tokens for Qwen3-32B and Qwen3-30B-A3B across the six fresh retrieval-QA cells. 
+
+Table 11. Per-cell accuracy (RULER 32K contains, 2WikiMQA-E and HotpotQA-E post-thinking F1) and mean generated tokens for Qwen3-32B (Q-32B) and Qwen3-30B-A3B (Q-30B-A3B) over the fresh question sets and four seeds. Column codes: RUL (RULER 32K), 2W (2WikiMQA-E), and HP (HotpotQA-E). Arrows ( ↑/↓) denote paired 95% bootstrap differences, comparing upper rows against the 20% BF16 recipe and the bottom recipe block against full prefill. Score (contains / F1) Mean generated tokens Q-32B Q-30B-A3B Q-32B Q-30B-A3B RUL 2W HP RUL 2W HP RUL 2W HP RUL 2W HP Full prefill 0.703 0.739 0.712 0.637 0.755 0.736 386 342 447 540 431 535 CacheBlend 20% 0.323 ↓ 0.718 ↓ 0.670 ↓ 0.212 ↓ 0.694 ↓ 0.710 ↓ 882 ↑ 480 ↑ 549 ↑ 1793 ↑ 693 ↑ 746 ↑
+
+DARIC 20% 0.355 ↓ 0.656 ↓ 0.671 ↓ 0.297 ↓ 0.651 ↓ 0.697 ↓ 877 ↑ 582 ↑ 550 ↑ 1507 ↑ 720 ↑ 754 ↑
+
+ProphetKV 20% 0.485 ↓ 0.723 ↓ 0.697 ↓ 0.385 ↓ 0.693 ↓ 0.712 ↓ 878 ↑ 465 ↑ 500 ↑ 1406 ↑ 790 ↑ 699 ↑
+
+QCFuse 20% 0.480 ↓ 0.733 0.698 0.395 ↓ 0.716 ↓ 0.716 ↓ 1112 ↑ 402 ↑ 447 1347 ↑ 648 ↑ 660 ↑
+
+FusionRAG 15% 0.515 ↓ 0.737 0.681 ↓ 0.405 ↓ 0.729 ↓ 0.727 821 ↑ 450 ↑ 484 1491 ↑ 627 ↑ 667 ↑
+
+No fixed text 20% 0.588 ↓ 0.734 0.701 0.422 ↓ 0.738 0.721 583 ↑ 399 ↑ 476 1237 ↑ 567 ↑ 637 ↑
+
+Recipe 20% BF16 0.645 ↓ 0.743 0.712 0.598 ↓ 0.750 0.736 446 ↑ 361 ↑ 451 638 ↑ 465 ↑ 560 Recipe 20% INT4 0.650 ↓ 0.742 0.711 0.605 0.742 0.736 453 ↑ 374 ↑ 448 628 ↑ 471 ↑ 564 ↑
+
+Recipe 40% BF16 0.708 0.741 0.712 0.603 ↓ 0.758 0.736 380 353 439 559 440 536 
+
+23

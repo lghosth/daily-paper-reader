@@ -1,0 +1,549 @@
+Title: TideCache: Training-free KV Caching for Insertion-Deletion Editing in Diffusion Language Models
+
+URL Source: https://arxiv.org/pdf/2612.26137v1
+
+Published Time: Sun, 20 Dec 2026 16:35:35 GMT
+
+Number of Pages: 16
+
+Markdown Content:
+# TideCache: Training-free KV Caching for Insertion-Deletion Editing in Diffusion Language Models 
+
+# Dongjin Lee 1, Che Hyun Lee 1, Sungroh Yoon 1,2 ∗
+
+> 1
+
+Department of Electrical and Computer Engineering, Seoul National University 
+
+> 2
+
+Interdisciplinary Program in AI, Seoul National University {ldj9510, saga1214, sryoon}@snu.ac.kr 
+
+Abstract 
+
+Diffusion language models (DLMs) offer a competitive non-autoregressive approach to text generation, but their iterative denoising process is computationally expensive, prompting recent studies to accelerate inference by reusing key-value states across denoising steps. While standard KV caching works well for static sequences, it fails for a growing class of variable-length DLMs that dynamically insert and delete tokens during generation. We observe that because any mid-sequence edit shifts the absolute positions of previously cached tokens, the resulting invalidation of their rotary phase significantly disrupts downstream predictions and severely degrades accuracy. To address this limitation, we propose TideCache, the first training-free KV caching architecture specifically designed for insertion-deletion editing in variable-length DLMs. TideCache eliminates the two primary sources of cache staleness introduced by length modifications by ap-plying an exact position correction that re-rotates the phase of each cached token to its updated index, alongside a con-tent correction mechanism to refresh representations drifting from bidirectional context edits. Evaluated on two distinct regimes of variable-length generation, TideCache cuts gener-ation FLOPs by up to 8.5 × while staying within 1.2 points of full recomputation on code infilling, and reduces edit-phase FLOPs by 3.5–4.2 × at a cost of at most 1.1 points on iterative editing. 
+
+Code — https://github.com/mmjinn/TideCache 
+
+# 1 Introduction 
+
+Diffusion language models (DLMs) have emerged as a competitive non-autoregressive paradigm for text genera-tion (Austin et al. 2021a; Nie et al. 2025; Ye et al. 2025). By iteratively denoising the entire sequence under bidirec-tional attention, they decode many positions in parallel, but every step recomputes the whole sequence, and because no token is ever final, the append-only key-value (KV) cache of autoregressive decoding does not carry over. A growing body of work therefore rebuilds caching around a redundancy spe-cific to DLMs, namely that internal representations change 
+
+> ∗
+
+Corresponding author. Copyright © 2027, Association for the Advancement of Artifi-cial Intelligence (www.aaai.org). This work is published under the CC BY 4.0 license: https://creativecommons.org/licenses/by/4.0/. 
+
+Figure 1: Accuracy versus generation cost on multi-line code infilling, sweeping the initial mask length (point labels) as a generation budget. Shift-unaware reuse (orange, pink) col-lapses by up to 25 points while paying a near-baseline cost; our TideCache (green) matches the accuracy of full recom-putation at every budget at the lowest cost, and caching only the shift-free prefix (blue) is likewise safe but forfeits most of the savings. slowly between adjacent denoising steps, so most entries can be reused across steps and refreshed selectively (Ma et al. 2025; Liu et al. 2026; Wu et al. 2026a). These caches are effective, but every entry is bound to the position it was com-puted at, and reuse holds only because tokens never move. Standard DLMs also commit to a fixed-length canvas : the sequence being denoised can neither grow nor shrink, so an over-provisioned canvas wastes computation at every de-noising step while an under-provisioned one truncates the answer. To lift this rigidity, variable-length DLMs edit the sequence as they generate, inserting new tokens, deleting committed ones, and replacing others in place, so that the re-sponse converges to the length it needs (Wu et al. 2026b; Ren et al. 2026; Kim et al. 2026). These edits are precisely what position-bound caches cannot survive: the family runs with-out KV caching, every step recomputing the full sequence. Figure 1 makes this incompatibility concrete. On multi-line code infilling, with the initial length for the infill swept as a generation budget, two shift-unaware caching methods lose up to 25 points at every budget, and their cost barely drops below full recomputation because the corrupted logits trig-ger spurious edits that lengthen the generation itself. Tracing arXiv:2612.26137v1 [cs.CL] 16 Dec 2026 the collapse reveals its structural source: an insertion or dele-tion displaces every token downstream of the edit site, so a reused entry encodes a stale position, and under rotary posi-tion embedding (RoPE) and bidirectional attention, a single displaced entry corrupts the attention scores of every query, compounding with every subsequent edit. The only safe alter-native, caching the shift-free prefix alone, preserves accuracy at every budget but leaves the entire shift-prone region re-computed at every step. We propose TideCache (short for 
+
+Training-free KV caching for Insertion-Deletion Editing), which matches the accuracy of full recomputation through-out while spending 6.4–7.1× fewer FLOPs than the no-cache baseline and 1.8–1.9× fewer than prefix-only caching. This paper shows that this incompatibility is not funda-mental: KV caching can survive length change, exactly and without training. Our starting point is a decomposition of cache staleness into two components of different character: 
+
+displacement , the shift in position of a token that survives the edits, and content drift , the change in its representation in-duced by edits elsewhere. Displacement is purely positional, and RoPE stores position in a cached key only as a rotation by the token’s index, so it admits an exact, training-free cor-rection. Our displacement correction (DisCo) tracks where each surviving token came from with a survivor map and re-rotates its cached key by the token’s net displacement, reproducing the key a full recomputation would emit when-ever the token’s content is unchanged. Content drift admits no such closed form, but we find, measuring it on a live model, that it concentrates where the sequence changes, above a small persistent floor. Our drift correction (DriCo) turns this finding into a schedule: it recomputes a window anchored at every change and refreshes the full cache on a fixed period to bound the floor. DisCo and DriCo assemble into TideCache, which touches no weights and no architecture and retrofits any RoPE-based DLM whose sampler exposes its edits. Our contributions are as follows. 
+
+• We characterize KV caching under mid-sequence inser-tions and deletions, showing that position-bound reuse from fixed-length DLMs collapses accuracy and, when insertions dominate, can even run slower than no caching. 
+
+• We decompose cache staleness under variable-length gen-eration into two causes: the positional displacement of surviving tokens, and content drift, empirically local to the sites of change with a small persistent floor. 
+
+• We introduce TideCache, a training-free caching scheme that assembles one correction per cause: DisCo, which cancels displacement exactly in closed form, and DriCo, which spends recomputation where drift concentrates. 
+
+• Across two infilling benchmarks and four math and code QA tasks spanning both model families, TideCache pre-serves the accuracy of full recomputation while cutting FLOPs by up to 8.5× on infilling and 3.5–4.2× on the edit phase of iterative editing. 
+
+# 2 Related Work 
+
+Diffusion Language Models and Key-Value Caching. 
+
+DLMs parallelize text generation but require expensive full-sequence recomputation at each denoising step (Nie et al. 2025; Ye et al. 2025; Ma et al. 2025). While recent works accelerate fixed-length DLMs by selectively refreshing KV caches (Ma et al. 2025; Wu et al. 2026a; Liu et al. 2026; Cheong et al. 2026), sparsifying attention (Wang et al. 2026; Huang et al. 2026; Zuo et al. 2026), or modifying architec-tures (Arriola et al. 2025; Sahoo et al. 2026), most of them assume static token positions; cached entries may go stale in value, but never in position. Our work targets caching when edits move a token to a new position, invalidating its absolute coordinate. 
+
+Dynamic Length Adjustment. In parallel, variable-length DLMs relax the fixed canvas by inserting and deleting tokens mid-sequence (Kim et al. 2026; Wu et al. 2026b; Ren et al. 2026; Patel et al. 2025), and these edits shift the absolute positions of surviving downstream tokens. Such shifts are costly to ignore, as displacing even 1% of tokens degrades DLM outputs (Ye et al. 2026), and these models currently run without KV caching. While autoregressive serving sys-tems handle positional shifts via fill-in-the-middle prompt reordering (Bavarian et al. 2022; Guo et al. 2025) or by adapting the rotary phase of cached segments (Gim et al. 2024; Yang et al. 2025; Ma, Eitzinger, and Koestler 2026), such corrections operate under causal attention and are ap-plied once per request. In contrast, DLM edits occur inside 
+
+the sequence and repeatedly perturb the bidirectional context at every denoising step. TideCache bridges this gap, reusing the RoPE (Su et al. 2024) re-rotation identity under repeated bidirectional denoising and pairing it with drift correction. 
+
+# 3 Preliminaries 
+
+## 3.1 Masked Diffusion Language Models 
+
+Let V be a vocabulary and [mask] /∈ V a mask symbol. A masked DLM generates over T denoising steps, indexed by t. It maintains a sequence x(t) = ( x(t)1 , . . . , x (t) 
+
+> Lt
+
+) ∈ (V ∪ {[mask] })Lt , where Lt denotes the sequence length at step 
+
+t, initialized as the prompt followed by masks. One denoising step computes, in a single forward pass with full bidirectional attention, logits ℓ(t) = fθ(︁ x(t))︁ ∈ RLt×|V| , where fθ is the network with parameters θ, and commits tokens at a subset 
+
+St ⊆ Dt of the decision positions 
+
+Dt ={︁ j : x(t) 
+
+> j
+
+= [mask] }︁ , (1) selected by a confidence or entropy criterion; the remaining masks are left for later steps. Because attention is bidirec-tional, the representation of every position can change at every step, so each step recomputes the entire sequence; the 
+
+T full forward passes dominate inference cost. 
+
+## 3.2 Variable-length Generation 
+
+A variable-length DLM applies edit operations E between denoising steps: insertion ( ins zp), deletion ( del p), and option-ally replacement ( rep vp). Inserting a block z of |z| tokens at position p shifts all downstream indices ( j > p ) by +|z|.Conversely, deleting position p shifts downstream indices by 
+
+−1. Replacement alters token content without changing the length or any index. A full denoising step composes the stan-dard unmasking update with the edits the decoded content triggers, x(t+1) = ( Eet ◦ · · · ◦ E 1)(¯ x(t)), where et counts the step’s edits and ¯x(t) denotes x(t) after its commits. Tracking these index shifts across steps yields a survivor map (introduced in §4.1), which maps every current position back to the slot its token occupied at an earlier reference step, or records that the token did not exist there. This dis-placement is the core challenge for KV caching: because downstream tokens shift rightward upon insertion and left-ward upon deletion, their previously cached representations encode stale positions, violating the static-position assump-tion of fixed-length caching. Accordingly, we divide the se-quence into a shift-free region (e.g., the prompt, which is never displaced) and a shift-prone region. 
+
+## 3.3 Rotary Position Embeddings 
+
+RoPE (Su et al. 2024) injects position by rotating keys and queries. Writing d for the per-head feature dimension and 
+
+WK for the learned key projection, the encoded key of a token with layer input h at position m is 
+
+k(m, h ) = Rm WK h, Rm =
+
+> d/ 2
+
+⨁︂ 
+
+> u=1
+
+(︃ 
+
+cos mϑ u − sin mϑ u
+
+sin mϑ u cos mϑ u)︃ , (2) where Rm is a block-diagonal rotation over two-dimensional subspaces with frequencies ϑu, and the family {Rm} forms a one-parameter group: 
+
+RaRb = Ra+b, R−1 
+
+> a
+
+= R−a. (3) Attention scores consequently depend only on relative off-sets: for a query at position n and a key at position m,
+
+q(n, ·)⊤k(m, ·) = ( ·)⊤Rm−n (·), with q defined from the query projection WQ analogously to k. Values carry no po-sitional transform. 
+
+# 4 Method 
+
+## 4.1 Displacement Correction: Re-rotating Shifted Cache Entries 
+
+In the variable-length regime of §3, a token whose content is untouched may occupy a different absolute position at step 
+
+t than when its cache entry was written (Figure 2a); under RoPE the entry then encodes a stale position, and under bidirectional attention reusing it corrupts the attention scores of every query in the sequence. We show that this positional component of cache staleness admits an exact, closed-form, training-free correction, displacement correction (DisCo). 
+
+Snapshots and the Survivor Map. TideCache maintains its cache against a snapshot : at a refresh step s we run a full forward pass and store the post-RoPE key/value tensors 
+
+(˜ki, ˜vi)Ls 
+
+> i=1
+
+of every layer together with the snapshot sequence 
+
+x(s). Each subsequent step t, until the next refresh, maintains incrementally in O(L) a survivor map 
+
+σt : {1, . . . , L t} → { 1, . . . , L s} ∪ {⊥} ,
+
+where σt(j) = i means the token now at position j occupied position i in the snapshot, and ⊥ marks tokens created af-terwards. We call position j a survivor if σt(j)̸ = ⊥ and its content is unchanged, x(t) 
+
+> j
+
+= x(s)
+
+> σt(j)
+
+, and define its displace-ment 
+
+δj = j − σt(j) ∈ Z, (4) the net signed number of positions the token has moved since the snapshot, regardless of how the intervening edits were interleaved. 
+
+Exact Re-rotation. A cached key encodes the position it was written at (Eq. 2), so serving it unchanged makes every query perceive the token at a relative offset wrong by exactly 
+
+δj . Empirically, this is the dominant failure mode of cache reuse under length change. The group structure of Eq. (3) makes the fix exact: writing Rδ for the re-rotation operator 
+
+that applies the rotation matrix Rδ of Eq. (2) to a cached entry, 
+
+Rδ [˜k] = Rδ ˜k, TideCache serves survivor j the key ˆkj =
+
+Rδj[︁ ˜kσt(j)]︁ and the value ˆvj = ˜ vσt(j) without modification, since values carry no positional encoding (Figure 2b). 
+
+Proposition 1 (Exactness of displacement correction) . Let 
+
+j be a survivor at step t and let h(t) 
+
+> j
+
+be the layer input that a full recomputation would produce at position j. Then the freshly computed key decomposes as 
+
+k(︁ j, h (t)
+
+> j
+
+)︁ = Rδj[︁ ˜kσt(j)]︁ ⏞ ⏟⏟ ⏞
+
+> served by TideCache
+
++ Rj WK(︁ h(t) 
+
+> j
+
+− h(s)
+
+> σt(j)
+
+)︁ ⏞ ⏟⏟ ⏞ 
+
+> content drift (∆ C)
+
+.
+
+(5) 
+
+In particular, if the token’s layer input is unchanged ( h(t) 
+
+> j
+
+=
+
+h(s)
+
+> σt(j)
+
+), the re-rotated cache entry equals the recomputed key 
+
+exactly , in every layer and head. 
+
+Proposition 1 (proof in Appendix C) is the conceptual core of our method: re-rotation removes the positional term identically in every layer and head, and what remains is a pure content drift (∆C) in which position no longer appears, treated separately in §4.2. Queries need no correction, since every position that emits one is computed fresh at its true cur-rent position. The per-slot treatment table and half-precision details are in Appendix A. 
+
+## 4.2 Drift Correction: Recomputing around Edits 
+
+After DisCo, a reused entry can be stale for only one reason (Proposition 1): its content, that is, the token’s hidden repre-sentation, may have changed since the snapshot as edits al-tered the context around it. Drift correction (DriCo) removes this residual by recomputation, and the design question is where to spend it. As Figure 3 shows, the argmax disagree-ment of cached steps with full recomputation peaks at the edit site and decays within a few tokens (O1), leaving a small distance-independent far-field floor (O2); it also persists for the life of the snapshot rather than decaying with age (O3; Appendix D). In short, DriCo recomputes a window of w
+
+tokens around every edit, and backs it with a periodic full refresh for what no window can catch. 
+
+Edit-Anchored Recomputation. Let Et ⊆ { 1, . . . , L t}
+
+collect the edit anchors at step t, accumulated since the snap-shot in current coordinates: every non-survivor position and, when w> 0, both flanks of every deletion seam, positions jFigure 2: The two corrections of TideCache. (a) Variable-length DLMs edit the sequence between denoising steps, and an insertion displaces every token downstream of its site, so cached entries encode stale positions. (b) DisCo serves the next step from the cached snapshot: each surviving entry is re-rotated to its updated rotary phase, which restores its key exactly, while values are reused without correction; inserted tokens have no cached ancestor and are computed fresh. (c) DriCo additionally recomputes an edit-anchored window at full depth instead of serving it from the cache. 
+
+Figure 3: Argmax disagreement at decision positions against distance to the nearest edit, measured on ME-DLM along a reference GSM8K trajectory. Flips concentrate within a few tokens of an edit (O1); the window (shaded, w=4 ) covers this high-flip region, and the residual far-field floor (O2) is bounded by the refresh interval K.and j+1 with σt(j+1) > σ t(j) + 1 . No scoring or filter-ing is involved: a token that only shifted is not an anchor, as re-rotation already corrects its position. A replacement 
+
+displaces nothing, yet it perturbs its own and neighboring representations the most strongly of the three edit types (Ap-pendix D), so replaced positions anchor windows exactly as insertions and deletions do. Writing Nw(Et) for the w-dilation of this set, TideCache recomputes the active set 
+
+At = Nw(Et) ∪ Dt, (6) where Dt is the mask set of Eq. (1), and serves every re-maining position from the cache through re-rotation (§4.1); the same At is recomputed at every layer. The edit phase of ME-DLM has no masks, so there At = Nw(Et) and edit decisions outside it reuse the snapshot logits. This edit-anchored core is the variable-length-specific part of DriCo: non-survivors are recomputed unconditionally, since their cached entry is missing or describes different content, so at 
+
+w=0 Eq. (6) reduces to this mandatory set, and the dilation w
+
+optionally widens it over the local ripple of (O1) (Figure 2c). By (O3), a window opened by an edit stays open until the next snapshot; recomputation serves the current forward pass only and never repairs the snapshot entry (Appendix D). The win-dow is spatial and contiguous rather than similarity-based, so every reused entry lies at distance at least w from every edit, exactly the low-drift region that (O1) certifies as safe; scattered similarity-based selection breaks this invariant and spends a larger budget for no accuracy gain (§5.3). 
+
+Freshness Floor. Beyond the edit-anchored core, a peri-odic refresh bounds the drift that the window cannot capture. The far-field floor (O2) is distance-independent, so a full for-ward pass every K steps rebuilds the snapshot and returns all accumulated drift to zero. 
+
+## 4.3 The TideCache Algorithm 
+
+Which corrections a cache entry receives depends on the re-gion it sits in, as the margin labels of Figure 4 summarize. Within the shift-prone region, we call positions edit-free if edits can displace but never touch them, as in the infilling suf-fix, and edit-prone if edits originate there, as in the infilling gap and the editing response. TideCache reuses shift-free en-tries as-is, serves edit-free entries through re-rotation alone, and applies both corrections in edit-prone regions. In-place replacement, strictly a shift-free yet edit-prone case, is folded into the edit-prone class, where re-rotation by a zero offset reduces to a no-op. Each step then runs in one of two modes: every K-th step a full forward pass rebuilds the snapshot and resets the survivor map, and every other step recom-putes the active set At at full depth while DisCo serves all remaining positions from the snapshot through re-rotation. Figure 4 traces the resulting per-token treatment over one refresh interval, and Algorithm 1 in Appendix B lists the full per-step procedure with its cost accounting. TideCache assumes only that positions enter through a relative encoding with the group structure of Eq. (3) and that edits are observ-able in the sampling loop; it retrofits pretrained checkpoints without any training. 
+
+# 5 Experiments 
+
+## 5.1 Experimental Setup 
+
+Setup and Metrics. We evaluate TideCache on two variable-length regimes using a single NVIDIA A40 GPU. HumanEval-Infilling SantaCoder-FIM single-line multi-line Method Pass@1 TFLOPs Pass@1 TFLOPs EM TFLOPs no-cache 86.45 62.6 54.17 336.2 74.02 58.7 prefix-only 86.64 (+0.19) 16.3 (3.8 ×) 54.39 (+0.22) 99.3 (3.4 ×) 73.92 (-0.10) 14.7 (4.0 ×)full reuse 69.60 (-16.85) 12.5 (5.0 ×) 44.25 (-9.92) 77.4 (4.3 ×) 64.14 (-9.88) 13.0 (4.5 ×)TideCache 86.93 (+0.48) 7.5 (8.3 ×) 54.24 (+0.07) 52.6 (6.4 ×) 72.87 (-1.15) 6.9 (8.5 ×)
+
+Table 1: Infilling benchmark results with DreamOn-7B. Accuracy and generation FLOPs per problem for each caching method, with the change relative to no-cache in parentheses (accuracy as an absolute difference, FLOPs as a reduction factor). TideCache preserves the accuracy of full recomputation at the largest compute reduction, while shift-unaware full reuse collapses.                                    
+
+> GSM8K MATH-500 HumanEval MBPP Method Acc. TFLOPs †Acc. TFLOPs †Pass@1 TFLOPs †Pass@1 TFLOPs †
+> no-cache 75.6 242.0 46.0 277.5 40.2 319.4 42.3 268.1 prefix-only 75.4 (-0.2) 195.8 (1.2 ×)45.4 (-0.6) 227.6 (1.2 ×)40.9 (+0.7) 233.0 (1.4 ×)42.3 (0.0) 223.7 (1.2 ×)TideCache 74.5 (-1.1) 68.8 (3.5 ×)45.4 (-0.6) 67.2 (4.1 ×)39.6 (-0.6) 76.4 (4.2 ×)42.1 (-0.2) 73.6 (3.6 ×)
+
+Table 2: Editing benchmark results with ME-DLM. Accuracy and edit-diffusion FLOPs per problem, with the change relative to no-cache in parentheses (accuracy as an absolute difference, FLOPs as a reduction factor). †Edit-diffusion phase only: every method runs the mask-diffusion (draft) phase without caching, so the phase where the methods differ is reported. TideCache uses w=4 and K=16 .
+
+Figure 4: TideCache over one refresh interval. Each column is one generation step, and the margin labels give each re-gion’s class. An entry is re-rotated once, at the step an edit displaces it (hatched), after which the rotated entry is reused statically. Windows in the edit-prone response open at every edit and track their anchors as positions shift, and a full re-fresh at every K-th step rebuilds the snapshot and clears the accumulated windows. All reported results are single runs with deterministic de-coding. For infilling, we run DreamOn-7B (256 steps, max gap 128, initial gap 8 or 64) on HumanEval-Infilling (HE-Infill) (Bavarian et al. 2022) and SantaCoder-FIM (Allal et al. 2023). For editing, we evaluate ME-DLM (128 steps: 96 draft + 32 edit, initial mask 512) on GSM8K (Cobbe et al. 2021), MATH-500 (Hendrycks et al. 2021), HumanEval (Chen et al. 2021), and MBPP (Austin et al. 2021b). For fairness, ME-DLM’s draft phase is fully computed across all methods; caching applies exclusively to the edit phase (Appendix I caches the draft phase as well). All other hyperparame-ters default to official inference protocols (deviations in Appendix F). We measure efficiency primarily in analytic FLOPs per problem (inclusive of cache-maintenance over-heads), alongside latency and wall-clock throughput (token-s/second). 
+
+Caching Baselines. As no prior KV caching method tar-gets variable-length DLMs, we compare TideCache against four configurations: (1) No-cache : full recomputation at ev-ery step. (2) Prefix-only : lossless caching restricted to the shift-free prefix region. (3) Full reuse (Wu et al. 2026a): shift-unaware reuse of both prefix and suffix regions around the edit gap (infilling only). (4) dLLM-Cache (Liu et al. 2026): an adaptive top-ρ refresh policy for fixed-length DLMs, evaluated both as-is (shift-unaware) and combined with our displacement correction (DisCo). For TideCache, we use a periodic refresh K=16 , and an edit-anchored re-computation window w=0 for DreamOn or w=4 for ME-DLM. 
+
+## 5.2 Main Results 
+
+Performance and Efficiency. On all three infilling bench-marks (Table 1), TideCache matches the accuracy of full recomputation within 1.2 points while reducing generation FLOPs by 6.4–8.5×. Prefix-only caching is effectively loss-less, as expected for a cache confined to the shift-free region, but its savings saturate at 3.4–4.0× because the entire shift-prone region is recomputed at each step. Full reuse extends caching into the suffix and reaches budgets closer to ours, yet collapses accuracy by 9.9 to 16 .9 points; TideCache reuses strictly more of the sequence and still restores baseline accu-Figure 5: Edit operations and resulting diffusion steps as a function of the initial mask length on HumanEval-Infilling. Insertions stay nearly flat while deletions grow with the ini-tial length, and the number of diffusion steps (shaded row) follows the total edit load. TideCache preserves the no-cache trajectory, whereas shift-unaware full reuse inflates all three statistics, most severely in the insertion-dominant regime. racy at the lowest budget of all methods. The editing regime (Table 2) is harder for caching, since edits scatter across the whole sequence and every cached en-try is exposed to displacement. TideCache still reduces edit-diffusion FLOPs by 3.5–4.2× while staying within 1.1 points of no-cache on all four benchmarks. Prefix-only caching saves only 1.2–1.4× here, because the shift-free prompt is a small fraction of a sequence that is being edited everywhere else. 
+
+## 5.3 Analysis 
+
+Length-Change Behavior under Caching. Figure 5tracks per-problem insertions, deletions, and diffusion steps as the initial mask length grows from 4 to 64, an indirect knob on the edit regime since generation converges toward the length the target span requires. Insertions track that tar-get length while deletions grow steeply with the initialization, so short initializations probe the insertion-dominant regime and long ones the deletion-dominant regime, covering both directions of length change with a single benchmark. The bottom row shows that diffusion steps closely follow the to-tal edit load, so length changes, not fixed-length refinement, dominate the step budget. This coupling creates a thrash-ing risk specific to variable-length decoding: a spurious edit does not just waste one recomputation, because the model then issues further insertions and deletions to repair it, those repairs are computed from the same corrupted logits, and the self-feeding loop lengthens the generation itself. Full reuse realizes this risk, inflating all three statistics at every length, up to 2.2× more steps at initial mask length 4 on the                                                                       
+
+> init. len. Method Pass@1 TFLOPs TPS Latency 4no-cache 39.76 150.4 6.70 2468 full reuse 14.62 64.6 7.29 3676 TideCache 40.50 22.8 9.28 1840 8no-cache 42.99 172.5 6.49 2882 full reuse 20.77 59.6 7.21 3511 TideCache 44.08 25.4 9.75 1973 16 no-cache 46.79 215.8 6.14 3523 full reuse 28.70 60.8 8.05 3272 TideCache 46.76 32.0 9.27 2429 32 no-cache 50.97 279.6 5.48 4561 full reuse 39.17 64.6 8.92 3175 TideCache 50.82 39.3 9.05 2827 64 no-cache 54.17 336.2 5.13 5442 full reuse 44.25 77.4 9.08 3422 TideCache 54.24 52.6 8.87 3192
+
+Table 3: Initial-mask-length ablation on HumanEval-Infilling multi-line. Accuracy, per-problem FLOPs, throughput (TPS, tokens per second), and latency (ms per problem) for each caching method as the initial mask length moves from the insertion-dominant to the deletion-dominant regime (Fig-ure 5). multi-line split, whereas TideCache stays within noise of the no-cache trajectory everywhere. 
+
+Accuracy and Efficiency across Initial Mask Lengths. 
+
+Table 3 reports how these regimes translate into accuracy and cost. TideCache stays within 1.2 points of no-cache at every initial length on both splits (single-line in Appendix G) while reducing FLOPs by 6.4–8.3×, so the gains of Ta-ble 1 hold consistently across the entire insertion-to-deletion sweep. Full reuse collapses at every length, and its worst cells coincide with its worst trajectory inflation in Figure 5, dropping to 38 .5 against 86 .1 on the single-line split at initial mask length 4. The latency columns expose a second, purely mechanical cost of imprecise reuse. At initial mask length 4
+
+on the multi-line split, full reuse spends 2.3× fewer FLOPs than no-cache yet finishes 1.5× later, because the spurious edits it triggers inflate the step count faster than the per-step savings accumulate. Its throughput still looks healthy (7.29 vs. 6.70 TPS), since TPS also credits tokens that are produced quickly and later deleted, so under thrashing it should be read alongside latency. TideCache converts its FLOP savings into 
+
+1.3–1.7× end-to-end speedups, bounded below the FLOP ratio by the memory-bandwidth floor of single-sequence de-coding (longer packed sequences in Appendix J). 
+
+Comparison with Fixed-Length DLM Caching. We transplant dLLM-Cache (Liu et al. 2026), a representative adaptive-refresh policy for fixed-length DLMs, onto both models (Figure 6). The policy ranks positions by value-feature change and refreshes the top ρ per step, treating dis-placement and drift as a single undifferentiated error signal; its default is ρ=25 , the setting our baselines elsewhere use. At this default the transplant loses 25 .1 points on infilling and 
+
+32 .8 on editing, and the staged corrections recover the loss Figure 6: Sweeping the recomputation ratio ρ of the dLLM-Cache (Liu et al. 2026) transplant on both models, with and without our DisCo. The shaded path traces the staged cor-rections from the transplant’s default ρ=25 through DisCo to TideCache (star). Left: DreamOn on single-line HE-Infill. Right: ME-DLM on MATH-500. At ρ=100 both variants reproduce the no-cache baseline (open circle). (shaded path): adding DisCo returns 15 .5 and 30 .4 points at a lower cost, and the drift stack of TideCache closes the remaining gap to within 0.6 points at a still smaller budget. A quarter of the positions may simply be too few, so we also sweep ρ upward. On infilling a larger budget partially helps, with DisCo lifting the entire trade-off curve, yet every op-erating point remains dominated by TideCache. On editing the two variants separate: without DisCo accuracy stays be-tween 13 .2 and 30 .4 at every ρ < 100 , whereas with DisCo it stays within 2.4 points of no-cache at every ρ, and Tide-Cache is at least as accurate as each of these points at a lower cost than the cheapest ( 67 .2 against 84 .7 TFLOPs). Without DisCo, entries reused at stale positions trigger spurious edits that lengthen the generation, until partial refresh at ρ=75 
+
+costs 1.2× more than full recomputation. Displacement cor-rection is thus the prerequisite for reuse under length edits, and once it is in place, anchoring recomputation at the ed-its converts reuse into larger savings than feature-similarity selection. A second alternative, avoiding shifts altogether by freezing positions and assigning fractional indices to inser-tions, collapses in both edit regimes as well (Appendix E): displacement is better corrected than avoided. 
+
+Design Choice. Table 4 varies the DriCo window w and the refresh period K. On DreamOn neither changes accuracy, which stays within 0.7 points of no-cache at every setting, so the cheapest window, w=0 , is the design choice: decisions live at mask tokens that are recomputed every step and un-masking commits monotonically, so there is nothing left for a wider window or a more frequent refresh to fix; SantaCoder-FIM repeats this pattern (Appendix H). On ME-DLM w=0 
+
+already cuts edit FLOPs by 9.3× but leaves a 2.4-point gap to no-cache on GSM8K, so drift beyond the mandatory recom-putations does matter: every nonzero window recovers 1.3
+
+to 2.0 points of that gap, at a cost that grows with the width. The refresh period matters on ME-DLM as well. A position changed since the last snapshot is recomputed at every step until the next refresh, so the recomputed set grows between refreshes: K=32 is both less accurate and more expensive than K=16 , and K=8 matches no-cache while costing less                                            
+
+> HE-Infill (single-line) GSM8K DriCo setting Pass@1 TFLOPs Acc. TFLOPs †
+> No-cache 86.45 62.6 75.6 242.0
+> Recompute window w(at K=16 )
+> w=0 86.93 7.5 73.2 25.9
+> w=2 86.45 8.5 74.8 53.2
+> w=4 86.16 9.4 74.5 68.8
+> w=8 86.74 10.7 75.2 88.8
+> Refresh period K(at the model’s w)
+> K=8 86.74 10.5 75.8 61.6
+> K=16 86.93 7.5 74.5 68.8
+> K=32 87.12 6.9 73.6 97.9
+
+Table 4: Sensitivity of DriCo to the recompute window w
+
+and the refresh period K, with DisCo always applied. The main results use w=0 for DreamOn and w=4 for ME-DLM, with K=16 for both. †Edit-diffusion FLOPs. than K=16 , which makes the K=16 shared by both models in the main results a conservative setting for ME-DLM. As a rule of thumb, the necessary width tracks how widely the sampler re-decides, and the refresh period matters only where edits are dense. Appendix H extends the window sweep to all four ME-DLM benchmarks, where w=4 improves on w=0 
+
+by 1.1–1.6 points on each, and also evaluates an optional top-layer decision refresh, which changes accuracy by at most 1.3
+
+points in either direction at a higher cost. 
+
+# 6 Conclusion 
+
+We presented TideCache, a training-free KV cache for variable-length diffusion language models. It combines DisCo, which exactly re-rotates cached keys to correct posi-tional displacement, and DriCo, an edit-anchored recompu-tation schedule that bounds content drift. Across two open-weight variable-length models, TideCache preserves the ac-curacy of full recomputation within 1.2 points on infilling while cutting generation FLOPs by up to 8.5×, and re-duces edit-phase FLOPs by 3.5–4.2× at a cost of at most 
+
+1.1 points on iterative editing. Our analyses explain why the corrections must take this form: shift-unaware reuse col-lapses accuracy and inflates the edit trajectory itself, and an adaptive-refresh policy transplanted from fixed-length DLMs fails at every recomputation budget without displace-ment correction, and with it still needs more computation than edit-anchored recomputation for no higher accuracy. The strength of drift correction is moreover tunable: the window width adapts it to how widely a model’s sampler re-decides its edits, a concrete design rule for caching future variable-length DLMs. The main limitation is that single-sequence decoding is memory-bandwidth-bound, so the re-alized 1.3–1.7× wall-clock speedup trails the FLOP reduc-tion; batched or compute-bound serving, kernel-level fusion of the re-rotation, and extending the corrections to other rel-ative position encodings are natural next steps. Acknowledgments 
+
+This work was supported by the BK21 FOUR program of the Education and Research Program for Future ICT Pi-oneers, Seoul National University in 2026; the National Research Foundation of Korea (NRF) grant funded by the Korea government (MSIT) (Nos. 2022R1A3B1077720 and 2022R1A5A7083908); and the Institute of Information & Communications Technology Planning & Evaluation (IITP) grant funded by the Korea government (MSIT) (No. RS-2021-II211343, Artificial Intelligence Graduate School Pro-gram, Seoul National University). This work was also sup-ported by Mobile eXperience (MX) Business, Samsung Elec-tronics Co., Ltd. 
+
+# References 
+
+Allal, L. B.; Li, R.; Kocetkov, D.; Mou, C.; Akiki, C.; Fer-randis, C. M.; Muennighoff, N.; Mishra, M.; Gu, A.; Dey, M.; et al. 2023. SantaCoder: don’t reach for the stars! arXiv preprint arXiv:2301.03988 .Arriola, M.; Gokaslan, A.; Chiu, J.; Yang, Z.; Qi, Z.; Han, J.; Sahoo, S.; and Kuleshov, V. 2025. Block Diffusion: In-terpolating Between Autoregressive and Diffusion Language Models. In International Conference on Learning Represen-tations , volume 2025, 50726–50753. Austin, J.; Johnson, D. D.; Ho, J.; Tarlow, D.; and van den Berg, R. 2021a. Structured Denoising Diffusion Models in Discrete State-Spaces. In Advances in Neural Information Processing Systems , volume 34, 17981–17993. Curran As-sociates, Inc. Austin, J.; Odena, A.; Nye, M.; Bosma, M.; Michalewski, H.; Dohan, D.; Jiang, E.; Cai, C.; Terry, M.; Le, Q.; et al. 2021b. Program synthesis with large language models. arXiv preprint arXiv:2108.07732 .Bavarian, M.; Jun, H.; Tezak, N.; Schulman, J.; McLeavey, C.; Tworek, J.; and Chen, M. 2022. Efficient Training of Language Models to Fill in the Middle. arXiv:2207.14255. Chen, M.; Tworek, J.; Jun, H.; Yuan, Q.; Pinto, H. P. D. O.; Kaplan, J.; Edwards, H.; Burda, Y.; Joseph, N.; Brockman, G.; et al. 2021. Evaluating large language models trained on code. arXiv preprint arXiv:2107.03374 .Cheong, M.; Son, D.; Lim, W.; and Yoo, S. 2026. Entropy-Cache: Decoded Token Entropy Guided KV Caching for Dif-fusion Language Models. arXiv preprint arXiv:2603.18489 .Cobbe, K.; Kosaraju, V.; Bavarian, M.; Chen, M.; Jun, H.; Kaiser, L.; Plappert, M.; Tworek, J.; Hilton, J.; Nakano, R.; et al. 2021. Training verifiers to solve math word problems. 
+
+arXiv preprint arXiv:2110.14168 .Gim, I.; Chen, G.; Lee, S.-s.; Sarda, N.; Khandelwal, A.; and Zhong, L. 2024. Prompt Cache: Modular Attention Reuse for Low-Latency Inference. In Proceedings of Machine Learn-ing and Systems , volume 6, 325–338. Guo, T.; Dong, H.; Leng, Y.; Liu, F.; Lin, C.; Xiao, N.; and Zhang, X. 2025. EFIM: Efficient Serving of LLMs for Infilling Tasks with Improved KV Cache Reuse. In Euro-Par 2025: Parallel Processing: 31st European Conference on Parallel and Distributed Processing, Dresden, Germany, August 25–29, 2025, Proceedings, Part II , 335–348. Berlin, Heidelberg: Springer-Verlag. ISBN 978-3-031-99856-0. Hendrycks, D.; Burns, C.; Kadavath, S.; Arora, A.; Basart, S.; Tang, E.; Song, D.; and Steinhardt, J. 2021. Measuring mathematical problem solving with the MATH dataset. arXiv preprint arXiv:2103.03874 .Huang, J.; Zhang, Y.; Yang, Y.; Huang, B.; and Zhang, L. 2026. Mask Tokens as Prophet: Fine-Grained Cache Eviction for Efficient dLLM Inference. In Findings of the Association for Computational Linguistics: ACL 2026 , 3456–3479. San Diego, California, United States: Association for Computa-tional Linguistics. ISBN 979-8-89176-395-1. Kim, J.; Kit, L.; Domingo i Enrich, C.; Du, Y.; Kakade, S.; Ngotiaoco, T.; Chen, S.; and Albergo, M. 2026. Any-Order Flexible Length Masked Diffusion. In International Con-ference on Learning Representations , volume 2026, 40151– 40183. Liu, Z.; Yang, Y.; Zhang, Y.; Chen, J.; Zou, C.; Wei, Q.; Wang, S.; Zhu, Y.; and Zhang, L. 2026. dLLM-Cache: Ac-celerating Diffusion Large Language Models with Adaptive Caching. In Forty-third International Conference on Ma-chine Learning .Ma, B.; Eitzinger, J.; and Koestler, H. 2026. Leyline: KV Cache Directives for Agentic Inference. arXiv:2606.01065. Ma, X.; Yu, R.; Fang, G.; and Wang, X. 2025. dKV-Cache: The Cache for Diffusion Language Models. In Advances in Neural Information Processing Systems , volume 38, 149009– 149033. Curran Associates, Inc. Nie, S.; Zhu, F.; You, Z.; Zhang, X.; Ou, J.; Hu, J.; Zhou, J.; Lin, Y.; Wen, J.-R.; and LI, C. 2025. Large Language Diffu-sion Models. In Advances in Neural Information Processing Systems , volume 38, 50608–50646. Curran Associates, Inc. Patel, D.; Sahoo, A.; Amballa, A.; Naseem, T.; Rudner, T. G. J.; and McCallum, A. 2025. Insertion Language Mod-els: Sequence Generation with Arbitrary-Position Insertions. arXiv:2505.05755. Ren, H.; Zhan, M.; Lu, Z.; Wang, K.; Yang, Y.; Hou, H.; Pan, J.; and Li, H. 2026. Edit-Based Refinement for Parallel Masked Diffusion Language Models. In Forty-third Interna-tional Conference on Machine Learning .Sahoo, S. S.; Yang, Z.; Akhauri, Y.; Liu, J.; Singh, D.; Cheng, Z.; Liu, Z.; Xing, E. P.; Thickstun, J.; and Vahdat, A. 2026. Esoteric Language Models: A Family of Any-Order Dif-fusion LLMs. In Forty-third International Conference on Machine Learning .Su, J.; Ahmed, M.; Lu, Y.; Pan, S.; Bo, W.; and Liu, Y. 2024. RoFormer: Enhanced transformer with Rotary Position Embedding. Neurocomput. , 568(C). Wang, Z.; Fang, G.; Ma, X.; Yang, X.; and Wang, X. 2026. SparseD: Sparse Attention for Diffusion Language Models. In International Conference on Learning Representations ,volume 2026, 99320–99337. Wu, C.; Zhang, H.; Xue, S.; Liu, Z.; Diao, S.; Zhu, L.; Luo, P.; Han, S.; and Xie, E. 2026a. Fast-dLLM: Training-free Acceleration of Diffusion LLM by Enabling KV Cache and Parallel Decoding. In International Conference on Learning Representations , volume 2026, 57027–57051. Wu, Z.; Zheng, L.; Xie, Z.; Ye, J.; Gao, J.; Gong, S.; Feng, Y.; Li, Z.; Bi, W.; Zhou, G.; and Kong, L. 2026b. Drea-mOn: Diffusion Language Models For Code Infilling Beyond Fixed-size Canvas. arXiv:2602.01326. Yang, J.; Hou, B.; Wei, W.; Bao, Y.; and Chang, S. 2025. KVLink: Accelerating Large Language Models via Efficient KV Cache Reuse. In Advances in Neural Information Pro-cessing Systems , volume 38, 133797–133824. Curran Asso-ciates, Inc. Ye, J.; Xie, Z.; Zheng, L.; Gao, J.; Wu, Z.; Jiang, X.; Li, Z.; and Kong, L. 2025. Dream 7B: Diffusion Large Language Models. arXiv:2508.15487. Ye, M.; Kudo, K.; Takahashi, R.; and Suzuki, J. 2026. Re-considering Positional Supervision in Masked Diffusion Lan-guage Model Training. arXiv:2601.22947. Zuo, F.; Ke, Z.; Liu, Y.; Lou, W.; Wang, C.; and Zhou, X. 2026. Window-Diffusion: Accelerating Diffusion Lan-guage Model Inference with Windowed Token Pruning and Caching. arXiv:2601.20332. Token at step t Entry Key served Value served survivor, δj = 0 kept ˜kσ(j) ˜vσ(j)               
+
+> survivor, δj̸= 0 kept Rδj[˜kσ(j)]˜vσ(j)
+> replaced in place invalidated recomputed recomputed inserted after snapshot none recomputed recomputed deleted after snapshot discarded ——
+
+Table 5: Displacement-correction treatment of cache entries under an arbitrary edit trajectory. Active tokens are recom-puted each step. Survivors are served through re-rotation. 
+
+# A Implementation Details 
+
+RoPE Re-rotation and Numerical Robustness. To en-sure numerical stability in half precision, we always rotate the snapshot entry by the total displacement δj of Eq. (4), rather than incrementally rotating a working copy at each step. Rotations therefore never compound, and every served key is a single rotation away from the stored tensor regardless of how many edits have occurred. We cache in the model’s native post-RoPE layout and correct at read time, enabling direct integration with any RoPE-based checkpoint without retraining, architectural change, or extra memory. An equiv-alent alternative that stores pre-RoPE keys and applies RoPE at the current position on read produces identical results by Eq. (3), and the choice between the two is an engineer-ing preference. Re-rotation itself is implemented with the standard (cos , sin , rotate_half ) decomposition as an el-ementwise fused multiply-add. 
+
+State Tracking and Active Set Computation. The sur-vivor map is maintained incrementally in O(L) per step. An insertion at position p splices ⊥ entries into σ at p and leaves all other images unchanged, a deletion removes the corre-sponding entry, and a replacement leaves σ intact. Similarly, the active set of Eq. (6) is computed in O(Lt) per step as a boolean mask followed by a one-dimensional max-pooling of radius w.
+
+Architectural Adaptations. In models whose output head is shifted by one, the logits consumed for position j are produced at position j−1, and the decision set Dt is taken to include those predecessors. Finally, Table 5 summarizes what every cache slot receives at a cached step. 
+
+# B The Per-Step Algorithm and Its Cost 
+
+Compute Cost. A refresh step costs one full forward pass, amortized over K steps. For a cached step, TideCache runs projections and feed-forward blocks only for the |At| ac-tive tokens and reduces attention complexity from O(L2 
+
+> t
+
+) to 
+
+O(|At| · Lt), yielding a theoretical compute reduction fac-tor of roughly Lt/|At|. Displacement correction adds one elementwise rotation over the reused keys, requiring O(Ltd)
+
+operations per layer. This is the same order as applying RoPE itself and is negligible compared to the dense projections it bypasses. Maintaining σ, Et, and At incurs only O(Lt) of CPU-bound index arithmetic. Ultimately, the active fraction 
+
+|At|/L t scales with the model’s intrinsic edit rate and the Algorithm 1: One generation step of TideCache 
+
+Require: sequence x, snapshot (˜k, ˜v, x (s)), survivor map σ,window w, refresh interval K 
+
+> 1:
+
+if no snapshot exists or K steps have elapsed since it 
+
+then  
+
+> 2:
+
+full forward on x; snapshot post-RoPE (˜k, ˜v) of every layer; x(s) ← x; σ ← id  
+
+> 3:
+
+else  
+
+> 4:
+
+E ← non-survivors ( ∪ deletion seams if w> 0) ▷
+
+from σ and x vs. x(s) 
+
+> 5:
+
+A ← N w(E) ∪ Dt ▷ Eq. (6)  
+
+> 6:
+
+serve each j / ∈ A as (︁ Rδj [˜kσ(j)], ˜vσ(j))︁ ▷ Prop. 1  
+
+> 7:
+
+forward with queries only at A 
+
+> 8:
+
+optional: recompute top block + heads at full width ▷
+
+decision refresh (Appendix H)  
+
+> 9:
+
+read logits at the decision positions (fresh in A, snap-shot elsewhere)  
+
+> 10:
+
+end if  
+
+> 11:
+
+x ← sampler update (unmask, insert, delete, replace)  
+
+> 12:
+
+splice σ under the applied edits                  
+
+> Model Method carry-over (MB) peak (GB) DreamOn no-cache —15.53 prefix-only 615.54 ( +0 .02 )TideCache 915.54 ( +0 .01 )ME-DLM no-cache —17.72 prefix-only 48 18.27 ( +0 .55 )TideCache 519 18.66 ( +0 .95 )
+
+Table 6: Memory at batch size one. Carry-over is the state one step hands to the next and is fixed by the method. Peak is the allocated maximum, which also holds the transient activations of whatever the step recomputes, with the increase over no caching in parentheses. DreamOn is measured on the first 100 problems of HumanEval-Infill single-line at an initial mask length of 8. ME-DLM is measured on the first 200 GSM8K problems over the edit-diffusion phase, the phase in which the methods differ; its carry-over is the mean over problems and, for TideCache, includes 255 MB of snapshot logits, while for prefix-only it counts the prompt key/values that the method reads. Model weights account for 
+
+15 .3 and 17 .1 GB of each peak. dilation window w. The optional top-layer refresh of Ap-pendix H, when enabled, adds exactly one transformer block and the output projections at full width. The window size and the refresh period are thus the two primary dials trad-ing generation fidelity for compute efficiency, and measured end-to-end reductions and wall-clock speedups are reported in §5 and Appendix J. 
+
+Memory Overhead. Memory consumption is character-ized by two distinct metrics, the carry-over state maintained across steps and the transient peak allocation during execu-tion. The carry-over state consists of the snapshot key/value tensors (identical to what an autoregressive model holds for the same context) plus 16 bytes per token for the survivor map and snapshot sequence. Its size is strictly governed by the attention layout at 2 Llayers nkv dhead entries per token, meaning models that share key/value heads carry significantly less state. DreamOn uses grouped-query attention (GQA), where 
+
+28 query heads share 4 key/value heads, costing 56 KiB per token. ME-DLM uses multi-head attention (MHA), where each of its 32 query heads owns a key/value head, costing 
+
+512 KiB per token, which is nine times as much. On ME-DLM, whose edit sampler reads a decision at every position, the snapshot additionally stores the logits of the two output heads, which a cached step reads at the positions it does not recompute, at another 494 KiB per token. By contrast, prefix-only caching keeps the prompt alone, carrying less than TideCache by the share of the sequence that the model generates. Table 6 reports both quantities on the harnesses that produced Tables 1 and 2. The carry-over of TideCache amounts to 0.06% and 3.0% of the respective model weights. About half of the ME-DLM figure is the snapshot logits; the greedy sampler reads only their argmax, so storing the two decisions per token instead would remove this half, and we report the implementation as evaluated. The peak increase over no caching follows the state a method holds. On DreamOn it stays within 0.02 GB for both caching methods and, per problem, averages 7 MB for prefix-only and 9 MB for TideCache, about the size of the carry-over itself. On ME-DLM it is larger, in line with the larger per-token state: 0.55 GB for prefix-only against 0.95 GB for TideCache, although TideCache recomputes a smaller share of the sequence per step ( 0.29 against 0.82 ). Per problem it averages 0.73 GB for TideCache, which holds 0.52 GB. The prefix-only figure is an upper bound, as our implementation keeps the key/values of the whole sequence ( 0.26 GB on average, for a mean increase of 0.42 GB) although the method reads only those of the prompt. 
+
+# C Proof of Proposition 1 
+
+The proposition concerns a single survivor at a single layer and head, and it assumes nothing about the model beyond the group property of Eq. (3). Fix a cached step t and a survivor 
+
+j, write i = σt(j) for its snapshot index and δj = j − i for its displacement, and let h(t) 
+
+> j
+
+denote the layer input that a full recomputation would produce at position j. The entry stored at the refresh step s is ˜ki = RiWK h(s) 
+
+> i
+
+by Eq. (2). 
+
+Proof. Adding and subtracting the snapshot layer input and using linearity, 
+
+k(︁ j, h (t)
+
+> j
+
+)︁ = Rj WK h(t)
+
+> j
+
+= Rj WK h(s) 
+
+> i
+
++ Rj WK(︁ h(t) 
+
+> j
+
+− h(s)
+
+> i
+
+)︁ .
+
+Since j = i + δj , the group property of Eq. (3) factors the rotation as Rj = Rδj Ri, so the first term is 
+
+Rδj RiWK h(s) 
+
+> i
+
+= Rδj
+
+˜ki = Rδj[︁ ˜ki]︁ ,
+
+which is precisely what TideCache serves, and the second term is the content drift of Eq. (5). Repeating the argument 
+
+Figure 7: Key-space anatomy of content drift. (a) Relative key deviation of the re-rotated cache entry against a full recomputation, grouped by signed distance to the nearest edit and per edit type. Drift peaks at the edit site and decays within a few tokens toward the far-field floor. (b) The same deviation plotted against the steps elapsed since the snapshot. Drift does not settle with age, confirming that corrections cannot be expired. with WV in place of WK and R ≡ I, values carrying no positional transform, gives v(︁ h(t)
+
+> j
+
+)︁ = ˜ vi + WV(︁ h(t) 
+
+> j
+
+− h(s)
+
+> i
+
+)︁ ,so a reused value is correct under the same condition and needs no rotation. 
+
+# D The Anatomy of Content Drift 
+
+We evaluate a reference trajectory of the editing model to quantify content drift. At every cached step, we compare the re-rotated cache entry of each survivor against the entry that a full recomputation would produce. We also compare the resulting logits at the decision positions. Each quantity is recorded against the signed distance to the nearest edit, producing 125 k cached-token records. Figure 7 reports the key-space measurements that complement the decision-level view of Figure 3. Three primary properties emerge from this analysis. 
+
+(O1) Locality. Drift is heavily concentrated around edit sites. Key deviation peaks at the edit itself and decays mono-tonically with distance. The induced argmax disagree-Figure 8: Fractional positions as an alternative to re-rotation. (a, c) TideCache maintains the integer grid. Edits renum-ber positions, and DisCo re-rotates cached keys to match. Fractional positioning instead freezes every position, assign-ing midpoints to insertions and leaving holes at deletions. (b, d) Accuracy in the insertion-heavy (multi-line, initial mask length 4) and deletion-heavy (single-line, initial mask length 64 ) regimes. Frozen fractional positions degrade per-formance in both scenarios. ment falls from roughly 19% for tokens adjacent to an edit to below 1% within a few tokens. The peak is high-est for in-place replacements, which displace nothing yet perturb their own and neighboring representations more than insertions or deletions do. 
+
+(O2) A far-field floor. Beyond the local ripple, a small baseline drift persists at all distances. This affects a few percent of decisions and represents a global component that no distance-based rule can eliminate. 
+
+(O3) Persistence. Drift does not decay with the number of steps elapsed since the edit. For in-place replacements, it even grows slowly. Therefore, corrections cannot be expired based on age. Persistence (O3) puts a design choice under pressure. Since no window can be closed on the evidence of age, the set of edits a window is anchored on only accumulates until the next snapshot, and with it the recomputed region. Writing freshly computed entries back into the cache is the obvious escape, as it would let a window close once its edit has been absorbed. Although this is theoretically possible, it mixes reference frames across steps and requires per-entry displacement bookkeeping. Furthermore, by (O1) the entries most worth writing back are those beside an edit, and those are precisely the ones that would become stale again within a single step. We therefore keep the cache anchored to a single snapshot, with recomputation serving the current forward pass only, and leave the accumulated region to be cleared by the periodic refresh that (O2) already requires. 
+
+# E Handling Shifts with Fractional Positions 
+
+An appealing alternative to correcting displacement is pre-venting it entirely. If positions remain fixed, cached entries do not suffer from positional staleness. We evaluate this ap-proach using fractional positions, which freeze every token’s position for the entire generation. An insertion between two neighbors receives their midpoint (e.g., 3.5 between posi-tions 3 and 4). A deletion simply vacates its slot, leaving a gap in the grid (Figure 8a,c). While this scheme is training-free like TideCache, it introduces non-integer phases and non-uniform grids to RoPE, creating a structural divergence from the discrete integer positions observed during training. This distribution shift degrades accuracy across both eval-uated regimes (Figure 8b,d). The insertion-heavy regime ex-periences the most severe drop, falling from 39 .8 to 4.8. Re-peated insertions into the same gap continuously subdivide the midpoints. This reduces the interval between positions until neighboring tokens become rotationally indistinguish-able. The deletion-heavy regime also degrades significantly, dropping from 87 .8 to 53 .0, because accumulated holes cre-ate a sparse grid that deviates from the training distribution. This accuracy degradation subsequently negates any com-putational benefits. Poor draft quality triggers the thrashing dynamics discussed in earlier sections. Consequently, frac-tional caching consumes 269 .5 TFLOPs per problem in the insertion-heavy regime. This exceeds the cost of no-cache recomputation ( 150 .4 TFLOPs) and is 11 .8× higher than TideCache ( 22 .8 TFLOPs). In the deletion-heavy regime, it remains 3.7× more expensive than TideCache. Therefore, displacement is better corrected than avoided. Maintaining the integer grid and re-rotating cached keys preserves the po-sitional distribution of the model and the efficient trajectory required for caching. 
+
+# F Deviations from the Official Implementations 
+
+The official SantaCoder-FIM protocol compares only the first generated line against a single-line ground truth. This ap-proach fails to detect unbounded generations that a variable-length model may produce beyond the target line. We there-fore adopt a stricter evaluation protocol. Our protocol re-quires all generated lines to match the ground truth. This ensures that length-control failures negatively impact the fi-nal metric rather than being silently truncated. For DreamOn, we decode with temperature 0 on both benchmarks, whereas the official evaluation scripts use 0.2.Greedy decoding makes every run deterministic, so differ-ences between caching methods cannot come from sampling noise. For the dLLM-Cache baseline, we map cached entries using direct absolute indexing. An entry at index j in the previous step maps directly to index j in the current step. Additionally, we cache only the Key and Value states. We omit the attention and feed-forward output caches present in their original implementation. This aligns the memory footprint and operational scope with TideCache to ensure a fair comparison. init. len. Method Pass@1 TFLOPs TPS Latency 4 no-cache 86.06 51.9 8.05 898 full reuse 38.53 22.6 7.03 1826 TideCache 87.42 6.6 10.92 678 8 no-cache 86.45 62.6 7.12 1115 full reuse 69.60 12.5 8.14 1115 TideCache 86.93 7.5 11.57 705 16 no-cache 87.90 82.0 6.15 1429 full reuse 64.86 14.8 7.62 1292 TideCache 86.74 9.9 8.68 1044 32 no-cache 87.90 101.1 5.37 1702 full reuse 66.80 20.6 6.56 1586 TideCache 88.29 13.5 7.09 1321 64 no-cache 87.80 112.8 4.72 1942 full reuse 62.05 23.6 6.60 1669 TideCache 87.61 16.9 6.55 1414 
+
+Table 7: Initial-mask-length ablation on HumanEval-Infilling single-line. 
+
+# G Single-Line Initial-Mask-Length Ablation 
+
+Table 7 repeats the sweep of Table 3 on the single-line split of HumanEval-Infilling. This split presents a simpler task, with all methods scoring in the 80% range rather than the 40% to 50% range of the multi-line split, yet the ordering is unchanged, which makes it a useful control. TideCache maintains accuracy within 1.4 points of the no-cache baseline at every initial length and exceeds it at three of the five, while reducing FLOPs by 6.7× to 8.3× and latency by 1.3× to 
+
+1.6×. Full reuse instead behaves differently here than in the multi-line evaluation, where its accuracy scaled positively with the initial mask length. It degrades most severely at the shortest canvas, plateaus in the 60% range, and never recovers to the no-cache baseline. Its thrashing is correspondingly more pronounced than the multi-line case described in §5.3. At an initial mask length of 4, full reuse consumes 2.3×
+
+fewer FLOPs than no-cache but incurs 2.0× higher latency per problem. 
+
+# H Full DriCo Configuration Sweeps 
+
+Table 8 extends the window sweep of Table 4 to all four ME-DLM benchmarks and to both DreamOn benchmarks. It also covers an optional top-layer decision refresh (tr), which is not part of TideCache as evaluated in the main text. When the sampler re-decides its edits at every position, decisions far from any edit are read from snapshot logits, and the refresh instead recomputes the top transformer block and the output heads at full width at every cached step. To do so, a refresh step also stores the input of the last block (one vector per token), and a cached step feeds the stored input at positions outside At and the fresh one inside At before running the last block over the whole sequence. On ME-DLM the minimal stack ( w=0 ) already cuts edit-diffusion FLOPs by 9.3–10 .1× and stays within 2.4 points of no-cache on every benchmark. Widening the window to w=4 improves accuracy on all four (GSM8K 73 .2 → 74 .5, MATH-500 
+
+43 .8 → 45 .4, HumanEval 38 .4 → 39 .6, MBPP 41 .0 →
+
+42 .1) and brings every benchmark within 1.1 points of no-cache, still at a 3.5–4.2× reduction. The top-layer refresh at 
+
+w=0 costs about as much as the window ( 61 .1–78 .1 against 
+
+67 .2–76 .4 TFLOPs) without being more accurate on any benchmark, and on top of the window it moves accuracy by at most 1.3 points in either direction at 1.5–1.6× the edit FLOPs. The operating point of the main tables is therefore 
+
+w=4 without the refresh. On DreamOn the same sweep is flat on both benchmarks, staying within a 0.9 EM range on SantaCoder-FIM and within 0.5 points on HE-Infill across all four configurations, while cost roughly doubles with the full stack. 
+
+# I Caching the Mask-Diffusion Phase as Well 
+
+In Table 2, every method runs the mask-diffusion (draft) phase at full recomputation, so the reported FLOPs isolate the edit-diffusion phase, where the methods differ. The draft phase is itself fixed-length mask diffusion and can be cached with any fixed-position policy. In this section both prefix-only and TideCache run it with a generic fixed-position cache refreshed every sixth step, and we report the total FLOPs of both phases. Table 9 reports the outcome. Caching the draft cuts its cost by 1.9–2.1× for both methods, which lifts the total re-duction of TideCache from 1.2× with edit-phase caching alone to 2.1–2.3×, against 1.7–1.9× for prefix-only. Tide-Cache stays within 1.2 points of no-cache on three of the four benchmarks. The exception is MATH-500, where both cached methods lose accuracy ( −4.2 points for prefix-only and −6.2 for TideCache): the cached draft is itself less ac-curate before any edit ( 35 .8 against 40 .0), and the edit phase does not make up for the weaker draft. Edit-diffusion FLOPs stay within 2% of Table 2, so the edit-phase comparison of the main text does not depend on how the draft is produced. Since the draft cache is a generic fixed-length component and the loss on MATH-500 originates there, the main table reports the edit phase on an uncached draft. 
+
+# J Multi-Gap Sequence Packing 
+
+Varying the initial mask length is an ineffective method for controlling the final generation length. A variable-length model autonomously shrinks an over-provisioned canvas to match the required answer length. Consequently, a larger initial mask results in increased deletion steps rather than se-quence elongation. To evaluate longer sequences under pre-cise quantitative control, we pack n infilling problems into a single sequence containing n gaps. These gaps are denoised jointly. This packing strategy creates the extensive displace-ment regime at a scale the single-gap benchmarks cannot reach. An edit inside one gap displaces all subsequent tokens. Entire prompts and suffixes downstream become shift-prone while remaining edit-free. This specific operational regime strictly requires DisCo for efficient caching. One packed sequence can represent two distinct deploy-ment settings. The active setting depends on the attention mask, position indices, and unmasking rules. Under full at-tention, a single position index spans the sequence, and one DreamOn ME-DLM SantaCoder-FIM HE-Infill (multi-line) GSM8K MATH-500 HumanEval MBPP Response treatment EM TFLOPs Pass@1 TFLOPs Acc. TFLOPs † Acc. TFLOPs † Pass@1 TFLOPs † Pass@1 TFLOPs †                                                  
+
+> DriCo ( w=0 )72.87 6.9 54.24 52.6 73.2 25.9 43.8 29.2 38.4 31.7 41.0 28.6 DriCo ( w=0 w/ tr) 72.67 11.8 54.34 83.9 74.3 61.1 44.4 70.1 36.6 78.1 41.8 67.7 DriCo ( w=4 )73.54 8.4 53.95 63.6 74.5 68.8 45.4 67.2 39.6 76.4 42.1 73.6 DriCo ( w=4 w/ tr) 72.96 13.6 53.88 95.8 74.7 104.7 45.0 108.5 39.6 123.2 43.4 113.2
+
+Table 8: DriCo configuration sweep on both models with DisCo always applied ( K=16 ); tr is the optional top-layer decision refresh defined in Appendix H. Highlighted cells are the operating points used in Tables 1 and 2. All ME-DLM rows run the mask-diffusion (draft) phase without caching, as in Table 2, and no-cache references are in Tables 1 and 2. †Edit-diffusion FLOPs per problem.                                 
+
+> no-cache prefix-only TideCache Benchmark Acc. TFLOPs Acc. TFLOPs Acc. TFLOPs GSM8K 75.6 1188.2 75.9 692.6 74.8 569.4 MATH-500 46.0 1238.4 41.8 727.5 39.8 570.3 HumanEval 40.2 1400.0 42.7 755.8 39.0 600.1 MBPP 42.3 1212.0 43.7 720.0 41.8 571.2
+
+Table 9: Editing accuracy and total FLOPs per problem (mask-diffusion plus edit-diffusion phase) when prefix-only and TideCache also cache the mask-diffusion phase, with a generic fixed-position cache refreshed every sixth step; no-cache recomputes both phases. Compare with Table 2, where every method runs the mask-diffusion phase without caching. token is unmasked per step. This configuration treats the problems as a single long document. Under block-diagonal attention, each problem utilizes independent position indices, and one token is unmasked per gap per step. This configu-ration treats the tensor as a batch of independent requests (Figure 9). We evaluate both configurations. All subsequent evaluations use the single-line HE-Infill split at an initial mask length of 8. At n=1 , both configurations collapse into identical computations, corresponding to the single-gap re-sults reported in Table 1. 
+
+Long-Document Decoding. The first scenario processes the packed sequence as a single long document. Attention spans the entire sequence. Positions are numbered continu-ously from the first token. Each step unmasks the single most confident position across the entire sequence. This matches the behavior of the single-gap sampler. Figure 10a reports the results. The baseline prefix-only caching degrades sharply. It can only serve the region strictly immune to displacement, which is limited to the prompt of the first problem. Consequently, its reusable cache share falls proportionally to 1/n , forcing the recomputation of all downstream tokens at every step. Its computational advantage over full recomputation erodes sig-nificantly. It drops from 3.8× fewer FLOPs and 1.4× lower latency at n=1 to 1.06 × and 1.02 × at n=16 . At this scale, the prefix-only mechanism loses its practical effectiveness. Conversely, TideCache re-rotates every surviving entry re-gardless of its displacement distance. Its reusable cache share                                      
+
+> (a) Long document (b) Batched decoding
+> nno-cache prefix Tide no-cache prefix Tide 186.5 86.6 86.9 86.5 86.6 86.9 294.7 94.5 94.9 87.6 87.0 87.6 496.0 96.1 95.8 87.3 87.5 87.4 896.1 96.4 96.3 87.5 87.3 87.4 16 96.6 96.8 96.7 87.6 87.0 87.2
+
+Table 10: Pass@1 for the two serial regimes, on single-line HE-Infill at an initial mask length of 8. Packing problems with block-diagonal attention leaves each one computed as if it ran alone, so (b) is flat in n, while sharing one context in (a) instead lifts accuracy as n grows. Whether solved problems are left alone or kept in the sequence does not affect accuracy, so the (b) columns cover both variants. is entirely independent of n, scaling computational advan-tage positively with n. TideCache improves from 8.3× fewer FLOPs and 1.6× lower latency at n=1 to 12 .9× and 10 .3×
+
+at n=16 . In absolute terms, computing one problem requires 
+
+1.4 seconds with TideCache compared to 14 .1 seconds with-out a cache. Notably, sequence packing also increases the pass@1 met-ric. Accuracy rises from 86 .5 at n=1 to 96 .6 at n=16 , with the majority of the gain observed at n=2 . All three methods exhibit this accuracy increase, implying that the improvement originates from the packed context rather than the caching mechanisms. Under full attention, a gap can attend to com-pleted solutions of other problems within the same sequence, and this shared context likely provides an implicit condition-ing signal that resembles in-context learning. 
+
+Batched Decoding. Batching variable-length models in-troduces distinct challenges compared to fixed-length mod-els since sequence lengths change independently during the denoising process. The second scenario utilizes the same packed sequence but isolates each problem. Each problem receives independent position indices and attention is strictly confined to block-diagonal segments. The system unmasks one token per gap, totaling n tokens per step. This setup sim-ulates a server processing concurrent generation requests. Each problem is computed as if executing in isolation. Ta-ble 10 confirms that accuracy remains constant across all n,Figure 9: The two serial regimes, drawn for n = 3 . Hatching marks the tokens whose position indices still move as the gaps grow and shrink, and arrows indicate which regions a gap attends to. The regimes also differ in how many posi-tions a step commits, one across the whole sequence in (a) and one per gap in (b). (a) One document under full atten-tion, where only the tokens before the first gap are shift-free. (b) Sequence packing with per-problem position indices and block-diagonal attention, where every problem keeps its own shift-free prompt and no edit is visible across a problem boundary. isolating the evaluation to computational speed. Sharing a tensor without managing its membership incurs computational waste. Because sequence lengths are deter-mined dynamically, individual problems complete at differ-ent steps. However, a naive grouped execution continues until the slowest member finishes. During this waiting period, all methods incur computational costs for already solved prob-lems. Prefix-only caching incurs this cost at every step due to its position-defined active set. A content-defined active set is empty for a solved problem, but the periodic full refresh sweeps the entire sequence and charges for it regardless. Cost per problem thus grows with n. The overhead reaches 6.9×,
+
+5.4×, and 3.5× the n=1 baseline for no-cache, prefix-only, and TideCache, respectively. Under block-diagonal attention, solved problems cannot influence active ones. Consequently, dropping a solved prob-lem from the packed sequence does not alter the output of the remaining problems. The right half of Figure 10b isolates the computational savings of this removal. The operational cost growth disappears for all three methods. Each method stays within 8% of its respective n=1 baseline cost. This confirms that the inefficiency observed in the left panel stems entirely from computing solved problems. Dropping solved problems is therefore required for effi-cient variable-length batching. With this mechanism imple-mented, the relative performance ordering stabilizes across 
+
+n. At n=16 , TideCache utilizes 8.3× fewer FLOPs than the no-cache baseline and 2.3× fewer than the prefix-only base-line. Latency improves as n scales because packing amor-tizes the fixed per-step overhead across multiple problems. Specifically, TideCache latency decreases from 705 to 302 
+
+milliseconds per problem between n=1 and n=16 .Figure 10: Multi-gap serial infilling on single-line HE-Infill at initial mask length 8. The horizontal axis is logarithmic in n and the vertical axes are linear, each panel on its own scale. (a) reads the packed sequence as one document, under full attention and a single position index, unmasking one token per step. (b) reads it as a batch, under block-diagonal attention and per-problem position indices, unmasking one token per gap per step, shown twice. On the left every problem is retained until the whole group is done, and on the right a problem is dropped from the sequence as soon as its gap is filled.

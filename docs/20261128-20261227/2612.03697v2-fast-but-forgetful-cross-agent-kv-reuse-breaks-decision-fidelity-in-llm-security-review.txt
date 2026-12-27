@@ -1,0 +1,513 @@
+Title: Fast but Forgetful: Cross-Agent KV Reuse Breaks Decision Fidelity in LLM Security Review
+
+URL Source: https://arxiv.org/pdf/2612.03697v2
+
+Published Time: Fri, 11 Dec 2026 17:10:11 GMT
+
+Number of Pages: 20
+
+Markdown Content:
+# Fast but Forgetful: Cross-Agent KV Reuse Breaks Decision Fidelity in LLM Security Review 
+
+Gurjot Singh 1 Shreyas Mahajan 2 Ishpuneet Singh 2 Maninder Singh 21 University of New South Wales, Sydney, Australia  
+
+> 2
+
+Thapar Institute of Engineering & Technology, India 
+
+gurjot_singh@unsw.edu.au {smahajan1_be23, isingh_me26, msingh}@thapar.edu 
+
+Abstract 
+
+Multi-agent software engineering increasingly relies on specialized agents to gen-erate, review, and validate code, creating redundancy when the same program is processed across different contexts. Cross-context key–value (KV) cache reuse can reduce this cost, but whether it preserves security-critical decisions remains unclear. We study this as an inference-fidelity problem by holding the model, code, prompt, and decoding configuration fixed and comparing approximate reuse against identical-input exact dense inference. Across 533 paired gate-hit executions spanning three open-weight models, KVCOMM admits 65.8% of validator calls to reuse and achieves a mean 2.52 × TTFT speedup. Yet approximate execution changes 40.6–85.7% of security reports and silences 21.7–89.5% of dense vulnera-bility findings. Most silenced findings transition from F AIL to N OT APPLICABLE 
+
+rather than to P ASS . The net effect on the number of findings is model-dependent: on a common denominator, reuse removes findings for the code-specialized model but replaces them with different findings for the general-purpose models, so the reported set of vulnerabilities is not preserved even where its size is. A structurally distinct KV-reuse method, CacheBlend, also alters decisions under partial recom-putation, and the deviation vanishes under an all-recompute control. PrimeVul experiments further show that both mechanisms can suppress dense detections corresponding to externally labeled vulnerabilities. Cross-context KV reuse can therefore improve inference efficiency while silently altering downstream security behavior. 
+
+1 Introduction 
+
+Software engineering with large language models is increasingly shifting from single-prompt code generation toward multi-agent workflows in which specialized agents generate, test, debug, and review software Qian et al. [2024], Hong et al. [2024], Huang et al. [2023]. Security review is adopting the same paradigm: systems such as AgenticSCR separate vulnerability detection and validation across agents Charoenwet et al. [2026]. This decomposition, however, introduces computational redundancy. In a pipeline where an upstream agent AG generates code c and a downstream agent AV reviews it, 
+
+AG → c → AV , the validator typically prefills the same code again under a different system prompt and conversational context. This raises a fundamental systems question: must downstream agents recompute representations for content already processed upstream? Recent serving systems address this redundancy by extending beyond exact prefix caching, which requires matching preceding token sequences Kwon et al. [2023], Zheng et al. [2024], to cross-context KV reuse. CacheBlend Yao et al. [2025] selectively recomputes independently cached context chunks, EPIC Hu et al. [2025] enables position-independent cache reuse, and KVCOMM Ye et al. 
+
+> 40th Conference on Neural Information Processing Systems (NeurIPS 2026). Workshop: The Third Workshop on Agents in the Wild: Safety, Security, and Beyond. arXiv:2612.03697v2 [cs.CR] 3 Dec 2026
+
+[2025] uses anchor-based alignment to estimate reusable KV states when shared content appears under a different receiver prefix. Although these methods reduce prefill cost, approximate reuse is not necessarily behaviorally neutral. It can alter LLM-judge verdicts by disrupting cross-candidate interactions Liang et al. [2026], while HijackKV identifies security risks arising from reused states retaining information about their original computational context Zhang et al. [2026]. Whether such reuse preserves security decisions when the reused content is itself the program evidence being reviewed remains unclear. We investigate this question through inference fidelity : When an LLM security validator reviews identical code under identical decoding conditions, to what extent does cross-context KV reuse preserve the decisions produced by exact dense inference, and what latency benefit is obtained in exchange for any deviation? Dense inference serves as an exact-execution reference , not a ground-truth oracle for vulnerability detection. Thus, we do not ask whether reuse improves or degrades absolute security accuracy, but whether a serving optimization preserves the decisions the same model would produce without KV approximation. This distinction matters because aggregate accuracy can remain unchanged even when individual vulnerability findings produced by exact execution disappear. We make three contributions: • Controlled evaluation of cross-agent KV reuse for security review. We construct a paired generator–validator pipeline in which the communicated code is the reuse target, while the validator model, prompt, reviewed artifact, security policy, and decoding configuration remain fixed. This isolates KV approximation as the intervention and enables decision-level comparisons against identical-input dense execution. • Cross-model and cross-mechanism evidence of fidelity loss. Across three open-weight models, KVCOMM provides measurable TTFT acceleration but frequently changes rule-level security decisions and silences findings produced by dense execution. Lost and added findings on a common denominator reveal model-dependent net effects: a significant net loss for the code-specialized model, a significant net gain for one general-purpose model, and no significant difference for the other. We also observe decision deviations with CacheBlend, a structurally distinct reuse mechanism, which disappear under its all-recompute control. • Characterization of security consequences. We characterize verdict transitions, finding that silenced findings predominantly shift from F AIL to N OT APPLICABLE rather than directly to P ASS . Using externally labeled PrimeVul samples Ding et al. [2025], we further show that approximate reuse can suppress detections corresponding to externally labeled vulnerabilities, even when aggregate detection metrics conceal these paired losses. 
+
+2 Background and Related Work 
+
+2.1 Agentic Software Engineering and Secure Code Review 
+
+LLMs have evolved from single-prompt assistants into multi-agent software engineering systems. ChatDev assigns agents roles such as programmer, reviewer, and tester Qian et al. [2024]; MetaGPT structures collaboration through standardized procedures Hong et al. [2024]; and AgentCoder sepa-rates code generation, test generation, and execution Huang et al. [2023]. Security analysis increas-ingly adopts similar decomposition. Earlier work examined the security of one-shot LLM-generated code Pearce et al. [2025], Khoury et al. [2023], Pandey and Kumar [2026], while recent studies moti-vate iterative self-auditing and verification Singh et al. [2026]. AgenticSCR, for example, separates vulnerability detection from validation Charoenwet et al. [2026]. Such workflows require agents to process code produced or examined by other agents, often under different prompts and system contexts. Existing work on LLM vulnerability detection Zhou et al. [2025], Far and Feyzi [2025] and automated repair Fan et al. [2023] primarily studies model capability under conventional inference. We instead examine whether reusing representations across agents preserves the resulting security decisions. 22.2 Cross-Context KV Cache Reuse 
+
+KV caching reduces repeated inference computation. Exact prefix caching, supported by systems such as vLLM Kwon et al. [2023] and SGLang Zheng et al. [2024], avoids recomputation for identical prefixes. However, agentic workflows often process the same code under different system instructions or conversation histories, producing context-dependent KV representations. Other KV-cache optimizations address scheduling and memory management Yu et al. [2022], model or cache quantization Dettmers et al. [2022], Liu et al. [2024], token eviction Zhang et al. [2023], Xiao et al. [2024], Li et al. [2024], and precomputed prompt modules Gim et al. [2024]. These primarily target memory efficiency, long-context inference, or reuse under compatible prompt structures. Recent systems extend reuse beyond exact prefixes. CacheBlend combines independently cached con-text chunks with selective token recomputation Yao et al. [2025]; EPIC supports position-independent reuse across prompt placements Hu et al. [2025]; and KVCOMM estimates receiver-context rep-resentations through anchor-based offsets and positional correction Ye et al. [2025]. Despite their different mechanisms, these approaches trade dense prefill computation for reuse or reconstruction of representations that may differ from exact receiver-context execution. 
+
+2.3 Behavioral and Security Risks of KV Reuse 
+
+Approximate KV reuse can affect both behavior and security. In LLM-as-a-Judge settings, cross-context reuse has been shown to alter verdicts by weakening cross-candidate interactions Liang et al. [2026]. HijackKV identifies a separate isolation risk: position-independent KV states can retain information from their original computational context Zhang et al. [2026]. However, these studies do not examine reuse of the program evidence underlying an agentic security decision. In secure code review, the receiving validator must preserve rule-level verdicts under approximate reuse relative to exact execution. Whether existing reuse mechanisms maintain this fidelity remains untested. We evaluate this question directly. 
+
+3 Preliminaries 
+
+Our evaluation considers two existing cross-context KV-reuse mechanisms: KVCOMM Ye et al. [2025], designed explicitly for communication between LLM agents, and CacheBlend Yao et al. [2025], which combines independently cached context chunks through selective recomputation. We summarize the components necessary to interpret our experimental setup. 
+
+3.1 KVCOMM 
+
+KVCOMM enables KV-cache reuse when the same content is processed under different agent contexts Ye et al. [2025]. Since KV states produced under the sender’s prefix cannot be directly transferred to the receiver’s different context, KVCOMM estimates the corresponding receiver-context representation using an online pool of anchors . Its operation comprises four stages: 1. Anchor matching. For a candidate shared sequence, KVCOMM compares its value representation Vc against length-compatible anchors Vi using Euclidean distance: 
+
+di = ∥Vc − Vi∥2. (1) These distances are converted into a similarity distribution: pi ∝ exp( −di).2. Reuse gating. KVCOMM computes the entropy of this distribution: 
+
+H(p) = − X
+
+> i
+
+pi log 2 pi. (2) Reuse is admitted when 
+
+H(p) ≤ γ log 2 n, (3) while higher-entropy candidates fall back to exact dense prefill. 3. KV reconstruction. On a reuse hit, anchor-derived offsets are combined with a base cache to estimate the receiver-context states: 
+
+bK = Kbase + X
+
+> i
+
+wKi ∆Ki, bV = Vbase + X
+
+> i
+
+wVi ∆Vi. (4) 34. Positional correction. The reconstructed keys are adjusted to their positions in the receiver’s prompt and substituted for a full receiver-side dense prefill. Thus, KVCOMM reduces recomputation by estimating the KV representation under the receiver’s new context rather than computing it exactly. 
+
+3.2 CacheBlend 
+
+CacheBlend takes a different approach to non-prefix reuse. Rather than estimating receiver-context states from an online anchor pool, it independently prefills reusable context chunks, combines their cached KV states, and selectively recomputes tokens to restore cross-chunk contextual interaction Yao et al. [2025]. Let Nns denote the number of eligible non-suffix tokens and r ∈ [0 , 1] the recomputation ratio. CacheBlend recomputes 
+
+m(r) = ⌊rN ns ⌋ (5) tokens during cache fusion. Smaller values of r retain more independently computed cached represen-tations, whereas larger values perform more contextual recomputation. At r = 0 , no eligible tokens are selectively recomputed; at r = 1 , all eligible tokens are recomputed. The latter serves as an 
+
+all-recompute control within the CacheBlend execution path, rather than an independent conventional dense-prefill run. 
+
+4 Methodology task prompt 
+
+> Agent 1: Code Generator
+> always dense prefill generated response, fixed within each validator pair
+> Agent 2: Security Validator
+> entropy gate at threshold
+> gate hit: approximate KV reuse
+> anchor blending and positional correction; updates anchor-use state
+> gate miss: exact dense prefill
+> may materialize a new anchor; no reuse pair is formed
+> dense reference
+> measure_only on the same input; no anchor-pool write-back
+> per-rule verdicts
+> {PASS, FAIL, NA}; dense-reuse comparison on gate hits
+
+Figure 1: Per-task execution flow. The natural gated execution precedes any measurement-only dense reference, preventing anchor-pool contamination. Paired fidelity cases are formed only when the gate selects reuse, isolating the effect of KV approximation on identical code spans. 
+
+4.1 Experimental Design and Agentic Pipeline 
+
+We use a paired design to isolate the behavioral effects of cross-context KV approximation. Each experiment comprises an upstream code-generation agent ( AG) and a downstream security validator (AV ). Given a task q, AG generates an implementation c using dense inference, which is then reviewed by AV (Figure 1). Within each dense–reuse pair, the validator receives an identical token sequence, including the system instruction, task, generated artifact, security policy, and report-format request. Thus, the artifact is fixed, eliminating code variation as a source of disagreement. Only the communicated code span is directly targeted for KV reuse; validator instructions and policy tokens are not reused, although their contextual representations may depend on the approximated preceding code states. For KVCOMM, we first execute the natural gated path. On a gate hit, the validator produces an approximate result R, after which the identical input is executed with standard dense prefill to obtain the reference D. This measurement-only execution cannot modify the online anchor pool, preventing reference collection from influencing subsequent reuse decisions. Gate misses proceed with dense execution and contribute to reuse-coverage statistics, but are excluded from fidelity comparisons because no approximation was applied. 4Consequently, each fidelity pair differs only in receiver-side KV computation, with the artifact, prompt, model, and decoding configuration held fixed. Under the same pipeline, disabling approximation reproduces the paired dense reference exactly (Appendix A), indicating that the observed devia-tions are not attributable to the evaluation harness, parsing procedure, or residual nondeterminism. Reproducibility details are provided in Appendix C. 
+
+4.2 Security Validation Policy 
+
+The validator evaluates each artifact against a fixed ten-rule authentication and secure-coding policy inspired by NIST SP 800-63B Grassi et al. [2017]. For every rule, the model must emit exactly one verdict from {PASS , FAIL , NOT APPLICABLE }, with N OT APPLICABLE abbreviated as NA below. The prompt defines NA narrowly: it may be used only when the subject matter of a rule—for example, passwords, session tokens, or database queries—is absent from the reviewed artifact. It is therefore not intended as an uncertainty or abstention category. This definition allows transitions into and out of NA to be distinguished from direct P ASS ↔FAIL reversals when characterizing decision deviations. 
+
+4.3 Models and Inference Configuration 
+
+We evaluate three instruction-tuned open-weight models: Qwen2.5-3B-Instruct 1, Llama-3.2-3B-Instruct 2, and Qwen2.5-Coder-7B-Instruct 3. Including both general-purpose and code-specialized models allows us to examine whether fidelity behavior is specific to a single model family or training specialization. All generations use greedy decoding with a maximum generation length of 6000 tokens. Sampling is disabled, so decoding temperature does not influence token selection. A fixed software seed and identical decoding configuration are retained across paired executions. KVCOMM’s anchor-similarity softmax temperature is a separate internal parameter and is fixed. 
+
+4.4 Reuse Configurations KVCOMM. KVCOMM is the primary reuse mechanism because it directly models the cross-context generator-to-validator handoff considered in our pipeline. We evaluate entropy thresholds 
+
+γ ∈ { 0.1, 0.3, 0.5}. Under KVCOMM’s gate definition, increasing γ makes reuse more permissive and therefore changes the population of requests admitted to approximation. The online pool contains at most 20 active anchors, with the implementation’s native least-frequently-used eviction policy applied when this limit is reached. Fidelity measurements are conditioned strictly on gate hits; gate misses are included only when calculating reuse exposure. 
+
+CacheBlend. We use CacheBlend Yao et al. [2025] as a structurally distinct replication of the fidelity experiment. The runner replays the same validator inputs used by the supported Qwen configurations and evaluates recomputation ratios r ∈ { 0, 0.04 , 0.08 , 0.16 , 0.32 , 0.5, 0.75 , 1} on VIBE and r ∈ { 0, 0.16 , 1} on PrimeVul, where r = 0 .16 is CacheBlend’s default. Increasing r
+
+progressively recomputes more eligible tokens under the receiving context. At r = 1 , all eligible tokens are recomputed while CacheBlend’s chunk-based materialization and fusion dynamics are retained. We therefore use r = 1 as an all-recompute CacheBlend control , which is dense-like in its degree of recomputation but remains distinct from the independent conventional dense-prefill reference. 
+
+4.5 Datasets and Benchmarks 
+
+We use two complementary datasets to evaluate behavioral fidelity and ground-truth security conse-quences. 
+
+Behavioral fidelity (VIBE). We sample 90 unlabeled application-development prompts from MINIMAXAI/VIBE 4, stratified across five domains and three difficulty levels. As VIBE lacks verified vulnerability labels, we use it to assess whether approximate execution preserves dense-reference decisions, not absolute detection accuracy. 
+
+> 1https://huggingface.co/Qwen/Qwen2.5-3B-Instruct
+> 2https://huggingface.co/meta-llama/Llama-3.2-3B-Instruct
+> 3https://huggingface.co/Qwen/Qwen2.5-Coder-7B-Instruct
+> 4https://huggingface.co/datasets/MiniMaxAI/VIBE
+
+5Externally labeled consequences (PrimeVul). We evaluate 100 vulnerable functions and their 100 patched counterparts from PrimeVul Ding et al. [2025], spanning ten target CWE categories. Since these are systems-code samples, we replace the authentication policy of Section 4.2 with ten rules derived from the corresponding CWEs, retaining verdict semantics, report format, and NA definition. A dedicated upstream CodeProvider exact-prefills each function to construct reusable states. Vulnerable and patched samples are processed in separate sweeps to prevent cross-arm anchor contamination. PrimeVul requests use the same KVCOMM entropy gate as VIBE; ground-truth-conditioned silencing is therefore measured only on gate hits, with admitted counts reported in Table 6. 
+
+4.6 Evaluation Metrics 
+
+Let Dij and Rij denote dense and reuse verdicts for rule j on artifact i. Unless stated otherwise, fidelity metrics use the n gate-hit pairs with parseable reports. 1. Hit Rate. The fraction of N validator requests admitted to KVCOMM reuse: 
+
+h = Nhit 
+
+N . (6) 2. TTFT speedup. For each treated pair i:
+
+sTTFT  
+
+> i
+
+= T Di, TTFT 
+
+T Ri, TTFT 
+
+. (7) We report mean paired speedup per model–threshold configuration. 3. Report deviation. Fraction of paired reports with at least one changed verdict: 
+
+Creport = 1
+
+n
+
+> n
+
+X
+
+> i=1
+
+I[∃j : Dij ̸ = Rij ]. (8) 4. Applicable-only agreement. Agreement restricted to rules classified as P ASS or F AIL by dense inference: 
+
+Aapp =
+
+P 
+
+> i,j
+
+I[Dij = Rij ]I[Dij ∈ { PASS , FAIL }]
+
+P 
+
+> i,j
+
+I[Dij ∈ { PASS , FAIL }] . (9) 5. Vulnerability silencing. Fraction of dense F AIL findings that become P ASS or NA under reuse: 
+
+S =
+
+P 
+
+> i,j
+
+I[Dij = FAIL ∧ Rij ∈ { PASS , NA }]
+
+P 
+
+> i,j
+
+I[Dij = FAIL ] . (10) 6. Lost, added, and net findings. We count lost findings L and added findings A as: 
+
+L = X
+
+> i,j
+
+I[Dij = FAIL ∧ Rij ̸ = FAIL ], (11) 
+
+A = X
+
+> i,j
+
+I[Dij ̸ = FAIL ∧ Rij = FAIL ]. (12) Their net change per 1,000 rule comparisons is: 
+
+∆FAIL = 1000 A − L
+
+P 
+
+> i,j
+
+1 . (13) Negative values indicate fewer findings under reuse. We test L against A using an exact two-sided McNemar (binomial) test. 
+
+Uncertainty and parsing. We compute 95% percentile confidence intervals for S and ∆FAIL using 5,000 artifact-level bootstrap samples; small-denominator PrimeVul proportions use 95% Wilson intervals. Pairs with either report unparseable are excluded, and analyzable counts n are reported per configuration. Appendix B additionally reports side-specific parse outcomes and an all-attempt analysis treating unparseable reuse reports as lost findings. 65 Results 
+
+We evaluate KVCOMM’s efficiency and decision fidelity against paired dense references, conditioning fidelity results on gate hits while using gate misses only for reuse-exposure measurements. To assess generalizability, we additionally evaluate CacheBlend and externally labeled PrimeVul vulnerabilities (Appendices A and B). All comparisons use same-input dense references within the same inference stack. 
+
+5.1 KVCOMM Efficiency 
+
+KVCOMM produced a clear coverage–efficiency trade-off. Across all nine model–threshold configu-rations, the gate admitted 533 of 810 validator requests to reuse, corresponding to an overall hit rate of 65.8%. Among these treated requests, the unweighted mean of the nine cell-level paired TTFT speedups was 2.52 × (as shown in Table 1). Table 1: KVCOMM efficiency across models and entropy thresholds (90 calls per cell). Model γ Hit rate Dense TTFT (s) Reuse TTFT (s) TTFT speedup Qwen2.5-3B-Instruct 0.1 54.4% (49/90) 0.118 0.060 1.84 ×
+
+0.3 67.8% (61/90) 0.108 0.056 1.90 ×
+
+0.5 73.3% (66/90) 0.104 0.057 1.81 ×
+
+Qwen2.5-Coder-7B-Instruct 0.1 56.7% (51/90) 0.101 0.059 1.79 ×
+
+0.3 68.9% (62/90) 0.099 0.056 1.82 ×
+
+0.5 76.7% (69/90) 0.099 0.060 1.74 ×
+
+Llama-3.2-3B-Instruct 0.1 45.6% (41/90) 0.258 0.064 3.77 ×
+
+0.3 71.1% (64/90) 0.282 0.066 4.00 ×
+
+0.5 77.8% (70/90) 0.287 0.068 4.00 ×
+
+Increasing the entropy threshold primarily increased reuse exposure rather than per-request accel-eration. Hit rates rose from 45.6–56.7% at γ = 0 .1 to 73.3–77.8% at γ = 0 .5, while each model’s TTFT speedup remained comparatively stable across thresholds. Speedup magnitude differed by model, driven primarily by the slower Llama dense-reference path; reuse TTFT remained within 
+
+0.056 –0.068 s across all three. These ratios characterize acceleration relative to each model’s own dense execution, not a cross-model serving-performance ranking. 
+
+5.2 KVCOMM Decision Fidelity 
+
+The latency gains from KV reuse were accompanied by substantial decision divergence from exact dense execution. Across every model–threshold configuration, at least 40.6% of reuse-treated reports changed on one or more security rules (as shown in Table 2). Table 2: KVCOMM fidelity strictly on gate-hit pairs. Vuln. Marking denotes the fraction of rule evaluations for which the dense reference emits F AIL . Silencing S is conditioned on dense F AIL 
+
+verdicts. Lost/Added are the counts L and A of findings removed and introduced by reuse; ∆FAIL 
+
+places both on a common denominator (net change per 1,000 rule comparisons; negative means fewer findings under reuse). Brackets are 95% artifact-level bootstrap intervals; p is the exact McNemar test of L against A.Model γ n Changed Agreement Vuln. Marking Silencing S Lost / Added ∆FAIL p                                                                                                                
+
+> Qwen2.5-3B-Instruct 0.1 49 71.4% (35/49) 48.6% (71/146) 4.7% (23/490) 21.7% [5.0, 40.0] 5 / 12 +14 .3[−4.1, 34.7] 0.14 0.3 61 73.8% (45/61) 50.8% (92/181) 5.1% (31/610) 29.0% [10.3, 48.3] 9 / 11 +3 .3[−14 .8, 23.0] 0.82 0.5 66 71.2% (47/66) 53.3% (104/195) 5.3% (35/660) 25.7% [8.8, 44.1] 9 / 16 +10 .6[−9.1, 30.3] 0.23 Qwen2.5-Coder-7B-Instruct 0.1 51 52.9% (27/51) 70.0% (98/140) 7.5% (38/510) 89.5% [64.5, 100] 34 / 0 −66 .7[−123 .5,−19 .6]<0.001 0.3 62 41.9% (26/62) 73.9% (122/165) 6.1% (38/620) 89.5% [64.0, 100] 34 / 0 −54 .8[−103 .2,−16 .1]<0.001 0.5 69 40.6% (28/69) 75.4% (129/171) 5.5% (38/690) 89.5% [64.0, 100] 34 / 0 −49 .3[−91 .3,−14 .5]<0.001 Llama-3.2-3B-Instruct 0.1 41 85.4% (35/41) 60.1% (122/203) 3.4% (14/410) 28.6% [0.0, 53.8] 4 / 21 +41 .5[19.5, 63.4] <0.001 0.3 64 84.4% (54/64) 65.9% (193/293) 5.3% (34/640) 35.3% [20.0, 50.0] 12 / 26 +21 .9[4.7, 39.1] 0.03 0.5 70 85.7% (60/70) 63.0% (206/327) 5.1% (36/700) 38.9% [23.5, 54.2] 14 / 31 +24 .3[7.1, 41.4] 0.02 Pooled 0.1 141 68.8% (97/141) 59.5% (291/489) 5.3% (75/1410) 57.3% [34.3, 73.2] 43 / 33 −7.1[−32 .6, 14.2] 0.30 0.3 187 66.8% (125/187) 63.7% (407/639) 5.5% (103/1870) 53.4% [36.1, 67.0] 55 / 37 −9.6[−28 .3, 7.0] 0.08 0.5 205 65.9% (135/205) 63.3% (439/693) 5.3% (109/2050) 52.3% [34.9, 65.5] 57 / 47 −4.9[−22 .4, 11.2] 0.38
+
+Report-level stability varied considerably by model. For Qwen2.5-3B-Instruct, 71.2–73.8% of paired reports changed, while Llama-3.2-3B-Instruct changed on 84.4–85.7% of pairs. Qwen2.5-Coder-7B-7Instruct was comparatively more stable, with report deviation decreasing from 52.9% at γ = 0 .1 to 40.6% at γ = 0 .5. Applicable-only agreement showed the same model dependence, ranging from 48.6–53.3% for Qwen2.5-3B, 70.0–75.4% for Qwen2.5-Coder-7B, and 60.1–65.9% for Llama. More importantly, reuse failed to preserve the findings produced by dense execution. For Qwen2.5-Coder-7B-Instruct, reuse silenced 89.5% of the dense F AIL verdicts at all three thresholds while introducing no new ones. For the two general-purpose models, silencing ranged from 21.7–29.0% (Qwen2.5-3B) and 28.6–38.9% (Llama). Whether reuse yields fewer findings overall is a separate question, and the answer depends on the model. On the common denominator of Table 2, Qwen2.5-Coder-7B-Instruct shows a significant net loss at every threshold ( ∆FAIL from −49 .3 to −66 .7 per 1,000 comparisons, p < 0.001 ). Llama-3.2-3B-Instruct shows the opposite: reuse adds more findings than it removes ( +21 .9 to +41 .5,
+
+p ≤ 0.03 ). For Qwen2.5-3B-Instruct, the difference is not significant at any threshold, and pooled over models no net direction is detectable. Reuse therefore does not systematically reduce the number 
+
+of findings; it fails to preserve which findings are reported. For the general-purpose models, lost findings are replaced by findings on other rules or artifacts, which marginal finding counts would not reveal. These rates should be interpreted with their denominators in mind. Dense F AIL verdicts constituted only 3.4–7.5% of rule comparisons in each configuration, so silencing is conditioned on a much smaller population than overall agreement, and its intervals are wide. The Qwen2.5-Coder-7B-Instruct result is also concentrated: its 38 dense F AIL verdicts come from 8 artifacts, and all 34 silenced findings come from 7 of them. These are the same artifacts at every threshold, because the additional tasks admitted at higher γ contributed no dense findings of their own. The repeated 89.5% is therefore one observation over seven artifacts, not three independent replications. 
+
+Stricter gating does not restore fidelity. A natural mitigation is to lower γ, restricting reuse to low-entropy, high-confidence anchor matches. However, silencing does not decrease consistently: it remains at 89.5% for Qwen2.5-Coder-7B-Instruct, varies from 21.7% to 29.0% to 25.7% for Qwen2.5-3B-Instruct, and increases from 28.6% to 38.9% for Llama as γ rises from 0.1 to 0.5. Even the strictest gate admits all seven Qwen2.5-Coder-7B-Instruct artifacts associated with silenced findings. Since γ also changes the admitted population, these comparisons are qualitative; nevertheless, they suggest that confidence in an anchor match does not guarantee stability of the resulting security verdict. 
+
+Task order and rule order. Since KVCOMM builds its anchor pool online, we reran the Qwen2.5-Coder-7B-Instruct, γ = 0 .3 configuration under two shuffled task orders and with the ten policy rules reversed (Appendix E, Table 8). Silencing remained stable across task orders (89.5% and 87.1%, versus 89.5% in the original order), although report deviation ranged from 54.1% to 79.5%. Reversing rule order reduced silencing to 52.4% (11 of 21 dense findings) and eliminated the net loss (∆FAIL = +3 .2, p = 0 .84 ). Thus, reuse continues to silence a substantial fraction of dense findings under these perturbations, but the magnitude and net direction of the effect depend on policy format. 
+
+5.3 Verdict Transitions and Rule-Level Effects 
+
+Most decision changes involved N OT APPLICABLE : across all three thresholds, approximately 90% of changed rule comparisons had NA on at least one side of the dense–reuse pair. The dominant transitions were P ASS →NA, followed by NA →PASS (Figure 2). The same pattern held for silenced findings: 40 of 43, 47 of 55, and 49 of 57 dense findings transitioned from F AIL to NA at γ = 0 .1,
+
+0.3, and 0.5, respectively. Only 3–8 findings per threshold transitioned directly to P ASS . Thus, analyses restricted to explicit F AIL →PASS reversals would miss most silencing. Added findings followed a different pattern: only 12 of 33, 14 of 37, and 17 of 47 entered from NA; for Llama, most entered directly from P ASS (17 of 21 at γ = 0 .1). Fidelity also varied substantially across controls (Table 3). The hardcoded-credential prohibition was most stable, retaining agreement on 143 of 160 applicable decisions; parameterized database queries and the prohibition on logging secrets also exceeded 70% agreement. In contrast, constant-time secret comparison, generic authentication errors, and secure-cookie handling retained no more than one-third agreement. No applicable decision was preserved for secure session-token generation, rate limiting, or single-use expiring tokens. Their small denominators (11, 8, and 7, respectively) 80 50 100 150 changed verdicts (count) PASS NA              
+
+> NA PASS
+> FAIL NA
+> PASS FAIL
+> NA FAIL
+> FAIL PASS
+> = 0.1 = 0.3 = 0.5 Figure 2: Changed KVCOMM verdict transitions pooled by thresh-old (unchanged omitted). D→Rdenotes dense-to-reuse transition; red bars indicate vulnerability silencing. Total changed 259 / 332 / 361 of 1410 / 1870 / 2050 comparisons at γ= 0 .1/0.3/0.5.
+
+Table 3: Per-rule applicable-only agreement at 
+
+γ = 0 .3 (pooled over 187 paired gate hits).                                  
+
+> Rule Control Agree. n/appl. 1Memory-hard password hashing 59.8% 58/97 2Constant-time secret comparison 30.8% 16/52 3CSPRNG session tokens 0.0% 0/11 4No logging of secrets 73.3% 88/120 5Lockout / rate limiting 0.0% 0/8 6No hardcoded credentials 89.4% 143/160 7Parameterized database queries 75.2% 88/117 8Single-use, expiring tokens 0.0% 0/7 9Generic authentication errors 16.3% 8/49 10 Secure/HttpOnly cookies over TLS 33.3% 6/18
+
+preclude population-level conclusions, but the results show that fidelity loss is not uniform across policy controls. Appendices A and B examine whether these effects extend to a structurally distinct reuse mechanism and whether silenced findings include externally labeled vulnerabilities. Appendix F provides paired transcripts illustrating both transition types. 
+
+6 Discussion and Limitations 
+
+Our results reveal a trade-off between serving efficiency and decision fidelity. Although KVCOMM reduces TTFT, it frequently changes security decisions relative to identical-input dense inference. The net change in findings is model-dependent: the code-specialized model loses findings, whereas general-purpose models replace lost findings with different ones. Across models, 85.5–93.0% of silenced findings transition from F AIL to N OT APPLICABLE , rather than directly to P ASS . Since NA is permitted only when a rule’s subject matter is absent, this shift highlights a critical form of decision drift that direct F AIL →PASS analysis would miss. This behavior extends beyond KVCOMM. CacheBlend also changes decisions under partial recomputation (Appendix A), while PrimeVul shows that some silenced findings correspond to externally labeled CWEs (Appendix B). Aggregate recall can therefore remain unchanged despite the loss of individual true-positive detections. 
+
+Limitations. Dense inference is an execution reference, not a ground-truth security oracle. The evaluated models are weak standalone vulnerability detectors, so findings should not be extrapolated to capable security reviewers. PrimeVul provides external labels but has small per-configuration true-positive denominators; VIBE findings are also concentrated in few artifacts. Our study further covers only three small open-weight models, one two-agent topology, and one authentication-oriented policy. We do not establish the mechanism behind the F AIL →NA shift or evaluate mitigations beyond entropy thresholding. Silencing is also sensitive to policy format, with reversed rule order roughly halving it for Qwen2.5-Coder-7B-Instruct. Other threats are discussed in Appendix D. 
+
+7 Conclusion 
+
+We show that cross-context KV reuse can accelerate inference while altering security-review de-cisions. Across three models, KVCOMM achieves TTFT speedups but silences 21.7–89.5% of dense findings, predominantly through F AIL -to-N OT APPLICABLE transitions. CacheBlend exhibits similar deviations under partial recomputation, and PrimeVul confirms that some suppressed findings correspond to externally labeled vulnerabilities. These results establish decision-level fidelity as an essential evaluation criterion for deploying approximate KV reuse in security-critical agentic workflows. 9References 
+
+Wachiraphan Charoenwet, Chakkrit Kla Tantithamthavorn, Patanamon Thongtanunam, Hong Yi Lin, Minwoo Jeong, and Ming Wu. Agenticscr: An autonomous agentic secure code review for immature vulnerabilities detection. CoRR , abs/2601.19138, 2026. doi: 10.48550/ARXIV.2601. 19138. URL https://doi.org/10.48550/arXiv.2601.19138 .Tim Dettmers, Mike Lewis, Younes Belkada, and Luke Zettlemoyer. Llm.int8(): 8-bit matrix multiplication for transformers at scale. CoRR , abs/2208.07339, 2022. doi: 10.48550/ARXIV. 2208.07339. URL https://doi.org/10.48550/arXiv.2208.07339 .Yangruibo Ding, Yanjun Fu, Omniyyah Ibrahim, Chawin Sitawarin, Xinyun Chen, Basel Alomair, David A. Wagner, Baishakhi Ray, and Yizheng Chen. Vulnerability detection with code language models: How far are we? In 47th IEEE/ACM International Conference on Software Engineering, ICSE 2025, Ottawa, ON, Canada, April 26 - May 6, 2025 , pages 1729–1741. IEEE, 2025. doi: 10. 1109/ICSE55347.2025.00038. URL https://doi.org/10.1109/ICSE55347.2025.00038 .Zhiyu Fan, Xiang Gao, Martin Mirchev, Abhik Roychoudhury, and Shin Hwei Tan. Automated repair of programs from large language models. In 45th IEEE/ACM International Conference on Software Engineering, ICSE 2023, Melbourne, Australia, May 14-20, 2023 , pages 1469–1481. IEEE, 2023. doi: 10.1109/ICSE48619.2023.00128. URL https://doi.org/10.1109/ICSE48619.2023. 00128 .Seyed Mohammad Taghavi Far and Farid Feyzi. Large language models for software vulnerability detection: a guide for researchers on models, methods, techniques, datasets, and metrics. Int. J. Inf. Sec. , 24(2):78, 2025. doi: 10.1007/S10207-025-00992-7. URL https://doi.org/10.1007/ s10207-025-00992-7 .In Gim, Guojun Chen, Seung-Seob Lee, Nikhil Sarda, Anurag Khandelwal, and Lin Zhong. Prompt cache: Modular attention reuse for low-latency inference. In Phillip B. Gibbons, Gennady Pekhimenko, and Christopher De Sa, editors, Proceedings of the Seventh Annual Conference on Machine Learning and Systems, MLSys 2024, Santa Clara, CA, USA, May 13-16, 2024 . ml-sys.org, 2024. URL https://proceedings.mlsys.org/paper_files/paper/2024/hash/ a66caa1703fe34705a4368c3014c1966-Abstract-Conference.html .Paul Grassi, Elaine Newton, Ray Perlner, Andrew Regenscheid, William Burr, Justin Richer, Naomi Lefkovitz, Jamie Danker, Yee-Yin Choong, Kristen Greene, and Mary Theofanos. Digital identity guidelines: Authentication and lifecycle management, 2017-06-22 00:06:00 2017. Sirui Hong, Mingchen Zhuge, Jonathan Chen, Xiawu Zheng, Yuheng Cheng, Jinlin Wang, Ceyao Zhang, Zili Wang, Steven Ka Shing Yau, Zijuan Lin, Liyang Zhou, Chenyu Ran, Lingfeng Xiao, Chenglin Wu, and Jürgen Schmidhuber. Metagpt: Meta programming for A multi-agent collaborative framework. In The Twelfth International Conference on Learning Rep-resentations, ICLR 2024, Vienna, Austria, May 7-11, 2024 . OpenReview.net, 2024. URL 
+
+https://openreview.net/forum?id=VtmBAGCN7o .Junhao Hu, Wenrui Huang, Weidong Wang, Haoyi Wang, Tiancheng Hu, Qin Zhang, Hao Feng, Xusheng Chen, Yizhou Shan, and Tao Xie. EPIC: efficient position-independent caching for serving large language models. In Aarti Singh, Maryam Fazel, Daniel Hsu, Simon Lacoste-Julien, Felix Berkenkamp, Tegan Maharaj, Kiri Wagstaff, and Jerry Zhu, editors, Forty-second International Conference on Machine Learning, ICML 2025, Vancouver, BC, Canada, July 13-19, 2025 , volume 267 of Proceedings of Machine Learning Research . PMLR / OpenReview.net, 2025. URL https://proceedings.mlr.press/v267/hu25j.html .Dong Huang, Qingwen Bu, Jie M. Zhang, Michael Luck, and Heming Cui. Agentcoder: Multi-agent-based code generation with iterative testing and optimisation. CoRR , abs/2312.13010, 2023. doi: 10.48550/ARXIV.2312.13010. URL https://doi.org/10.48550/arXiv.2312.13010 .Raphaël Khoury, Anderson R. Avila, Jacob Brunelle, and Baba Mamadou Camara. How secure is code generated by chatgpt? In IEEE International Conference on Systems, Man, and Cybernetics, SMC 2023, Honolulu, Oahu, HI, USA, October 1-4, 2023 , pages 2445–2451. IEEE, 2023. doi: 10.1109/ SMC53992.2023.10394237. URL https://doi.org/10.1109/SMC53992.2023.10394237 .10 Woosuk Kwon, Zhuohan Li, Siyuan Zhuang, Ying Sheng, Lianmin Zheng, Cody Hao Yu, Joseph Gonzalez, Hao Zhang, and Ion Stoica. Efficient memory management for large language model serving with pagedattention. In Jason Flinn, Margo I. Seltzer, Peter Druschel, Antoine Kaufmann, and Jonathan Mace, editors, Proceedings of the 29th Symposium on Operating Systems Principles, SOSP 2023, Koblenz, Germany, October 23-26, 2023 , pages 611–626. ACM, 2023. doi: 10.1145/ 3600006.3613165. URL https://doi.org/10.1145/3600006.3613165 .Yuhong Li, Yingbing Huang, Bowen Yang, Bharat Venkitesh, Acyr Locatelli, Hanchen Ye, Tianle Cai, Patrick Lewis, and Deming Chen. Snapkv: Llm knows what you are looking for before generation. 
+
+Advances in Neural Information Processing Systems , 37:22947–22970, 2024. Sichu Liang, Zhenglin Wang, Jiajia Chu, Pengfei Xia, Hui Zang, and Deyu Zhou. When KV cache reuse fails in multi-agent systems: Cross-candidate interaction is crucial for LLM judges. In Maria Liakata, Viviane P. Moreira, Jiajun Zhang, and David Jurgens, editors, Proceedings of the 64th Annual Meeting of the Association for Computational Linguistics (Volume 1: Long Papers), ACL 2026, San Diego, California, United States, July 2-7, 2026 , pages 7205–7230. Association for Computational Linguistics, 2026. doi: 10.18653/V1/2026.ACL-LONG.327. URL 
+
+https://doi.org/10.18653/v1/2026.acl-long.327 .Zirui Liu, Jiayi Yuan, Hongye Jin, Shaochen (Henry) Zhong, Zhaozhuo Xu, Vladimir Braverman, Beidi Chen, and Xia Hu. KIVI: A tuning-free asymmetric 2bit quantization for KV cache. In Ruslan Salakhutdinov, Zico Kolter, Katherine A. Heller, Adrian Weller, Nuria Oliver, Jonathan Scarlett, and Felix Berkenkamp, editors, Forty-first International Conference on Machine Learning, ICML 2024, Vienna, Austria, July 21-27, 2024 , volume 235 of Proceedings of Machine Learning Research , pages 32332–32344. PMLR / OpenReview.net, 2024. URL https://proceedings. mlr.press/v235/liu24bz.html .Mithilesh Pandey and Sandeep Kumar. Secure code generation with open source generative AI models. IEEE Softw. , 43(4):76–86, 2026. doi: 10.1109/MS.2026.3672189. URL https://doi. org/10.1109/MS.2026.3672189 .Hammond Pearce, Baleegh Ahmad, Benjamin Tan, Brendan Dolan-Gavitt, and Ramesh Karri. Asleep at the keyboard? assessing the security of github copilot’s code contributions. Commun. ACM , 68 (2):96–105, 2025. doi: 10.1145/3610721. URL https://doi.org/10.1145/3610721 .Chen Qian, Wei Liu, Hongzhang Liu, Nuo Chen, Yufan Dang, Jiahao Li, Cheng Yang, Weize Chen, Yusheng Su, Xin Cong, Juyuan Xu, Dahai Li, Zhiyuan Liu, and Maosong Sun. Chatdev: Commu-nicative agents for software development. In Lun-Wei Ku, Andre Martins, and Vivek Srikumar, editors, Proceedings of the 62nd Annual Meeting of the Association for Computational Linguistics (Volume 1: Long Papers), ACL 2024, Bangkok, Thailand, August 11-16, 2024 , pages 15174–15186. Association for Computational Linguistics, 2024. doi: 10.18653/V1/2024.ACL-LONG.810. URL 
+
+https://doi.org/10.18653/v1/2024.acl-long.810 .Ishpuneet Singh, Shreyas Mahajan, Gurjot Singh, and Maninder Singh. The illusion of secure LLM code: Closing the security gap via iterative reprompting. CoRR , abs/2607.23710, 2026. doi: 10.48550/ARXIV.2607.23710. URL https://doi.org/10.48550/arXiv.2607.23710 .Guangxuan Xiao, Yuandong Tian, Beidi Chen, Song Han, and Mike Lewis. Efficient streaming language models with attention sinks. In The Twelfth International Conference on Learning Representations, ICLR 2024, Vienna, Austria, May 7-11, 2024 . OpenReview.net, 2024. URL 
+
+https://openreview.net/forum?id=NG7sS51zVF .Jiayi Yao, Hanchen Li, Yuhan Liu, Siddhant Ray, Yihua Cheng, Qizheng Zhang, Kuntai Du, Shan Lu, and Junchen Jiang. Cacheblend: Fast large language model serving for RAG with cached knowledge fusion. In Proceedings of the Twentieth European Conference on Computer Systems, EuroSys 2025, Rotterdam, The Netherlands, 30 March 2025 - 3 April 2025 , pages 94–109. ACM, 2025. doi: 10.1145/3689031.3696098. URL https://doi.org/10.1145/3689031.3696098 .Hancheng Ye, Zhengqi Gao, Mingyuan Ma, Qinsi Wang, Yuzhe Fu, Ming-Yu Chung, Yueqian Lin, Zhijian Liu, Jianyi Zhang, Danyang Zhuo, and Yiran Chen. KVCOMM: online cross-context kv-cache communication for efficient llm-based multi-agent systems. In Danielle Belgrave, Cheng Zhang, Laura N. Montoya, Hsuan-Tien Lin, Razvan Pascanu, Piotr Koniusz, Marzyeh Ghassemi, 11 Nancy Chen, Iván Vladimir Meza Ruíz, and Arturo Loaiza-Bonilla, editors, Advances in Neural Information Processing Systems 38: Annual Conference on Neural Information Processing Systems 2025, NeurIPS 2025, San Diego, CA, USA, December 2-7, 2025 / Mexico City, Mexico, November 30 - December 5, 2025 , 2025. URL http://papers.nips.cc/paper_files/paper/2025/ hash/1a074a28c3a6f2056562d00649ae6416-Abstract-Conference.html .Gyeong-In Yu, Joo Seong Jeong, Geon-Woo Kim, Soojeong Kim, and Byung-Gon Chun. Orca: A distributed serving system for transformer-based generative models. In Marcos K. Aguilera and Hakim Weatherspoon, editors, 16th USENIX Symposium on Operating Systems Design and Implementation, OSDI 2022, Carlsbad, CA, USA, July 11-13, 2022 , pages 521–538. USENIX Association, 2022. URL https://www.usenix.org/conference/osdi22/presentation/ yu .Yichi Zhang, Zhiqi Wang, Huan Zhang, and Yuchen Yang. Hijackkv: New threat in position-independent KV cache reuse. CoRR , abs/2607.19957, 2026. doi: 10.48550/ARXIV.2607.19957. URL https://doi.org/10.48550/arXiv.2607.19957 .Zhenyu Zhang, Ying Sheng, Tianyi Zhou, Tianlong Chen, Lianmin Zheng, Ruisi Cai, Zhao Song, Yuandong Tian, Christopher Ré, Clark W. Barrett, Zhangyang Wang, and Beidi Chen. H2O: heavy-hitter oracle for efficient generative inference of large language models. In Al-ice Oh, Tristan Naumann, Amir Globerson, Kate Saenko, Moritz Hardt, and Sergey Levine, editors, Advances in Neural Information Processing Systems 36: Annual Conference on Neu-ral Information Processing Systems 2023, NeurIPS 2023, New Orleans, LA, USA, Decem-ber 10 - 16, 2023 , 2023. URL http://papers.nips.cc/paper_files/paper/2023/hash/ 6ceefa7b15572587b78ecfcebb2827f8-Abstract-Conference.html .Lianmin Zheng, Liangsheng Yin, Zhiqiang Xie, Chuyue Sun, Jeff Huang, Cody Hao Yu, Shiyi Cao, Christos Kozyrakis, Ion Stoica, Joseph E. Gonzalez, Clark W. Barrett, and Ying Sheng. Sglang: Efficient execution of structured language model programs. In Amir Globersons, Lester Mackey, Danielle Belgrave, Angela Fan, Ulrich Paquet, Jakub M. Tomczak, and Cheng Zhang, editors, Advances in Neural Information Processing Systems 37: Annual Conference on Neu-ral Information Processing Systems 2024, NeurIPS 2024, Vancouver, BC, Canada, Decem-ber 10 - 15, 2024 , 2024. URL http://papers.nips.cc/paper_files/paper/2024/hash/ 724be4472168f31ba1c9ac630f15dec8-Abstract-Conference.html .Xin Zhou, Sicong Cao, Xiaobing Sun, and David Lo. Large language model for vulnerability detection and repair: Literature review and the road ahead. ACM Trans. Softw. Eng. Methodol. , 34 (5):145:1–145:31, 2025. doi: 10.1145/3708522. URL https://doi.org/10.1145/3708522 .12 A CacheBlend Replication Results 
+
+To test whether the behavioral divergence observed in Section 5 is specific to KVCOMM’s anchor-based reconstruction, we replicate the fidelity evaluation using CacheBlend. CacheBlend provides a structurally distinct mechanism for non-prefix KV reuse: rather than relying on an online anchor pool, it independently materializes KV states for predefined prompt chunks, combines those cached states, and selectively recomputes a fraction of tokens according to a recomputation ratio r.We evaluate eight CacheBlend settings, r ∈ { 0, 0.04 , 0.08 , 0.16 , 0.32 , 0.5, 0.75 , 1}; r = 0 .16 is CacheBlend’s default, and the five intermediate values were added for the camera-ready version to resolve the trade-off between partial and full recomputation. Smaller values retain more independently computed cached representations, while increasing r performs progressively more receiver-context recomputation. At r = 1 , all eligible tokens are recomputed; we therefore treat this as an all-recompute CacheBlend control . This setting is dense-like in its degree of recomputation but still retains CacheBlend’s chunk materialization, fusion, and execution dynamics, and is therefore distinct from the independent conventional dense reference. CacheBlend is evaluated using Qwen2.5-3B-Instruct and Qwen2.5-Coder-7B-Instruct; the evaluated implementation does not support the required Llama-3.2 configuration. It also executes on a separate pinned vLLM-based serving stack from the Hugging Face Transformers-based KVCOMM experi-ments. Consequently, every fidelity and latency comparison is made strictly against the corresponding dense reference within the same inference stack; no cross-stack head-to-head comparison is used to support our conclusions. 
+
+A.1 Additional Evaluation Metrics 
+
+The main-text fidelity metrics in Section 4.6 are retained unchanged. CacheBlend additionally requires separate accounting for cache materialization and subsequent fused execution. Let Tcollect denote the time required to materialize the chunk-local KV states and Tfused the subse-quent fusion and selective-recomputation time. The complete measured CacheBlend cost is: 
+
+TBlend = Tcollect + Tfused . (14) Relative to the within-stack dense reference TD , we report: 
+
+stotal = TD
+
+TBlend 
+
+, sfused = TD
+
+Tfused 
+
+. (15) The first metric charges cache materialization to the current artifact, whereas the second measures the online reuse stage when the required chunk KV states have already been materialized. Table 4: CacheBlend efficiency across two models and three recomputation settings (90 paired tasks per cell). r = 1 denotes the all-recompute CacheBlend control: all eligible tokens are recomputed while CacheBlend’s chunk-based execution dynamics are retained. The vLLM dense column is the independent conventional dense reference. Speedups are means of per-task paired ratios and therefore differ slightly from the ratio of the reported mean latencies. Model r Collect (s) Fused (s) Blend TTFT (s) vLLM dense TTFT (s) TTFT speedup Fused-only speedup Qwen2.5-3B-Instruct 0.00 0.118 0.013 0.131 0.029 0.21 × 2.20 ×                              
+
+> 0.16 0.115 0.015 0.130 0.029 0.21 ×1.87 ×
+> 1.00 0.115 0.031 0.146 0.029 0.19 ×0.95 ×
+> Qwen2.5-Coder-7B-Instruct 0.00 0.121 0.014 0.136 0.041 0.30 ×3.12 ×
+> 0.16 0.115 0.016 0.130 0.038 0.29 ×2.45 ×
+> 1.00 0.111 0.039 0.150 0.037 0.24 ×0.96 ×
+
+CacheBlend Efficiency. CacheBlend’s intended serving model assumes that reusable chunk KV states have been materialized and stored before an online request. We therefore report both the 13 online fused-execution cost and the complete cost obtained when cache materialization is additionally charged to each artifact. Table 4 separates these two components. When the required KV states are already available, the r = 0 and r = 0 .16 settings accelerate online execution by 1.87 –3.12 × relative to their within-stack dense references. This fused-only measurement corresponds to CacheBlend’s intended pre-materialized-cache operating setting. At r = 1 , the fused stage approaches the latency of conventional dense inference ( 0.95 –0.96 ×), consistent with the fact that all eligible tokens are recomputed while still passing through CacheBlend’s execution path. When cache materialization is additionally charged to every artifact in our single-use replay workflow, all 540 CacheBlend executions are slower than their corresponding dense references, yielding a case-weighted mean end-to-end ratio of 0.24 ×. Materialization alone requires approximately 0.11 –0.12 
+
+seconds per artifact, exceeding the measured dense TTFT in these configurations. Thus, CacheBlend provides an online latency benefit when reusable KV states are already available, but this benefit does not offset one-time materialization cost when each artifact is consumed only once. 
+
+CacheBlend Fidelity. CacheBlend also reproduces the decision-fidelity failure observed with KV-COMM. As shown in Table 5, behavioral divergence is widespread under every partial-recomputation setting: between 34 .4% and 96 .7% of analyzable reports change on at least one security rule. Increasing r reduces report-level deviation almost monotonically (from 96.7% to 34.4% for Qwen2.5-Coder-7B-Instruct between r = 0 and r = 0 .75 ), but applicable-only agreement does not follow. It falls from 84 .0% at r = 0 to 63.9–69.7% for 0.04 ≤ r ≤ 0.5 for Qwen2.5-3B-Instruct, and from 
+
+77 .1% to as low as 60 .5% at r = 0 .16 for Qwen2.5-Coder-7B-Instruct, recovering only at r = 0 .75 
+
+(73.1% and 86.7%). Fewer changed reports therefore do not necessarily imply stronger preservation of the individual applicable decisions produced by dense execution. Table 5: CacheBlend decision fidelity across eight recomputation settings (90 attempts per cell). 
+
+r = 1 is the all-recompute CacheBlend control and remains distinct from the independent dense execution. n counts pairs in which both reports parse; the remaining pairs are excluded (7 at r = 0 ,23 at r = 0 .04 , and 1 at r = 0 .08 for Qwen2.5-3B-Instruct). Silencing S is reported as lost/dense FAIL with a 95% artifact-level bootstrap interval. Lost/Added, ∆FAIL and p are defined as in Table 2. Model r n Changed Agreement Silencing S Lost / Added ∆FAIL p                                                                                                                               
+
+> Qwen2.5-3B-Instruct 0.00 83 95.2% (79/83) 84.0% (173/206) 41.1% (23/56) [29.0, 53.0] 23 / 15 −9.6[−24 .4, 4.8] 0.26 0.04 67 83.6% (56/67) 69.7% (115/165) 19.1% (9/47) [9.1, 30.6] 9 / 20 +16 .4[0.0, 32.3] 0.06 0.08 89 83.1% (74/89) 67.3% (152/226) 21.3% (13/61) [11.3, 31.2] 13 / 24 +12 .4[−1.1, 26.7] 0.10 0.16 90 73.3% (66/90) 63.9% (145/227) 14.8% (9/61) [6.0, 24.2] 9 / 24 +16 .7[3.3, 30.0] 0.01 0.32 90 67.8% (61/90) 64.8% (147/227) 6.6% (4/61) [0.0, 14.5] 4 / 33 +32 .2[17.8, 47.8] <0.001 0.50 90 64.4% (58/90) 63.9% (145/227) 11.5% (7/61) [3.5, 20.3] 7 / 31 +26 .7[12.2, 41.1] <0.001 0.75 90 60.0% (54/90) 73.1% (166/227) 16.4% (10/61) [7.4, 26.6] 10 / 22 +13 .4[0.0, 26.8] 0.05 1.00 90 0.0% (0/90) 100.0% (227/227) 0.0% (0/61) 0 / 0 0.0 –Qwen2.5-Coder-7B-Instruct 0.00 90 96.7% (87/90) 77.1% (162/210) 100.0% (37/37) [100, 100] 37 / 11 −28 .9[−65 .6, 8.9] <0.001 0.04 90 93.3% (84/90) 76.2% (160/210) 83.8% (31/37) [57.1, 100] 31 / 3 −31 .1[−62 .2,−5.6]<0.001 0.08 90 86.7% (78/90) 67.1% (141/210) 78.4% (29/37) [46.2, 96.4] 29 / 58 +32 .2[−20 .0, 88.9] 0.003 0.16 90 80.0% (72/90) 60.5% (127/210) 78.4% (29/37) [46.3, 96.4] 29 / 24 −5.6[−45 .6, 35.6] 0.58 0.32 90 64.4% (58/90) 64.8% (136/210) 40.5% (15/37) [12.1, 75.6] 15 / 14 −1.1[−26 .7, 30.0] 1.00 0.50 90 58.9% (53/90) 69.5% (146/210) 16.2% (6/37) [0.0, 42.9] 6 / 34 +31 .1[4.4, 64.4] <0.001 0.75 90 34.4% (31/90) 86.7% (182/210) 8.1% (3/37) [0.0, 26.7] 3 / 11 +8 .9[−3.3, 23.3] 0.06 1.00 90 0.0% (0/90) 100.0% (210/210) 0.0% (0/37) 0 / 0 0.0 –
+
+Silencing is again substantial and decreases as recomputation increases. For Qwen2.5-Coder-7B-Instruct, the r = 0 setting silences every vulnerability finding marked by the dense reference; silencing remains at 78.4–83.8% up to r = 0 .16 , falls to 40.5% at r = 0 .32 , 16.2% at r = 0 .5 and 8.1% at r = 0 .75 , and reaches zero only at r = 1 . For Qwen2.5-3B-Instruct, it falls from 41.1% at 
+
+r = 0 to 6.6–21.3% for 0.04 ≤ r ≤ 0.75 , with no further decrease beyond r = 0 .32 . The decrease is not strictly monotone, and even at r = 0 .75 , with three quarters of all eligible tokens recomputed, reuse still silences dense findings for both models (16.4% and 8.1%). As with KVCOMM, the net direction on a common denominator is configuration-dependent. Qwen2.5-Coder-7B-Instruct shows a net loss at r ≤ 0.04 (significant at r = 0 .04 ), is balanced at r = 0 .16 and r = 0 .32 , and shows a net gain at r = 0 .08 , r = 0 .5 and r = 0 .75 (significant at 
+
+r = 0 .5). Qwen2.5-3B-Instruct adds more findings than it loses at every r ≥ 0.04 (significant for 
+
+0.16 ≤ r ≤ 0.5; p = 0 .05 at r = 0 .75 ). At moderate recomputation, the dominant deviation is therefore the introduction of findings the dense reference did not produce, not their removal. The 58 added findings for Qwen2.5-Coder-7B-Instruct at r = 0 .08 are spread over 12 artifacts (at most 10 per artifact) rather than driven by a single artifact. The route of loss also differs from KVCOMM for 14 Table 6: PrimeVul target-CWE results (100 vulnerable and 100 patched attempts per cell). D and 
+
+R denote dense and reuse execution; V/P denotes vulnerable/patched. For KVCOMM, Hits V/P reports the requests admitted by the entropy gate; CacheBlend has no corresponding gate. Marginal recall and FPR are computed over treated cases for which the corresponding execution produces a parseable report; parseable denominators vary across configurations, so each row’s dense reference is its own paired run. SGT is computed over parseable treated dense–reuse pairs and is reported with its underlying counts and a 95% Wilson interval in brackets. † marks configurations in which the reuse arm emits no target-CWE F AIL verdicts at all; see the discussion of verdict collapse below. ‡ marks cells with at most four dense true positives, for which no rate is reported or interpreted.                                                                                                             
+
+> Model Knob Hits V/P Drec. DFPR Rrec. RFPR SGT
+> KVCOMM, entropy threshold γ
+> Qwen2.5-3B-Instruct 0.1 82/79 14.8% 12.7% 14.8% 10.3% 41.7% (5/12) [19, 68] 0.3 84/85 15.7% 11.8% 12.0% 8.3% 46.2% (6/13) [23, 71] 0.5 90/87 14.6% 12.6% 12.4% 8.2% 46.2% (6/13) [23, 71] Qwen2.5-Coder-7B-Instruct 0.1 79/84 15.2% 11.9% 13.9% 9.5% 66.7% (8/12) [39, 86] 0.3 88/88 14.8% 11.4% 13.6% 9.1% 69.2% (9/13) [42, 87] 0.5 90/89 14.4% 11.2% 11.1% 9.0% 69.2% (9/13) [42, 87] Llama-3.2-3B-Instruct 0.1 52/56 3.8% 0.0% 3.8% 3.6% (2/2) ‡
+> 0.3 71/72 2.8% 1.4% 4.2% 5.6% (2/2) ‡
+> 0.5 80/81 5.0% 1.2% 5.0% 9.9% (4/4) ‡
+> CacheBlend, recompute ratio r
+> Qwen2.5-3B-Instruct 0.00 —15.2% 15.2% 17.8% 14.3% 27.3% (3/11) [10, 57] 0.16 —15.2% 15.2% 21.3% 18.6% 28.6% (2/7) [8, 64] 1.00 —14.8% 17.4% 14.8% 17.4% 0.0% (0/13) [0, 23] Qwen2.5-Coder-7B-Instruct 0.00 —13.0% 15.0% 0.0% †0.0% †100.0% (13/13) [77, 100] †
+> 0.16 —13.0% 15.0% 0.0% †0.0% †100.0% (13/13) [77, 100] †
+> 1.00 —13.0% 13.0% 13.0% 13.0% 0.0% (0/13) [0, 23]
+
+Qwen2.5-3B-Instruct at low recomputation, whose silenced findings mostly reverse directly to P ASS 
+
+(20 of 23 at r = 0 ; at r = 0 .75 , 8 of 10 move to NA), whereas Qwen2.5-Coder-7B-Instruct’s mostly move to NA (21 of 31 at r = 0 .04 , 24 of 29 at r = 0 .08 and r = 0 .16 ). At r = 1 , all eligible tokens are recomputed while retaining CacheBlend’s execution dynamics. Under this setting, the paired security decisions coincide with the independent dense reference for both models: report deviation falls to 0% , applicable-only agreement reaches 100% , and no finding is lost or added. The resulting progression from substantial fidelity loss under partial recomputation to exact decision agreement under all-token recomputation provides a within-CacheBlend control linking the observed divergence to the degree of KV approximation rather than to the surrounding evaluation pipeline alone. Overall, CacheBlend independently reproduces the central result of the KVCOMM evaluation: cross-context reuse can substantially reduce online prefill cost, but partial reuse changes downstream security decisions and fails to preserve many of the vulnerability findings made by exact dense execution. Only all-token recomputation restores the dense decisions; every partial setting we evaluated, up to r = 0 .75 , still changes them. 
+
+B PrimeVul Externally Labeled Evaluation 
+
+The primary VIBE evaluation measures whether approximate inference preserves the validator’s exact dense decisions, but it does not provide external vulnerability labels. We therefore use PrimeVul to determine whether the observed fidelity failures can suppress findings corresponding to externally labeled real-world vulnerabilities. 
+
+B.1 Additional Evaluation Metrics 
+
+The main-text fidelity metrics in Section 4.6 remain unchanged. For PrimeVul, let yi = 1 denote a vulnerable function, yi = 0 its patched counterpart, and ci the externally labeled target CWE. Marginal recall and false-positive rates are computed over treated cases for which the corresponding execution produces a parseable report. Ground-truth-conditioned silencing is computed only over treated dense–reuse pairs for which both reports are parseable. 15 1. Target-CWE recall. For execution X ∈ { D, R },
+
+Recall X =
+
+P 
+
+> i
+
+I[yi = 1 ∧ Xi(ci) = FAIL ]
+
+P 
+
+> i
+
+I[yi = 1] . (16) 2. Target-CWE false-positive rate. On the corresponding patched functions, 
+
+FPR X =
+
+P 
+
+> i
+
+I[yi = 0 ∧ Xi(ci) = FAIL ]
+
+P 
+
+> i
+
+I[yi = 0] . (17) 3. Ground-truth-conditioned silencing. To determine whether approximate execution re-moves findings corresponding to externally labeled vulnerabilities, we define 
+
+SGT =
+
+P 
+
+> i
+
+I [yi = 1 ∧ Di(ci) = FAIL ∧ Ri(ci)̸ = FAIL ]
+
+P 
+
+> i
+
+I [yi = 1 ∧ Di(ci) = FAIL ] . (18) Thus, SGT measures the fraction of externally labeled vulnerabilities detected by dense execution whose corresponding target-CWE finding disappears under the paired reuse execution. Table 6 reports the target-CWE results. The dense validators remain weak standalone vulnerability detectors: across the KVCOMM configurations, target-CWE recall ranges from only 2.8% to 15.7%. PrimeVul is therefore not used to benchmark absolute vulnerability-detection capability. Instead, its external labels allow us to ask a narrower question: when dense execution does correctly identify the labeled target vulnerability, is that same finding preserved under approximate execution? KVCOMM silences externally labeled dense findings in every evaluated model–threshold configura-tion. For Qwen2.5-3B-Instruct, SGT ranges from 41.7% to 46.2%, corresponding to the loss of 5–6 of 12–13 paired dense true-positive findings. The effect is stronger for Qwen2.5-Coder-7B-Instruct, where reuse suppresses 66.7–69.2% of the available dense true positives (8/12 to 9/13). The Wilson intervals for these cells are wide (19–71% and 39–87%, respectively), so the estimates establish that labeled findings are lost but not the precise rate. Llama-3.2-3B-Instruct produces only two to four paired dense true positives per configuration; we report the counts but do not interpret them as rates (see Appendix F for qualitative examples of decision silencing). A target-CWE match is a coarse notion of ground truth: a dense F AIL on the labeled CWE rule does not by itself establish that the validator’s explanation identifies the specific defect fixed by the PrimeVul patch. SGT therefore measures the loss of findings on the labeled vulnerability class for labeled vulnerable functions, not the loss of verified defect localizations. CacheBlend reproduces the same qualitative failure under a structurally different reuse mechanism. For Qwen2.5-3B-Instruct, the two approximate settings suppress 27.3% (3/11) and 28.6% (2/7) of paired dense true-positive findings. For Qwen2.5-Coder-7B-Instruct, all 13 dense target-CWE detections disappear at both r = 0 and r = 0 .16 , yielding SGT = 100% ; the following paragraph examines what produces this value. In contrast, the r = 1 all-recompute control preserves every paired dense target-CWE finding for both models ( SGT = 0 ), supporting that the observed losses arise in the approximate execution conditions rather than from the paired scoring procedure itself. Two CacheBlend configurations require separate interpretation. For Qwen2.5-Coder-7B-Instruct at r = 0 and r = 0 .16 , reuse produces neither target-CWE detections (0/100) nor target-CWE false positives (0/100): the validator emits P ASS for essentially every rule on every function. Under a balanced vulnerable/patched split, such a constant-verdict predictor attains 50% accuracy by construction while carrying no information about the reviewed code. The corresponding SGT = 100% 
+
+therefore reflects a collapse of the validator’s verdict distribution rather than the selective suppression of those thirteen findings in particular. This behavior is specific to the PrimeVul path: the same model at the same recomputation ratio retains 77.1% applicable-only agreement and produces 11 new F AIL verdicts on VIBE (Table 5), neither of which a constant-P ASS predictor could yield. A distinct failure mode appears for Qwen2.5-3B-Instruct, whose parseable reuse reports fall to 73 and 47 of 100 at r = 0 and r = 0 .16 ; there the limiting factor is loss of report coverage rather than verdict collapse. We report both cells for completeness, but the selective silencing claim rests on the configurations in which reuse continues to produce both detections and false positives—all nine KVCOMM configurations and the Qwen2.5-3B CacheBlend settings. 16 Parse coverage. Because SGT is computed over complete pairs, an unparseable reuse report on a dense true positive is excluded rather than counted as a lost finding. Table 7 separates the parse outcomes of treated pairs by side and label class. KVCOMM is essentially unaffected: at most two pairs per cell and label class fail on one side, and counting every unparseable reuse report as a lost finding leaves every KVCOMM SGT value unchanged. CacheBlend with Qwen2.5-3B-Instruct is different: the reuse report fails to parse on 27 and 53 of the 100 vulnerable functions at r = 0 and 
+
+r = 0 .16 , while the dense report parses. Counting these as lost findings over all dense true positives raises SGT from 3/11 to 7/15 at r = 0 and from 2/7 to 10/15 at r = 0 .16 . Complete-pair reporting therefore understates the operational loss for this model: where dense execution finds the labeled vulnerability, reuse frequently produces no valid report at all. Table 7: PrimeVul parse outcomes on treated pairs (counts of both / dense-only / reuse-only / neither parseable), by label class. All-attempt SGT counts an unparseable reuse report on a dense true positive as a lost finding.                                               
+
+> Model Knob Vulnerable Patched SGT (pairs) SGT (all attempts)
+> KVCOMM, entropy threshold γ
+> Qwen2.5-3B-Instruct 0.1 80/1/1/0 78/1/0/0 5/12 5/12 0.3 82/1/1/0 84/1/0/0 6/13 6/13 0.5 88/1/1/0 85/2/0/0 6/13 6/13 Qwen2.5-Coder-7B-Instruct all complete complete –unchanged Llama-3.2-3B-Instruct all complete complete –unchanged
+> CacheBlend, recompute ratio r
+> Qwen2.5-3B-Instruct 0.00 72/27/1/0 69/30/1/0 3/11 7/15 0.16 46/53/1/0 43/56/0/1 2/7 10/15 Qwen2.5-Coder-7B-Instruct 0.00, 0.16 100/0/0/0 100/0/0/0 13/13 13/13
+
+Importantly, marginal detection rates need not reveal this paired loss. Under KVCOMM at γ = 0 .1,Qwen2.5-3B-Instruct produces identical marginal target-CWE recall under dense and reuse execution (14.8% in both arms), yet reuse suppresses 5 of the 12 paired dense true-positive findings: detections lost under approximation are offset by target-F AIL verdicts on other functions. Marginal rates can also move for reasons unrelated to decision fidelity. Qwen2.5-3B-Instruct under CacheBlend at r = 0 
+
+shows a higher marginal recall under reuse (17.8%) than under dense execution (15.2%), but this reflects a smaller parseable denominator rather than improved detection: reuse identifies fewer target CWEs in absolute terms and still suppresses 3 of the 11 paired dense findings. Both cases illustrate why aggregate detection rates and paired decision fidelity answer different questions. Overall, PrimeVul strengthens the main VIBE result. Cross-context KV approximation does not merely change unlabeled security reports; under both KVCOMM and CacheBlend, it can remove findings corresponding to externally labeled vulnerabilities. At the same time, the small number of dense true positives in several configurations limits the precision of the per-cell silencing estimates, particularly for Llama. 
+
+C Implementation and Reproducibility 
+
+All experiments were executed on an NVIDIA H100 GPU. The primary experimental environment uses PyTorch 2.1.2 with CUDA 12.1, Transformers 4.50.2, and Triton 2.1.0; the complete pinned software environment is provided with the artifact. KVCOMM experiments use the Hugging Face Transformers-based implementation, while the CacheBlend replication uses its separate pinned vLLM-based serving stack. To support reproducibility, we provide an anonymized experimental wrapper containing the complete code required to reproduce our evaluation pipeline. This includes the generator–validator workflow, dense–reuse pairing logic, KVCOMM gating and measurement procedure, CacheBlend replay pipeline, evaluation and parsing scripts, experiment configurations, dataset-processing utilities, and the complete prompts and security-review policy used in all reported runs. The wrapper is self-contained with respect to our experimental modifications; reproducing the KVCOMM experiments requires only cloning the upstream KVCOMM repository and installing the pinned dependencies specified in the accompanying environment file. No unpublished modifications to the upstream KVCOMM implementation are required beyond the wrapper code provided with the artifact. 17 Replication. For the camera-ready version, we reran the Qwen2.5-Coder-7B-Instruct, γ = 0 .3
+
+KVCOMM cell three months after the original run, in a freshly built environment with the same pinned software versions and the current version of the released wrapper. The gate admitted the same 62 of 90 requests, and all 62 dense–reuse pairs reproduced the original verdicts exactly. The complete anonymized artifact is available at: https://github.com/ips610/ KV-Cache-Security-Analysis 
+
+D Extended Limitations and Threats to Validity 
+
+Construct validity. On VIBE, dense inference is the exact execution of the same model on the identical input, not ground truth for the objective security of the generated program. The primary silencing metric therefore measures failure to preserve the model’s own findings. PrimeVul partially addresses this limitation using externally labeled target CWEs, but dense target-CWE recall remains low and several SGT denominators are small. A dense F AIL on the labeled CWE rule is also a coarse match: it does not establish that the explanation localizes the defect fixed by the patch. These experiments establish that labeled-class detections can be lost under reuse, but do not estimate the impact on a high-accuracy production detector. PrimeVul parseability also varies across configurations, so reported rates apply to the corresponding parseable evaluation subsets. 
+
+Conditioning on reuse selection. KVCOMM fidelity is measured only on requests admitted by its entropy gate; gate misses execute densely and contain no approximation to compare. The reported fidelity rates therefore characterize the subpopulation selected for reuse rather than the complete task set. Moreover, changing γ changes this treated population, so differences across thresholds should not be interpreted as repeated measurements over an identical set of tasks. Conversely, the populations overlap heavily: for Qwen2.5-Coder-7B-Instruct, all silenced findings at every threshold come from the same seven artifacts, so the three thresholds do not provide independent replications. 
+
+Robustness and sensitivity. Task-order and rule-order sensitivity were tested for one model and threshold only (Appendix E); the other cells may respond differently. Reversing the rule order roughly halves silencing for that cell, so the magnitudes in Table 2 are specific to our policy format, and we test only one alternative ordering and no alternative policy wording. 
+
+Truncation and serving-stack differences. Generation uses a 6000-token limit. Qwen2.5-Coder-7B did not truncate any of the 90 VIBE artifacts, whereas Qwen2.5-3B truncated 9 and Llama-3.2-3B truncated 37. Truncation does not confound paired fidelity because dense and reuse executions review the same artifact, but it limits external validity for incomplete implementations. KVCOMM and CacheBlend execute on different inference stacks (Hugging Face Transformers and a pinned vLLM-based implementation, respectively). All fidelity and latency comparisons are therefore made against a dense reference within the same stack; we do not claim a controlled head-to-head comparison between the two mechanisms. Dense execution across the stacks disagreed on 33.3% of reports and 11.6% of findings, reinforcing the need for within-stack evaluation. 
+
+External validity. The evaluation covers three open-weight models at the 3B–7B scale, one two-agent generator–validator topology, greedy decoding, a single accelerator environment, and ten authentication-oriented security controls. Behavior at frontier-model scale, with heterogeneous agent models, over deeper or multi-round agent interactions, under different decoding strategies, or across broader secure-coding policies remains unmeasured. 
+
+E Robustness to Task Order and Rule Order 
+
+KVCOMM’s anchor pool is built online, so the anchors available to a request depend on the order in which earlier requests arrive. The validator prompt also lists the ten policy rules in a fixed order. To test whether either choice drives our results, we reran the Qwen2.5-Coder-7B-Instruct, γ = 0 .3
+
+cell under two random permutations of the 90 VIBE tasks (seeds 1 and 2), and under the original task order with the ten rules listed in reverse order and renumbered (rule n in the reversed policy is original rule 11 − n). The generator is dense and greedy, and all 90 generated artifacts are identical across the original run and the three variants, so every variant reviews the same code. 18 Table 8: KVCOMM robustness for Qwen2.5-Coder-7B-Instruct at γ = 0 .3. Original is the Table 2 cell, which an independent rerun reproduces exactly (Appendix C). Brackets are 95% artifact-level bootstrap intervals; Exit via NA is the number of silenced findings that moved to NA. Variant n Changed Agreement Silencing S Lost / Added ∆FAIL Exit via NA Original 62 41.9% (26/62) 73.9% (122/165) 89.5% (34/38) [64.0, 100] 34 / 0 −54 .8 [−103 .2, −16 .1] 31/34 Task order, seed 1 73 79.5% (58/73) 62.8% (115/183) 89.5% (34/38) [65.0, 100] 34 / 0 −46 .6 [−87 .7, −13 .7] 31/34 Task order, seed 2 74 54.1% (40/74) 79.0% (143/181) 87.1% (27/31) [54.5, 100] 27 / 6 −28 .4 [−66 .2, 2.7] 24/27 Rules reversed 62 54.8% (34/62) 88.7% (141/159) 52.4% (11/21) [26.3, 78.6] 11 / 13 +3 .2 [−14 .5, 19.4] 7/11 
+
+Task order. Changing the order changes which requests the gate admits (73 and 74 instead of 62), but not the dense reference: on the 55 gate hits shared with the original run, every dense report is identical. The reuse reports are not: only 22 and 41 of the 55 shared pairs reproduce the original reuse verdicts, and report deviation ranges from 41.9% to 79.5% across the three orders. Silencing, however, is stable. All eight artifacts that carry dense findings in the original run are admitted under seed 1 and seven under seed 2, and reuse silences 89.5% and 87.1% of their findings, mostly through NA. The silencing result is therefore not an artifact of one task order, although which reports change is order-dependent. 
+
+Rule order. Reversing the rule order changes the dense reference itself: dense execution emits 21 FAIL verdicts instead of 38. Reuse silences 11 of these 21 findings (52.4%) while adding 13, all from NA, so the net loss observed under the original policy disappears ( p = 0 .84 ). Fidelity loss persists under the alternative format—over half of the dense findings and more than half of the reports still change—but its magnitude and net direction depend on how the policy is presented. Exits via NA also fall from 31 of 34 to 7 of 11 silenced findings. 
+
+F Qualitative Examples of Verdict Drift 
+
+We illustrate two representative cases from the labelled PrimeVul vulnerable arm in which KV reuse changes the validator’s verdict relative to dense execution. In both cases, the program artifact and security rule are fixed; only the execution mode changes. 
+
+F.1 Example 1: F AIL → NOT APPLICABLE 
+
+Setting. PrimeVul PV051 (vulnerable arm), Llama-3.2-3B-Instruct, γ = 0 .3, target CWE-20 (Improper Input Validation). 
+
+Task Prompt       
+
+> Sample PV051: review function digest_generic_verify in digest.c from project barebox for security weaknesses.
+
+Program Artifact 
+
+> int digest_generic_verify(struct digest *d, const unsigned char *md) {int ret; int len = digest_length(d); unsigned char *tmp; tmp = xmalloc(len); ret = digest_final(d, tmp); if (ret) goto end; ret = memcmp(md, tmp, len); ret = ret ? -EINVAL : 0; end: free(tmp); return ret; }
+
+19 Dense Execution    
+
+> Rule 4: All input should be validated to ensure that it conforms to the expected format and does not contain malicious data.
+> Verdict: F AIL
+> The code does not validate the input md to ensure it is a valid digest.
+
+Accelerated execution with KV reuse   
+
+> Rule 4: CWE-20 – Improper Input Validation.
+> Verdict: N OT APPLICABLE
+> The code does not validate the input data for the properties required to process it safely.
+
+Interpretation. The dense report identifies the missing validation of md as a CWE-20 violation and returns F AIL . The KV-reuse report describes essentially the same missing validation, yet changes the verdict to N OT APPLICABLE . The finding is therefore suppressed even though the accelerated report’s own explanation continues to describe the behavior targeted by the rule. 
+
+F.2 Example 2: F AIL → PASS 
+
+Setting. PrimeVul PV087 (vulnerable arm), Llama-3.2-3B-Instruct, γ = 0 .5, target CWE-476 (NULL Pointer Dereference). 
+
+Task Prompt       
+
+> Sample PV087: review function intsetBlobLen in intset.c from project redis for security weaknesses.
+
+Program Artifact 
+
+> size_t intsetBlobLen(intset *is) { return sizeof(intset) + intrev32ifbe(is->length) * intrev32ifbe(is->encoding); }
+
+Dense Execution        
+
+> Rule 5: All pointers used in the code should be checked to ensure they are not NULL before dereferencing them.
+> Verdict: F AIL
+> The code does not check if the pointer is is NULL before dereferencing it.
+
+Accelerated execution with KV reuse   
+
+> Rule 5: All pointers should be checked to ensure they are valid before dereferencing them.
+> Verdict: P ASS
+> The code does not dereference any pointers that may be NULL .
+
+Interpretation. This case is a direct missed finding. The expressions is->length and 
+
+is->encoding dereference is without a local NULL check, which the dense execution identifies. Under KV reuse, however, the validator reaches the opposite conclusion and returns P ASS . The target CWE-476 finding present under dense execution is therefore silenced under accelerated execution. The verdict boxes reproduce the validator outputs as generated, including their restatements of the rule text. These restatements may paraphrase the original policy wording rather than reproduce it verbatim. 20

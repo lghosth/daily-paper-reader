@@ -1,0 +1,1029 @@
+Title: Just Redefine the Portal: Freeing Agent Context Management from Prefix-Cache Awareness
+
+URL Source: https://arxiv.org/pdf/2612.19499v2
+
+Published Time: Sun, 20 Dec 2026 16:33:15 GMT
+
+Number of Pages: 20
+
+Markdown Content:
+# Just Redefine the Portal: Freeing Agent Context Management from Prefix-Cache Awareness 
+
+Ruoling Qi 1,2,∗,§ Yirui Liu 2,∗,† Xuaner Wu 2 Zimo Zhang 2 Yuxin Jin 2
+
+Jiawei Shao 2,† Yin Chen 21Shanghai Jiao Tong University 2Institute of Artificial Intelligence (TeleAI), China Telecom 
+
+Abstract 
+
+Multi-turn LLM agents rely on context management for con-cise prompts and prefix caching for KV-cache reuse. However, editing historical prompts breaks prefix matching and trig-gers recomputation, forcing prefix-aware heuristics that retain irrelevant context—hurting quality and inflating memory. We present PORTAL, a serving protocol and prefix-caching system built around a stateless, token-level visibility control primitive: the harness sends the unchanged prompt with a binary visibility sequence, while the engine preserves prefix reuse and attends only over visible tokens. PORTAL co-designs this interface with a shared two-color radix tree for compatibility with existing primitives, introduces a pool-scoped view_req_to_token table for FlashAttention-3 and CUDA-Graph execution over paged KV caches, and decou-ples GPU HBM eviction from radix-tree deletion for visibility-aware cache management. Evaluated in SGLang under ex-isting context policies across four models and real traces, PORTAL sustains ∼98% cache hit rates with comparable or higher pass rates, cuts uncached prefill by 63.3%–86.0%, and speeds up serving by 1.60 ×–2.45 × over re-prefill (1.62 ×–18.12 × over AKV) with <0.6% TPOT overhead. 
+
+1 Introduction 
+
+LLM applications have entered the agentic era. By inter-leaving thinking (LLM reasoning) with acting (tool use and environment interaction) [1], LLM-based agents now sup-port much richer, multi-turn tasks such as software develop-ment [2–5], web research [6–9], and computer use [10–12]. To meet the growing demand for serving such agentic work-loads effectively and efficiently, researchers and engineers have invested effort across different layers of the system. For example, at the agent-harness layer, context management techniques dynamically construct concise, task-relevant input                           
+
+> §Work done during an internship at TeleAI.
+> ∗Equal contribution.
+> †Corresponding author.
+> Ruoling Qi: qiruoling760@sjtu.edu.cn Yirui Liu: yiruiliu926@gmail.com Agent Harness Input
+> ABCD
+> (a) Existing Portal (Text Pruning)
+> text only (−B)
+> ACD
+> BCD
+> A
+> C’ D’ E
+> ACD𝐀 1
+> recompute
+> (b) PORTAL (Visibility Control)
+> text + visibility bits
+> ABCDEACD𝐀 𝐀
+> prefix hit skips B
+> Input Token New Token RadixTree Hit KV Recomputed KV
+> ABCD
+> [𝐀, 𝐀, 𝐀, 𝐀]
+
+Figure 1: Text pruning vs. visibility control. (a) Pruning B
+
+breaks the prefix after A, forcing C,D recomputation. (b) Send-ing the unchanged prompt with visibility bits [1,0,1,1] pre-serves a full prefix hit while masking B from attention. prompts to support effective LLM reasoning [13–15]. At the inference-system layer, prefix caching reuses KV caches to avoid redundant prefill computation, accelerating cross-turn inference [16–18]. As context management and prefix caching serve distinct responsibilities, a natural design choice is to decouple these two layers: harness designers focus purely on providing a concise, effective prompt to the LLM at each turn, while system designers focus on maximizing serving efficiency via prefix caching. However, naive decoupling breaks down in existing serving stacks: independent context management can undermine prefix caching. Context management routinely modifies historical text that the LLM has already processed— such as pruning outdated tool outputs, restoring previously removed content, or compacting earlier turns into summaries. Since prefix caching relies on an exact prefix match over the previously processed token sequence, such edits inevitably break the prefix, lowering the KV-cache hit rate and triggering redundant prefill computation (Figure 1(a)). To mitigate this, modern harness designers explicitly couple the two layers by adopting a prefix-aware design philosophy—instead of focusing purely on providing a con-cise, effective prompt at each turn, they also try to mini-mize prefix invalidation. For example, some harnesses de-lay pruning until the context reaches a length threshold or 1arXiv:2612.19499v2 [cs.AI] 17 Dec 2026 enough outdated content builds up, pruning it all at once to reduce how often the cached prefix is broken (e.g., An-thropic’s clear_at_least [19], OpenHands [4], and Gemini CLI [20]). Others go further by restricting edits to newly ap-pended outputs so that the historical prefix remains unchanged (e.g., Headroom [21]). While these prefix-aware heuristics help preserve cache hit rates, they incur two key costs. First, because the context is no longer pruned purely by semantic relevance, outdated or irrelevant content stays in the prompt, distracting the LLM’s attention and degrading reasoning qual-ity [22, 23]. Second, retaining unpruned history forces the inference engine to store and attend over a longer KV cache, increasing GPU memory pressure and attention overhead and thus degrading overall serving performance. Together, these limitations raise a natural question: 
+
+Can we free agent context management from prefix-caching constraints, enabling harnesses to construct more concise, task-relevant prompts at each turn while still preserving high KV-cache reuse and low memory overhead? 
+
+Key Insight. To answer this question, our key insight— as reflected in the title—is to redefine the portal (i.e., the serving interface) between the agent-harness layer and the inference-system layer. Instead of sending a pure text prompt, we introduce a visibility control primitive that allows the agent-harness layer to send an extra binary indicator sequence along with the text prompt. Each bit specifies whether the corresponding token in the prompt is visible or invisible in the current turn. Such a simple interface opens a new way to de-couple the harness and inference layers: the context manager can focus on selecting concise, task-relevant prompts simply by toggling visibility bits without modifying the prompt text; meanwhile, the inference engine can bypass prefix-breaking cache misses by matching prefixes against the unchanged prompt to preserve KV-cache reuse and applying visibility-masked sparse attention over the visible tokens specified by the context manager (Figure 1(b)). Note that because reused suffix KV caches retain their original representations and positions rather than being recomputed after masking, vis-ibility control is a distinct primitive rather than a bit-exact replica of text pruning; empirically, it achieves comparable or higher task quality across multi-turn agent benchmarks (§6.2), while remaining composable with exact pruning or compaction whenever needed. 
+
+Design Goal & Requirements. To turn our insight into practice, our goal is to design a new serving interface between the harness layer and the inference-system layer, together with a high-performance prefix-caching serving system, em-powering harness designers to build more effective context management policies with fewer prefix-caching constraints. Achieving this goal imposes the following key requirements: 
+
+R1: Token-Level Visibility Control Primitive. The portal should provide a token-level visibility control primitive rather than restricting visibility to coarse, fixed granularities (e.g., whole turns or system-defined blocks). Token-level control enables harnesses to precisely select task-relevant content— such as keeping key diagnostics while hiding verbose logs within a single tool output—instead of being forced to retain irrelevant text or discard useful information together. 
+
+R2: Compatibility with Existing Context Management Primitives. The new visibility control primitive should com-plement, rather than replace, existing prompt-modifying prim-itives (e.g., pruning, restoring, and compaction). Harness designers should be able to freely combine these primitives to meet their design needs. For example, as the LLM’s context window is finite, a harness can use visibility control in the early rounds and prune or compact the historical prompt when it grows too long. 
+
+R3: High Serving Efficiency in Latency and Memory. The underlying serving system must translate visibility control into tangible end-to-end gains over existing context manage-ment primitives such as pruning and restoring. Specifically, it should preserve high prefix-cache reuse for low time-to-first-token (TTFT) without hurting decoding speed (time-per-output-token, TPOT), while also freeing GPU HBM occupied by invisible KV caches so that GPU memory usage scales primarily with the visible context rather than the full history. Otherwise, adopting the new primitive brings little end-to-end benefit to agentic serving. 
+
+Our Approach & Contributions. We present PORTAL— to the best of our knowledge, the first prefix-caching serving system that natively supports a token-level visibility control primitive, freeing agent context management from prefix-caching constraints. At the protocol level, PORTAL co-designs a stateless serving interface—carrying the unchanged prompt, a per-turn binary visibility sequence, and a single switch indicator—with a shared two-color radix tree in the in-ference engine, enabling seamless compatibility with existing prompt-modifying primitives ( R2 ) without silent cache pol-lution (§3, Figure 3) or costly re-prefill. At the system level, PORTAL delivers both true token-level visibility ( R1 ) and high serving efficiency ( R3 ): (i) it introduces a pool-scoped 
+
+view_req_to_token table to enable paged KV-cache storage and token-level visibility-masked attention to remain com-patible with FlashAttention-3 (FA3) [24] and CUDA-Graph execution without KV copies, custom kernels, or decode slow-downs ( R1, R3 ); and (ii) it decouples GPU HBM KV-cache eviction from radix-tree node deletion to achieve efficient, visibility-aware KV-cache management under the new primi-tive, paired with sparse-aware scheduling to turn freed HBM into higher concurrency ( R3 ). We integrate PORTAL into SGLang [16] and evalu-ate it under existing context management policies using Qwen3-Coder-30B, Qwen3-Coder-Next, Qwen3.8-27B-FP8, Kimi-Linear-48B-A3B-Instruct and Qwen4-35B-A3B-FP8 on SWE-bench Verified [2], τ2-bench [25], AppWorld [26], and real multi-turn serving traces. Across agent benchmarks, PORTAL sustains ∼98% cache hit rates with comparable 2Operation Prior Context Active Prompt                       
+
+> O1. Prune
+> Selective drop B ACD
+> O2. Restore
+> Recall ABD
+> Crestored reinsert C ABCD
+> O3. Compact
+> Summarize ABCDrewrite
+> Visible Pruned Offloaded Summary
+> XDY
+> drop B reinsert C
+> ACDB
+
+Figure 2: Common context management operations in LLM agent frameworks. 
+
+or higher task pass rates, cutting uncached prefill tokens by 63.3%–86.0% on SWE-bench Verified and by 1.71 ×–3.45 ×
+
+on τ2-bench and AppWorld. In online serving, PORTAL de-livers 1.60 ×–2.45 × end-to-end speedups over re-prefill and 1.62 ×–18.12 × over AKV [27] (shrinking the radix tree by 98.4%), with negligible single-request decode TPOT over-head ( <0.6%). 
+
+2 Background 2.1 Agent Context Management 
+
+Modern LLM agents separate an agent-harness layer from the inference engine to manage the execution loop, tool inte-gration, guardrails, and context management [28–33]. As a core function of the agent harness, context management keeps long-running agents effective across dozens to hundreds of turns [2, 8, 13]. Because each tool call can append thousands of tokens of code, logs, or search results, unmanaged his-tory quickly overflows the model’s finite context window; even before reaching that limit, verbose or outdated outputs cause context rot [13, 23], distracting attention and degrading reasoning accuracy [22]. To address this, modern agent frameworks—such as Headroom [15], Letta (formerly MemGPT) [14], and LangChain [34]—actively construct a concise, task-relevant prompt from the accumulated interaction history at each turn. Their policies fall into three common operations ( O1–O3 ), illustrated in Figure 2: O1 (Selective Pruning) removes irrel-evant historical prompts, O2 (Restore) reinserts previously removed or offloaded prompts when needed later, and O3 
+
+(Compact) summarizes or rewrites earlier turns to shrink total length. 
+
+2.2 Prefix Cache Reuse 
+
+Modern LLMs predominantly adopt decoder-only causal ar-chitectures. During autoregressive generation, the KV cache of each token depends only on its preceding tokens and never changes as new tokens are appended. Consequently, any two requests sharing an identical prompt prefix produce the exact same KV cache for that prefix. Rather than recomputing this prefix from scratch, prefix caching stores and reuses the shared KV cache across requests, skipping redundant prefill compu-tation and substantially reducing TTFT. Prefix caching has be-come a foundational component of both open-source serving engines—such as SGLang’s RadixAttention [16] and vLLM’s automatic prefix caching [17]—and large-scale production serving platforms such as Mooncake [18] and DeepSeek’s persistent KV-cache infrastructure [35]. Prefix caching becomes even more critical in the agen-tic era. Multi-turn agentic workloads naturally create far more reuse opportunities: as an agent accumulates histori-cal prompts across turns and the harness repeatedly sends this shared history to the inference engine, prefix reuse can save substantial prefill latency and compute. This impor-tance is directly reflected in commercial APIs, where major providers offer steep price discounts for cached input tokens (Appendix A.1, Table 4) [36–40]. 
+
+2.3 Model-Aware Prefix Caching for Evolving Architectures 
+
+As LLM architectures and attention mechanisms evolve, prefix-caching systems increasingly need to adapt rather than rely on a single uniform design, both to accommodate new model structures and to achieve higher serving perfor-mance. Earlier prefix-caching systems rested on a two-part assumption: every preceding token participates in dense at-tention computation, and every layer in the model follows the same full-attention structure. Classic Transformer variants— including Multi-Head Attention [41], Multi-Query Atten-tion [42], and Grouped-Query Attention [43]—all satisfy this assumption. Recent long-context models break these two assumptions along both dimensions. First, sparse attention mechanisms— such as DeepSeek Sparse Attention [44], which selects only top-k historical tokens—break the dense-token assump-tion, as not every preceding token participates in atten-tion. Second, hybrid architectures —such as Qwen3.8 [45] and Kimi-Linear [46]—break the uniform-layer assumption by interleaving full-attention layers with linear layers like Gated DeltaNet (GDN), Kimi Delta Attention (KDA), and Mamba [47]. In response, modern serving systems actively adapt prefix caching to these architectures: DeepSeek-V4.1 tailors KV caching and bounded replay for sliding-window and sparse attention [35], SGLang’s unified radix cache man-ages full-attention KV caches alongside recurrent state check-points within a single prefix tree [48], and SuffixReplay en-ables checkpoint-free prefix reuse for hybrid LLMs [49]. Con-sequently, a practical prefix-caching system must remain com-patible with these evolving architectures rather than assuming uniform dense full attention; we detail how PORTAL adapts its design to hybrid and sparse-attention models in §5 and evaluate them in §6 and Appendix A.5. 
+
+3 Challenges 
+
+To decouple agent context management from prefix caching through a token-level visibility control primitive while sat-isfying R1–R3 , we must overcome three core challenges 3Hit KV Invisible KV New KV Recomputed KV Polluted Hit                         
+
+> Visibility Turn 𝐀 : [A,B,C] , mask [𝐀, 𝐀, 𝐀] → gen [𝐀, 𝐀, 𝐀]
+> ABCD*E*F*computed with Bhidden
+> Ordinary Turn 𝐀 + 𝐀 (Prune E): [𝐀, 𝐀, 𝐀, 𝐀, 𝐀] (expects full attention)
+> ABCD*F
+> prefix hit (includes polluted D* )recompute
+> naive match reuses D *!
+
+Figure 3: Silent cache pollution across primitives. Under naive prefix matching, Turn i+1’s pruning request mistakenly reuses D∗ computed with B hidden on Turn i.spanning the protocol and inference-engine layers. 
+
+C1: A Proper Portal Between the Harness and Inference Layers. Designing a clean interface between the harness layer and the inference system is challenging, as a poor de-sign choice can easily violate our design goals and require-ments. For example, passing only the unchanged prompt and binary indicator sequence appears sufficient for prefix match-ing and visibility-masked attention, yet it exposes a subtle compatibility hazard (violating R2 ). As shown in Figure 3, suppose Turn i applies visibility control to [A,B,C] with mask [1,0,1] (hiding B) to generate [D,E,F] , and Turn i+1switches to traditional pruning—removing E and sending 
+
+[A,B,C,D,F] under standard full-attention semantics. Un-der naive token-only matching, the engine reuses the masked KV cache of D, silently forcing traditional pruning to inherit visibility-masked semantics. A straightforward workaround— maintaining a separate radix tree for the visibility control primitive—can incur non-negligible overhead (violating R3 ): an agent may invoke visibility control at any turn, and once the context grows long, switching to a separate tree triggers costly re-prefill and consumes extra memory. On the other hand, asking the harness to pass richer cache-management information—such as tracking engine cache states or emit-ting stateful edit histories—would simply reintroduce another form of prefix-awareness, defeating our core design goal. 
+
+C2: Granularity Mismatch Between Token-Level Visi-bility and Paged Execution. Supporting token-level visi-bility conflicts with the fixed-size paged KV-cache manage-ment (e.g., P=64 tokens per page) [17] used by modern inference engines. Setting the physical page size to P=1naturally accommodates token-level visibility, but restricts the engine’s paging configuration and incurs well-known small-page overheads—including finer-grained data move-ment, memory fragmentation, higher KV-cache management costs, and radix-tree node inflation (violating R3 ). Conversely, asking the harness to align visibility boundaries to physical pages would reintroduce coupling to engine-internal paging configurations and sacrifice true token-level visibility when-ever semantic spans cross page boundaries (violating R1 ). 
+
+C3: KV-Cache Management Under the Visibility Primi-tive. Keeping prompts unchanged preserves prefix hits, but existing prefix caches manage GPU HBM strictly along the full matched prefix—updating LRU timestamps across the en-tire path and evicting bottom-up only from leaf nodes. Under the visibility primitive, this forces the KV caches of masked-out (invisible) tokens to stay resident in scarce GPU HBM whenever downstream visible suffixes remain active, wast-ing HBM capacity, crowding out active visible prefixes, and limiting serving concurrency (violating R3 ). Conversely, man-aging radix-tree eviction purely by which KV caches actually participate in attention would evict and delete invisible radix tree interior nodes ahead of their leaves, severing prefix paths and breaking suffix reuse. 
+
+4 Design 
+
+This section presents the design of PORTAL, organized into two parts that address C1–C3 . First, §4.1 introduces PORTAL’s protocol design —a stateless serving interface co-designed with a shared two-color radix tree and visibility-masked execution semantics ( C1 ). Second, §4.2 details POR-TAL’s system design , bridging the granularity mismatch between paged KV-cache storage and token-level visibility-masked attention for efficient FA3 and CUDA-Graph execu-tion ( C2 ), and introducing visibility-aware KV-cache man-agement with sparse-aware scheduling to keep invisible KV caches out of scarce GPU HBM without breaking prefix con-tinuity ( C3 ). 
+
+4.1 Protocol Design 
+
+To resolve C1 , PORTAL’s protocol is a lightweight interface– backend co-design : it keeps the serving interface simple so agent harnesses need not become aware of backend caching internals, while still providing the inference engine with just enough information to support all context primitives safely (R2 ) and efficiently (avoiding the overhead of a separate radix tree, R3 ). Our key idea rests on a simple observa-tion: although harnesses use diverse context management primitives ( O1–O3 and visibility control), from the inference engine’s perspective they fall into just two classes —standard full-attention primitives and visibility control. Accordingly, PORTAL pairs a minimal stateless interface (§4.1.1) with a shared two-color radix tree (§4.1.2), and defines dedicated execution semantics for visibility control (§4.1.3). 
+
+4.1.1 Stateless Interface 
+
+We design PORTAL’s serving interface as a self-contained 3-tuple. At the t-th turn, the harness layer sends (Ht ,Vt , st ) to the inference engine, where Ht = ( x0, . . . , xLt −1) is the prompt token sequence of length Lt , and Vt and st are dedicated to the visibility primitive: Vt = ( v0, . . . , vLt −1) ∈ { 0, 1}Lt is a binary visibility sequence ( v j = 1 means token x j is visible and v j = 0 otherwise), and st ∈ { 0, . . . , Lt − 1} is a switch indicator marking the last token index (0-indexed, inclusive) before the session switched from an ordinary primitive to vis-ibility control. For ordinary requests and traditional prompt-modifying primitives ( O1–O3 ), the harness simply passes the prompt in Ht and omits Vt and st , behaving identically to existing serving APIs. 4Visible Invisible Generated Switch 𝐀 𝐀 white (cached) black (cached) New (prefill/decode)                                                                                             
+
+> Ordinary Turn 𝐀 :
+> 𝐀 𝐀 ,𝐀 𝐀 omitted → gen [𝐀, 𝐀]
+> A
+> 0
+> B
+> 1
+> C
+> 2
+> DE
+> After Turn 𝐀:
+> match 𝐀𜀀𝐀𘐀𝐀[𝐀. . 𝐀] , append [𝐀, 𝐀] as 𝐀𜀀𝐀𘐀𝐀
+> A
+> 0
+> B
+> 1
+> C
+> 2
+> D
+> 3
+> E
+> 4
+> Visibility Turn 𝐀 + 𝐀 :
+> 𝐀 𝐀+1 = [𝐀, 𝐀, 𝐀, 𝐀, 𝐀], 𝐀 𝐀+1 = 4 → gen 𝐀
+> A
+> 0
+> B
+> 1
+> C
+> 2
+> D
+> 3
+> E
+> 4
+> si+1 = 4
+> F
+> After Turn 𝐀 + 1 :match 𝐀𜀀𝐀𘐀𝐀 (𝐀 ≤ 4) , append 𝐀 as 𝐀𖰀𝐀𙐀𝐀
+> ABCDEF
+> Visibility Turn 𝐀 + 𝐀 :
+> 𝐀 𝐀+2 =[𝐀, 𝐀, 𝐀, 𝐀, 𝐀, 𝐀] ,𝐀 𝐀+2 = 4 → [𝐀, 𝐀]
+> ABCDE
+> si+2 = 4
+> FGH
+> After Turn 𝐀 + 2 :match 𝐀𜀀𝐀𘐀𝐀 (𝐀 ≤ 4) + 𝐀𖰀𝐀𙐀𝐀 (𝐀 > 4), add [𝐀, 𝐀]
+> ABCDEFGH
+> Ordinary Turn 𝐀 + 𝐀 :
+> 𝐀 𝐀+3 ,𝐀 𝐀+3 omitted → gen [𝐀, 𝐀]
+> ABCDEFIJ
+> After Turn 𝐀 + 3 :match [𝐀. . 𝐀] , skip 𝐀(𝐀𖰀𝐀𙐀𝐀), branch 𝐀𜀀𝐀𘐀𝐀[𝐀, 𝐀, 𝐀]
+> ABCDEFGH
+> ✕
+> FIJ
+> recompute decode (a) Harness side: stateless request interface ( 𝐀 𝐀 , 𝐀 𝐀 , 𝐀 𝐀 ). (b) Inference-engine side: two-color radix tree evolution.
+> 01234501234501234
+
+Figure 4: Stateless interface and two-color radix tree across four turns. (a) Harness requests (Ht ,Vt , st ) switching between ordinary and visibility modes. (b) Shared two-color radix tree isolating white (unshaded) and black (shaded) nodes. Figure 4(a) illustrates a four-turn example. On Turn i,the harness uses an ordinary primitive with Hi = [A,B,C] 
+
+(omitting Vi, si) and receives output [D,E] . On Turn i+1, it switches to visibility control, sending Hi+1 = [A,B,C,D,E] ,
+
+Vi+1 = [1,0,1,1,1] (hiding B), and si+1 = 4 (the last 0-based index of the ordinary prefix [A..E] ), generat-ing F. On Turn i+2, it remains in visibility control with Hi+2 = [A,B,C,D,E,F] , updates the mask to Vi+2 =
+
+[1,1,1,0,1,1] (restoring B and hiding D), and keeps si+2 =
+
+4 unchanged since no primitive switch occurred, generating 
+
+[G,H] . Finally, on Turn i+3, the harness switches back to an ordinary primitive with Hi+3 = [A,B,C,D,E,F] and omits 
+
+Vi+3, si+3, generating [I,J] .
+
+4.1.2 Two-Color Radix Tree Data Structure 
+
+To manage prefix caches across all context primitives inside a single shared structure, PORTAL introduces a two-color radix tree . Keeping all primitives in one tree avoids the system overhead of building a separate radix tree for visibility control, while strict color isolation eliminates cross-primitive cache pollution. Crucially, the tree operates solely on the (Ht ,Vt , st )
+
+3-tuple and requires no extra information from the harness. 
+
+Coloring and Indexing Rules. Unlike standard radix trees, the two-color radix tree incorporates an extra 1-bit color into the match key of each node. This color distinguishes tree nodes computed under ordinary primitives ( white ) from those computed under the visibility primitive ( black ). Specif-ically, ordinary requests ( Vt , st omitted) color all prompt and generated tokens white , whereas visibility-controlled requests color tokens at indices p ≤ st white and all subse-quent tokens at p > st (both prompt and generated) black .Figure 4(b) illustrates this evolution: tokens produced in or-dinary Turn i ([D,E] ) are inserted as white , whereas tokens produced after switching to visibility control in Turns i+1and i+2 ( F, [G,H] ) are inserted as black ; when Turn i+3switches back to an ordinary primitive, it skips F(black ) and View                            
+
+> Turn 𝐀
+> RoPE Pos Cached KV
+> Page 0 Page 1
+> ABCDEFGHq
+> Attention skips Invisible
+> 01234567
+> ABCDEFGH
+> Visible Token Invisible Token Hit KV Cache New Token
+
+Canonical RadixTree (Key = 𝐀 𝐀 )FullComponent (GPU HBM KV) MambaComponent (Linear State)     
+
+> ABCDE
+
+Sparse Load & Evict (Full-Only)     
+
+> KV AKV B-1 -1 KV E
+
+Kept Intact on Exact Prefix 𝐀 𝐀     
+
+> SASBSCSDSE
+> GPU Executor
+
+FA3: page_size=1 Linear: State Wra 
+
+Figure 5: PORTAL’s visibility execution. Query q skips invisible tokens {D, E, F}, while subsequent visible tokens keep their original RoPE positions (6, 7) and reuse KV caches without recomputation. branches a separate white path for [F,I,J] .
+
+Lookup, Re-Prefill, and Insertion. Given (Ht ,Vt , st ), pre-fix lookup traverses a single deterministic path with zero multi-branch ambiguity: an ordinary request matches white 
+
+nodes throughout, whereas a visibility-controlled request matches white nodes for p ≤ st and switches to black nodes for p > st . When the longest prefix match ends at index 
+
+n < Lt −1, the uncached suffix (n, Lt −1] is re-prefilled before decoding. For an ordinary request, (n, Lt − 1] is re-prefilled unmasked and inserted as white . For a visibility-controlled request, in the common case ( n ≥ st ), the white prefix [0, st ]
+
+is already cached, so the engine re-prefills (n, Lt − 1] and decodes new outputs under the visibility mask Vt (§4.1.3)— establishing a new black state if earlier black entries were fully evicted—and inserts them as black ; in the cold or evicted-white case ( n < st ), the engine first re-prefills the missed white span (n, st ] unmasked and inserts it as white ,then re-prefills (st , Lt − 1] and decodes new outputs under 
+
+Vt as black . Because ordinary requests traverse only white 
+
+nodes and every white node has only unmasked white ances-tors, ordinary primitives remain numerically identical to exact full-attention execution, completely eliminating the silent cache pollution in Figure 3. 
+
+4.1.3 Execution Semantics under Visibility Control 
+
+When Vt and st are omitted, the inference engine executes standard causal full attention and exact prefix caching with zero changes. When visibility control is active ( Vt , st are provided), PORTAL applies visibility-masked attention (Fig-ure 5) while preserving original token positions so KV caches remain directly reusable across turns. Because existing KV caches of subsequent visible tokens are reused as originally computed rather than recomputed under the updated mask, outputs generated under visibility control differ numerically from physical text pruning—which is precisely why PORTAL isolates them as black nodes in the two-color radix tree (§4.1.2). Empirically, this reuse preserves end-to-end agent task quality (§6.2) while avoiding redundant prefill. 
+
+4.2 System Design 
+
+We build PORTAL on top of SGLang [16] to realize the proto-col and two-color radix tree in §4.1 while overcoming C2–C3 :token-level attention and incremental decoding over paged 5(a) Existing (w/o Visibility) (b) Broken Assumptions (w/ Visibility) (c) PORTAL (Decoupled View Table)                                                                                                                              
+
+> RadixTree
+> P=4
+> 8910 11 36 37 38 39 20 21 22 23
+> 8910 11 36 37 38 39 20 21 22 23
+> 𝐀𚰀𝐀_𝐀𛐀_𝐀𛐀𝐀𚰀𝐀 ✓A1 : 1-to-1 (all 12)
+> FA3 Page Table page_size=P
+> Page 2
+> 8910 11
+> Page 9
+> 36 37 38 39
+> Page 5
+> 20 21 22 23
+> ✓A2 (All-Visible) & ✓A3 (P-Aligned)
+> Fused GPU gather at stride = P (0 CPU)
+> RadixTree
+> P=4
+> 8910 11 36 37 38 39 20 21 22 23
+> 8
+> 1
+> 9
+> 1
+> 10
+> 1
+> 11
+> 0
+> 36
+> 0
+> 37
+> 0
+> 38
+> 0
+> 39
+> 0
+> 20
+> 1
+> 21
+> 1
+> 22
+> 1
+> 23
+> 1
+> 𝐀𚰀𝐀_𝐀𛐀_𝐀𛐀𝐀𚰀𝐀 ✓A1 : 1-to-1 (all 12)
+> ✕A2 (All-Visible) : 11, 36–39 leak into attention
+> ✓A3 (P-Aligned) : P-page boundaries preserved
+> FA3 Page Table page_size=P
+> Page 2 ( ✕)
+> 8910 11
+> Page 9 ( ✕)
+> 36 37 38 39
+> Page 5
+> 20 21 22 23
+> RadixTree
+> P=4
+> 8910 20 21 22 23
+> 𝐀𚰀𝐀_𝐀𛐀_𝐀𛐀𝐀𚰀𝐀 ✕A1 : 7 ≠ 12 (shifts RoPE)
+> ✓A2 (All-Visible) : only 7 visible slots stored
+> ✕A3 (P-Aligned) : mixed page (3≠P) breaks stride
+> FA3 Page Table ✕stride=P
+> Page 2+5 ( ✕)
+> 8910 20
+> Unaligned ( ✕)
+> 21 22 23
+> Empty
+> RadixTree
+> P=4
+> 8
+> 1
+> 9
+> 1
+> 10
+> 1
+> 11
+> 0
+> 36
+> 0
+> 37
+> 0
+> 38
+> 0
+> 39
+> 0
+> 20
+> 1
+> 21
+> 1
+> 22
+> 1
+> 23
+> 1
+> 𝐀𚰀𝐀_𝐀𛐀_𝐀𛐀𝐀𚰀𝐀 ✓A1 : all 12 IDs intact
+> 𝐀𛰀𚰀𘠀_𝐀𚰀𝐀_𝐀𛐀_𝐀𛐀𝐀𚰀𝐀 ✓A2 (GPU, 0 CPU)
+> 8910 20 21 22 23
+> FA3 Page Table page_size=1
+> stride=1
+> 8910 20 21 22 23
+> ✓A3 : 7 aligned 1-token logical pages (0 CPU)
+> Visible KV Slot Invisible KV Slot Visible View Slot ( view_req_to_token )
+> 8910 11 36 37 38 39 20 21 22 23 8910 11 36 37 38 39 20 21 22 23
+
+Figure 6: Decoupling engine assumptions for token-level visibility. (a) Without visibility, req_to_token satisfies A1–A3 .(b) With visibility, a single table violates either A2 (left) or A1 and A3 (right). (c) PORTAL preserves A1 in req_to_token 
+
+while satisfying A2–A3 via view_req_to_token and logical page_size = 1. KV caches (§4.2.1) and visibility-aware KV-cache manage-ment and scheduling (§4.2.2), before putting the end-to-end serving pipeline together (§4.2.3). 
+
+4.2.1 Token-Level Attention and Incremental Decoding 
+
+To resolve C2 , our design choice is to keep both: PORTAL keeps KV caches managed in standard large physical pages, while allowing the harness to send Vt at token granularity. To maintain high serving efficiency ( R3 ), PORTAL must pre-serve core inference-engine optimizations such as FA3 and CUDA Graph decoding rather than bypassing them. How-ever, token-level visibility breaks three implicit assumptions underlying how engines such as SGLang implement FA3 and CUDA Graphs, so a straightforward implementation either in-curs non-negligible overhead or breaks core engine semantics (RoPE and radix-tree updates). 
+
+Root Cause: Broken Engine Assumptions under Visibil-ity Control. As shown in Figure 6(a), SGLang maintains a persistent GPU req_to_token table that stores each active request’s physical KV slots under three implicit assumptions: • A1 (Canonical One-to-One Correspondence): the KV slots correspond one-to-one with the request’s prompt to-kens, ensuring that each row’s length equals the full prompt length. • A2 (All-Visible Participation): every stored KV slot in the 
+
+req_to_token table participates in attention computation. • A3 (Clean Page Alignment): the stored KV slots are neatly aligned to P-token physical page boundaries. 
+
+A1 guarantees correct RoPE positions for newly generated tokens and exact alignment when updating the radix tree upon request completion, while A2 and A3 let a fused GPU kernel build the stateless FA3 page table (used inside the CUDA Graph) by directly reading the req_to_token table at fixed 
+
+P-token intervals before each decode step, with zero CPU involvement. Token-level visibility breaks these assumptions. As shown in Figure 6(b)-left, keeping all matched KV slots in the 
+
+req_to_token table preserves A1 —retaining RoPE and radix-tree correctness—but inevitably includes invisible KV slots in the table; the CPU must therefore step in on each de-code step to ensure only visible KV slots enter the FA3 page table , which disrupts CPU–GPU overlap and degrades TPOT. Conversely, as shown in Figure 6(b)-right, writing only visible KV slots into the req_to_token table restores A2 without per-step CPU filtering, but violates both A1 and A3 : it shifts RoPE positions of newly generated tokens and breaks radix-tree updates upon request completion, and because visibility is specified at token rather than page granularity, the FA3 page table still cannot be loaded directly at P-token page boundaries. 
+
+Key idea: Decoupling Assumptions via a Pool-Scoped 
+
+view_req_to_token Table. Instead of heavy modifica-tions such as rewriting attention kernels, PORTAL takes a lightweight path to stay compatible with existing FA3 and CUDA Graph implementations. The key idea is that while RoPE, radix-tree updates, FA3, and CUDA Graphs rely on 
+
+A1–A3 , all three need not hold on the same req_to_token 
+
+table. In fact, RoPE positions and radix-tree updates depend only on A1 , whereas FA3 and CUDA Graph execution require only A2 and A3 . PORTAL therefore decouples them by in-troducing an extra GPU view_req_to_token table with the same pool-scoped structure as the req_to_token table. Un-der the visibility primitive, we ensure that the req_to_token 
+
+table satisfies A1 to guarantee RoPE and radix-tree correct-ness, while the view_req_to_token table satisfies A2 and 
+
+A3 to interface with FA3 and CUDA Graphs. 
+
+Maintaining view_req_to_token and 
+
+req_to_token . Specifically, as shown in Figure 6(c) for a request using the visibility primitive, after prefix lookup in the two-color radix tree, PORTAL writes all matched KV slot indices into the req_to_token table and only the visible KV slot indices into the view_req_to_token 
+
+table. As new KV caches are computed, every KV slot index is written to the req_to_token table by default, whereas only visible KV slot indices are appended to the 
+
+view_req_to_token table (since newly decoded tokens are visible by default, decoding requires no visibility check and simply appends each new KV slot index to both tables). 6Throughout the request’s entire lifecycle, the req_to_token 
+
+table therefore maintains A1 , and the view_req_to_token 
+
+table maintains A2 . However, this alone is not yet sufficient for A3 : because our design pairs page-level KV storage (P > 1) with token-level visibility masks, mixed pages break 
+
+P-token page alignment. To restore A3 , PORTAL exploits the fact that FA3 and CUDA Graphs can execute at a logical page size ( FA3_page_size ) independent of the KV cache’s physical page size P: whenever a batch contains mixed pages, PORTAL sets FA3_page_size = 1, turning every KV slot in the view_req_to_token table into a cleanly aligned 1-token logical page. 
+
+Dual-Granularity CUDA Graph Decoding. Because FA3 requires FA3_page_size = 1 only when a batch contains mixed pages, whereas batches without mixed pages (ordi-nary requests or page-aligned visibility masks) can execute at FA3_page_size = P, PORTAL pre-captures batch-size-bucketed decoding CUDA Graphs for both FA3_page_size =
+
+P and FA3_page_size = 1. Whenever a batch has no mixed pages, PORTAL stays on the FA3_page_size = P CUDA Graph path, with zero overhead for ordinary requests. For visibility requests, a fused GPU kernel reads active rows di-rectly from view_req_to_token —at stride 1 when mixed pages exist or stride P when page-aligned, falling back to 
+
+req_to_token for ordinary requests in the same batch—into the stateless FA3 page table before graph replay, with zero CPU involvement. 
+
+Overhead Analysis. The additional overhead of this design is negligible across all dimensions: (i) the 
+
+view_req_to_token table has the same compact size as the existing req_to_token table (storing only 4-byte KV slot indices shared across all layers, occupying < 0.2% of GPU HBM); (ii) the view_req_to_token table is materialized once on the GPU at the prefill-to-decode boundary and up-dated in place on the GPU on each decode step, avoiding per-step CPU filtering and remaining immune to continuous-batching shifts; and (iii) because physical KV caches remain laid out contiguously inside P-token pages, executing FA3 under FA3_page_size = 1 incurs negligible kernel regression (§6.5), keeping single-request decode TPOT overhead below 0.6% of native execution. 
+
+4.2.2 Visibility-Aware KV Cache Management Key idea: To resolve C3 , PORTAL decouples GPU HBM KV-cache eviction from radix-tree node deletion , while re-taining LRU as the underlying policy for both. Specifically, GPU HBM KV-cache pages update their LRU timestamps based on whether their KV caches participate in attention, whereas radix-tree nodes retain the existing prefix-match, leaf-only LRU policy. This allows PORTAL to evict invis-ible interior KV-cache pages from scarce GPU HBM while ensuring that the radix tree never contains empty interior nodes—preserving prefix continuity and avoiding recompu-tation on restore. Based on this idea, PORTAL coordinates prefix matching ( 1⃝), sparse loading ( 2⃝), and two-tier HBM (a) ① Prefix Match & ② Sparse Load (b) ③ Two-tier HBM Eviction                                                 
+
+> Input (𝐀 𝐀 , 𝐀 𝐀 ). 12567
+> ①Match DRAM 12345678
+> KV 12345678
+> HBM
+> KV 1275, 6 → -1
+> ✕✕skip ②load DRAM Tree LRU (Leaf-Only)
+> Cold Hot
+> 487
+> HBM HBM LRU (Unified)
+> Cold Hot (refresh)
+> 53127
+> KV
+> 12375
+> ③Evict
+> Visible KV Mixed KV Invisible KV Freed (-1) DRAM KV RadixTree
+> 53
+
+Figure 7: Visibility-aware KV-cache management. 
+
+> 1
+
+⃝ Canonical lookup on Ht ; 2⃝ sparse loading skips invis-ible pages ( 6,7 ) as −1 placeholders; 3⃝ HBM eviction frees invisible interior pages while retaining tree nodes and DRAM backups. eviction ( 3⃝) (Figure 7), paired with a lightweight sparse-aware scheduling adaptation. 
+
+Canonical Prefix Matching and Visibility-Aware Sparse Loading ( 1⃝– 2⃝). During prefix lookup ( 1⃝), PORTAL matches the input prompt Ht with the radix tree. For matched prefix pages residing only in DRAM ( 2⃝), PORTAL inspects each physical page against the visibility sequence Vt : visible 
+
+and mixed pages (containing at least one visible token) are loaded into GPU HBM via HiCache’s layer-pipelined asyn-chronous transfer, whereas fully invisible pages are skipped without allocating GPU HBM KV slots. When populating the request’s req_to_token table, PORTAL writes the allo-cated GPU HBM KV slot IDs for visible and mixed pages, and fills a sentinel value −1 for skipped DRAM-only invisible pages. Thanks to the decoupled table design in §4.2.1, this −1placeholder preserves canonical one-to-one token indexing without holding any GPU HBM KV slots, while remaining safe because view_req_to_token collects only visible KV slots and attention kernels never dereference −1. 
+
+Visibility-Aware Cooling and Two-Tier Interior HBM Eviction ( 3⃝). To keep invisible KV caches colder than active visible ones in GPU HBM, PORTAL updates HBM LRU timestamps only for visible and mixed pages—rather than refreshing the entire matched prefix path on lookup—so in-visible pages naturally cool down faster than active visible pages within the same session. Under GPU HBM pressure, PORTAL frees the GPU HBM KV slots of fully invisible interior pages (whose backups reside in DRAM) in two tiers, without deleting their radix-tree nodes: • Tier-1 (Unlocked Eviction). Unlocked fully invisible in-terior pages ( lock_ref = 0) share the same LRU priority order as unlocked leaf pages. Across sessions, older cold trajectories are evicted before hot ones; within a session, older invisible interior pages are evicted before hotter visi-ble leaves by freeing only their GPU HBM KV slots while preserving their radix-tree nodes and DRAM backups. • Tier-2 (Eviction under Active Requests). Active requests lock their entire canonical prefix path ( lock_ref +1) to keep the tree path stable, while incrementing a per-node 
+
+hidden_lock_ref counter for pages they completely hide. When Tier-1 cannot satisfy HBM demand, PORTAL se-7lects pages hidden by every active request sharing them (0 < hidden_lock_ref == lock_ref ) that have DRAM backups and no in-flight GPU access, frees their GPU HBM KV slots, and overwrites the corresponding entries in those active requests’ req_to_token tables with −1. Be-cause live decoding reads from the view_req_to_token 
+
+table (§4.2.1), overwriting hidden canonical entries with 
+
+−1 never disrupts active execution. Whenever previously hidden tokens become visible again, their KV caches are reloaded directly from their intact DRAM backups without recomputation. 
+
+Coordinating Scheduling with Sparse HBM Residency. 
+
+Because skipping or evicting invisible interior pages leaves non-contiguous GPU HBM residency along a radix-tree path, SGLang’s native longest-prefix scheduler stops count-ing HBM hits at the first missing interior page, and strict head-of-line admission can leave freed HBM idle behind a large queued request. To turn freed HBM into higher con-currency, PORTAL adapts scheduling with three lightweight rules: (i) it groups waiting requests by shared prefix and counts cached tokens across missing interior pages, prioritiz-ing groups sharing prefixes with the running batch or retain-ing more HBM cache; (ii) within a DRAM-resident group, it schedules requests with more visible pages first so later requests reuse the loaded HBM pages; and (iii) when the head request exceeds remaining HBM, it backfills smaller fitting requests (allowing each blocked request to be bypassed at most once to avoid starvation). 
+
+4.2.3 Putting It All Together 
+
+Figure 8 summarizes the end-to-end architecture of POR-TAL. At each turn, the agent harness sends the stateless 3-tuple (Ht ,Vt , st ) across the PORTAL interface (§4.1.1); or-dinary requests omit Vt and st and follow SGLang’s native path with zero overhead. For visibility-controlled requests, the inference engine performs deterministic prefix lookup in the shared two-color radix tree (§4.1.2), isolating black 
+
+visibility-controlled KV caches from white ordinary prefixes while preserving canonical prefix hits. During cache loading and scheduling, PORTAL’s visibility-aware KV-cache man-ager loads only visible and mixed pages from DRAM, skips or evicts fully invisible interior pages from GPU HBM with-out deleting their radix-tree nodes or DRAM backups, and uses sparse-aware scheduling to batch requests into the freed HBM (§4.2.2). Finally, the GPU worker populates the canon-ical req_to_token table (preserving RoPE and radix-tree alignment) alongside the pool-scoped view_req_to_token 
+
+table, and executes visibility-masked attention (§4.1.3) via dual-granularity FA3 CUDA Graphs (§4.2.1). 
+
+5 Implementation 
+
+SGLang Integration. We implement PORTAL on top of SGLang [16], building directly on its hierarchical radix cache (UnifiedRadixCache and HiCache ), scheduler, and FA3 back-end. PORTAL requires no modifications to FA3 CUDA DRAM HBM                
+
+> Request
+> CPU
+> Scheduler & Cache Mgr
+> GPU
+> CUDA Graph
+> Execution
+> Two-Color Radix Tree
+> 12345678
+> KV Cache (Hot → Cold LRU)
+> Warm Backup Cold (LRU)
+> 12583647
+> 𝐀𝐀𝐀𝐀_𝐀𝐀𝐀_𝐀𛐀_𝐀𛐀𝐀𝐀𝐀 𝐀𝐀𝐀_𝐀𛐀_𝐀𛐀𝐀𝐀𝐀
+> KV Cache (Hot → Cold LRU)
+> Hot (Active)
+> 1258
+> Cold (Hidden)
+> 36
+> Delete
+> Visibility-Aware KV Cache Management
+> Visibility mask
+
+Figure 8: End-to-end architecture of PORTAL. 
+
+kernels: it switches between logical FA3_page_size = P and 
+
+FA3_page_size = 1 via zero-copy tensor views over the same physical P-token KV-cache pool, and captures both execution paths in batch-size-bucketed decoding CUDA Graphs. On the serving frontend, PORTAL exposes the stateless (Ht ,Vt , st )
+
+interface through SGLang’s OpenAI-compatible HTTP API (compactly encoding Vt as visible token intervals on the wire); requests that omit Vt and st bypass all visibility logic and exe-cute on SGLang’s native path with zero overhead. 
+
+Supporting Hybrid Architectures. Modern hybrid mod-els (e.g., Qwen3.8 [45]) interleave full-attention layers with linear or recurrent layers such as GDN and Mamba. In SGLang’s UnifiedRadixCache , each tree node maintains two state components: a memory-intensive full-attention compo-nent ( FullComponent ) storing token-level KV caches, and a compact recurrent component ( MambaComponent ) storing state checkpoints that summarize the contiguous prefix. Un-like token-addressable KV caches, recurrent checkpoints can-not be selectively masked or evicted at arbitrary interior tokens without invalidating their values. PORTAL therefore applies visibility-aware sparse loading and two-tier HBM eviction (§4.2.2) exclusively to FullComponent , while keeping Mam-baComponent checkpoints intact along their canonical pre-fixes. During decoding, both layer types are captured inside a single unified CUDA Graph: full-attention layers read from the pool-scoped view_req_to_token table (§4.2.1), while recurrent layers continue reading SGLang’s native canonical state buffers. 
+
+Supporting Sparse-Attention Architectures. PORTAL also extends naturally to native sparse-attention models (e.g., Qwen4, evaluated in Appendix A.5), which pair paged KV caches with an auxiliary token-level indexer to select top-k his-torical tokens for attention. PORTAL applies the same pool-scoped view_req_to_token table and selective DRAM-to-GPU loading to the sparse-attention indexer: invisible tokens are excluded from both the indexer’s top-k candidate selec-tion and the subsequent sparse attention computation, while preserving canonical prefix matching and CUDA-Graph de-coding. 86 Evaluation 
+
+We evaluate PORTAL across full-attention and hybrid mod-els against our design requirements and goals ( R1–R3 ): task effectiveness and prefix reuse across context policies (§6.2), end-to-end online serving latency, throughput, and cache sta-bility (§6.3), ablation studies and workload sensitivity (§6.4), and kernel and view-execution overhead (§6.5). 
+
+6.1 Experimental Setup 
+
+Models and hardware. We evaluate four open-weight models spanning pure full-attention and hybrid architectures: Qwen3-Coder-30B-A3B [50], a full-attention MoE model, alongside three hybrid models— Qwen3.8-27B-FP8 [45] and Qwen3-Coder-Next [51] using GDN, and Kimi-Linear-48B-A3B 
+
+using KDA [46] (Appendix A.5 further evaluates Qwen4-35B-A3B-FP8 [52]). All serving experiments run at T P = 4on four NVLink-connected NVIDIA H100 80 GB GPUs with 2.0 TiB of host DRAM and a 24 GB HiCache L2 pinned pool. 
+
+Systems and baselines. PORTAL, Full , and Repre-fill build on SGLang 0.5.22 over Python 3.12.3, Py-Torch 2.14.1, CUDA 13.0, sglang-kernel 0.4.9, FlashIn-fer 0.7.1, and Triton 3.8.0, using physical page size P = 64, FA3, UnifiedRadixCache , HiCache L2, and Decode CUDA Graphs by default. Full executes unmodified canonical his-tories Ht with all tokens visible, whereas Reprefill physi-cally removes hidden spans from the prompt and re-prefills the truncated context through native SGLang. For compar-ison with AKV [27], we run official akv-system 0.1.0 
+
+on SGLang 0.5.20+akv under identical hardware settings; because AKV restricts KV storage to P = 1 in HBM-only memory without HiCache L2 or hybrid-model support, §6.3 also evaluates matching P = 1 HBM-only configurations of 
+
+Reprefill and PORTAL. To isolate each design, we evaluate three variants: PORTAL w/o Sched retains two-color pre-fix matching, persistent view execution, and visibility-aware cache reclamation under SGLang’s native longest-prefix scheduler; PORTAL w/o Cache disables visibility-aware sparse loading and hidden page eviction while keeping sparse-aware scheduling; and PORTAL w/o Cache&Sched dis-ables both cache reclamation and scheduler adaptation, re-taining only two-color prefix matching and token-level view execution (§4.2.1). 
+
+Workloads and metrics. We evaluate task effective-ness and cache reuse on SWE-bench Lite and Verified [2] (swe-bench-mini ) under three policies— Full , Delete (hiding tool outputs older than the latest three rounds), and Head-room [15]—as well as on τ2-bench dual-control tasks [25] and AppWorld coding tasks [26] under unified Headroom pol-icy. To complement these selective pruning ( O1 ) workloads, we evaluate dynamic context restore ( O2 ) on asynchronous tool-use sessions from AsyncTool [53]. All systems execute identical agent loops and context policy decisions. For online serving, we replay two multi-turn trajectories on Qwen3-Coder-30B and Qwen3.8-27B-FP8: a 1,063-turn, Table 1: Policy-Execution results on Qwen3-Coder-30B.                          
+
+> Dataset Method Pass ↑CHR ↑
+> SWE-bench Lite Full 28.62 98.35 Delete-AKV 27.66 -0.96 96.99 Delete-PORTAL 27.95 -0.67 97.22 Headroom-AKV 30.00 +1.38 97.68 Headroom-PORTAL 31.21 +2.59 98.28 SWE-bench Verified Full 36.60 98.30 Delete-AKV 33.20 -3.40 97.02 Delete-PORTAL 34.40 -2.20 98.33 Headroom-AKV 35.00 -1.60 97.70 Headroom-PORTAL 38.80 +2.20 98.27
+
+Table 2: Task effectiveness and cache hit rate (CHR) on τ2-bench, AppWorld, and AsyncTool.                                                       
+
+> Model Method τ2-bench AppWorld
+> Pass ↑CHR ↑Pass ↑CHR ↑
+> Qwen3.8-27B-FP8 Full 42.09 92.35 72.62 90.43 Reprefill 37.05 88.69 70.83 82.00 PORTAL 41.37 92.74 69.64 90.94 Qwen3-Coder-30B Full 29.50 89.70 16.07 91.87 AKV 26.62 84.51 15.48 84.76 Reprefill 24.10 86.00 14.88 77.99 PORTAL 26.98 90.84 16.67 91.57
+> AsyncTool (Recall) Func F1 ↑Param F1 ↑CHR ↑
+> Qwen3-Coder-30B Full 86.61 78.58 94.52 Reprefill 84.36 76.33 83.24 PORTAL 85.36 77.98 94.41
+
+94K-token repository trace (56% average hidden context) and a 245-turn, 36K-token SWE-bench trace (14% average hid-den context). Offline benchmarks report task pass rate (or F1 on AsyncTool), cache hit rate (CHR) over visible prompt tokens ( ∑ j v j), and uncached prefill tokens. Online serving measures replay wall time, output throughput, mean TTFT, normalized E2E latency, visible prompt token source break-down (direct HBM hits, DRAM H2D reloads, and GPU re-computation), average decode batch size, and radix tree node count. Microbenchmarks report sparse FA3 kernel speedup and single-request ( bs = 1) TTFT and decode TPOT. 
+
+6.2 Task Effectiveness and Prefix Reuse 
+
+Task Accuracy and Cache Hit Rate. Tables 1 and 2 (with four-model SWE-bench results in Appendix A.2) evaluate task quality and CHR across selective pruning ( O1 ) and re-store ( O2 ) benchmarks. Physically deleting or re-inserting historical spans in Reprefill breaks prefix continuity, dropping CHR by 6–14 percentage points across workloads. By decou-pling turn-level visibility Vt from canonical storage Ht in the two-color radix tree, PORTAL restores near Full cache reuse. Meanwhile, PORTAL maintains task effectiveness compa-rable to Reprefill across benchmarks, while outperforming AKV in both pass rate and CHR. 
+
+Prefill Computation Savings. Preserving canonical pre-fix hits translates directly into reduced prefill work. Across 9Headroom Delete                
+
+> 010 20 30
+> Uncached prefill tokens (M)
+> 22.34 23.86
+> 7.43 8.75
+> −66.75% −63.34%
+> Reprefill PORTAL
+> Qwen3.8-27B-FP8
+> SWE-bench Verified Headroom Delete
+> 010 20 30
+> Uncached prefill tokens (M)
+> 24.32 23.86
+> 7.61 7.95
+> −68.72% −66.66%
+> Reprefill PORTAL
+> Qwen3-Coder-30B-A3B
+> SWE-bench Verified Headroom Delete
+> 040 80 120
+> Uncached prefill tokens (M)
+> 92.12 44.12
+> 12.95 12.11
+> −85.95% −72.55%
+> Reprefill PORTAL
+> Kimi-Linear-48B-A3B
+> SWE-bench Verified Headroom Delete
+> 040 80 120
+> Uncached prefill tokens (M)
+> 85.43 46.75
+> 16.00 16.56
+> −81.27% −64.57%
+> Reprefill PORTAL
+> Qwen3-Coder-Next
+> SWE-bench Verified
+
+Figure 9: Prefill token savings on SWE-bench Verified. all four models on SWE-bench Verified, PORTAL cuts un-cached prefill tokens by 66.8%–86.0% under Headroom and 63.3%–72.6% under Delete , eliminating the repeated suffix recomputation that Reprefill incurs after every historical edit. 
+
+6.3 Online Serving Performance 
+
+Long-Context Serving and HBM Residency. On the 94K repository trace (Figure 10), PORTAL achieves 1 .77 ×–2.24 × and 2 .12 ×–2 .50 × replay speedups over Reprefill on Qwen3-Coder-30B and Qwen3.8-27B-FP8, keeping mean TTFT well below 1.0 s across all concurrencies. Panel (c) reveals why prefix matching alone is insufficient. While 
+
+Reprefill recomputes ∼71% of visible prompt tokens on the GPU, naive prefix reuse (PORTAL w/o Cache&Sched ) suf-fers even worse TTFT at high concurrency ( C = 6): unfreed hidden KV pages occupy HBM and evict active visible pre-fixes to host DRAM, forcing 74%–95% of visible tokens to stall on H2D reloads. By reclaiming hidden interior pages into −1 and skipping hidden DRAM loads, PORTAL keeps hot visible working sets resident in HBM—sustaining 98% direct HBM hits at C = 3 and 40%–56% even when C = 6exceeds HBM capacity. 
+
+Concurrency Scaling under Tight HBM. Figure 11 eval-uates the 36K SWE-bench trace, where only 14% of context is hidden and every masked turn produces mixed pages. At 82K HBM (Panel a), PORTAL improves output throughput by 49%–72% over Reprefill and by 26%–31% over POR-TAL w/o Cache&Sched . Under tighter HBM budgets at batch size 16 (Panel b), both baselines suffer severe head-of-line blocking that drops the average decode batch size to near 1. In contrast, PORTAL reclaims hidden pages and back-fills waiting requests to maintain an average decode batch size of 3.2–3.6, cutting normalized latency in half and achieving 2.15 ×–2 .45 × faster replay. 
+
+Comparison with AKV. Figure 12 compares PORTAL against AKV and Reprefill on Qwen3-Coder-30B. Under AKV’s required P = 1, HBM-only setting, PORTAL already runs 1 .35 ×–6 .16 × faster (Panel c), as AKV’s per-turn evic-tion breaks prefix continuity and triggers massive prefill re-computation (Panel a). Moreover, P = 1 token-level indexing bloats AKV’s and forked Reprefill ’s radix trees to hundreds of thousands or millions of nodes (Panel b). Decoupling token-level logical views from P = 64 physical pages with HiCache L2 shrinks PORTAL’s radix tree by 98.4% and achieves 1.62 ×–18 .12 × end-to-end speedups over AKV. 
+
+Cache Stability under Context Recall. Figure 13 tracks index growth under repeated O2 restores on AsyncTool. Restoring pruned spans in Reprefill shifts subsequent token positions and repeatedly forks new radix branches. In con-trast, PORTAL reloads recalled DRAM pages into existing 
+
+−1 virtual slots along a single canonical path, cutting both total and active cache footprints by half. 
+
+6.4 Design Breakdown and Sensitivity 
+
+Cache Reclamation and Sparse Scheduling. Figure 14 iso-lates visibility-aware caching and sparse-aware scheduling. On the uniform length 94K workload (Panels a–b), preserving prefixes without reclamation (PORTAL w/o Cache&Sched )pins hidden pages in HBM, influencing decode batch size and offering no wall-time gain over Reprefill ; enabling hidden-page reclamation (PORTAL w/o Sched ) triples decode con-currency and cuts replay time by 43%–56%. Adding sparse-aware scheduling addresses the scheduling side effects of −1interior holes: counting resident tokens across holes improves HBM hit ranking and lowers median TTFT on 94K, while backfilling reclaimed HBM under variable-length 36K con-tention (Panels c–d) eliminates head-of-line blocking and cuts wall time by an additional 19%–50%. Cache reclamation thus frees GPU memory, while sparse scheduling converts that headroom into higher HBM hits and concurrency. 
+
+Sensitivity to Hidden Context Ratio. Figure 15 shows performance across hidden-context ratios on the 94K trace. As more context is hidden, PORTAL’s advantage widens: without reclamation (PORTAL w/o Cache&Sched ), hidden pages crowd out hot visible prefixes in HBM, while without sparse scheduling (PORTAL w/o Sched ), interior −1 holes mislead native longest-prefix ranking once hiding exceeds 35%. Combining both mechanisms keeps visible HBM hit rates high across all settings, cutting mean TTFT by 1 .9×–2.5× over Reprefill at ≥55% hiding. 
+
+Sensitivity to Physical Page Size. Figure 16 sweeps phys-ical page size from P = 1 to 1 ,024 on the tight-HBM 36K workload. PORTAL reduces mean TTFT by 2 .65 ×–3 .10 ×
+
+at BS = 16 and maintains 5 × fewer radix tree nodes than 
+
+Reprefill across all page sizes. Smaller pages ( P = 1) incur higher radix tree and DMA metadata overhead, whereas larger pages ( P = 1,024) produce more unreclaimable mixed pages. 
+
+6.5 Execution Overhead and Microbench-marks 
+
+Sparse FA3 Kernel Speedup. Figure 17 benchmarks FA3 attention across 16K–128K contexts for decoding ( q = 1) and incremental prefill ( Extend , q = 512). At 0% hiding, PORTAL matches native FA3 with no indexing penalty; as the hidden ratio increases, reading only visible physical slots skips masked KV blocks and scales speedup closely with the 10 0200 400 
+
+> Qwen3-Coder-30B Time (s)
+
+(a) Replay Wall Time (↓)    
+
+> 2.21× 2.24× 1.77× 2.04×
+
+01
+
+> TTFT (s)
+
+(b) Mean TTFT (↓) 
+
+> 1s SLO
+
+025 50 75 100    
+
+> Prompt Share (%)
+> 98K, C=3 115K, C=3 115K, C=6 131K, C=6
+
+(c) Token Source Breakdown 
+
+> 98K C=3 115K C=3 115K C=6 131K C=6
+
+0500    
+
+> Qwen3.8-27B-FP8 Time (s)
+> 2.49× 2.50× 2.12× 2.41×
+> 98K C=3 115K C=3 115K C=6 131K C=6
+
+02
+
+> TTFT (s)
+> 1s SLO
+> Reprefill w/o Cache&Sched PORTAL Reprefill w/o Cache&Sched PORTAL Reprefill w/o Cache&Sched PORTAL Reprefill w/o Cache&Sched PORTAL
+
+025 50 75 100 
+
+> Prompt Share (%)
+
+HBM Token Capacity Budget & Session Concurrency (C)      
+
+> Reprefill (SGLang) PORTAL w/o Cache&Sched PORTAL HBM Hit DRAM H2D Recompute
+
+Figure 10: Long-context serving on the 94K repository trace. Replay wall time, mean TTFT, and visible prompt token source breakdown across direct HBM hits, DRAM H2D reloads, and GPU recomputation over HBM budgets and session concurrencies on Qwen3-Coder-30B and Qwen3.8-27B-FP8. 1 2 4 8
+
+0250 500 
+
+> Qwen3-Coder-30B Tok/s ↑
+
++49% 
+
+(a) Scaling (82K) 
+
+0100 200  
+
+> Wall Time (s) ↓
+> 2.15× 2.26×
+
+(b) Tight HBM (BS=16) 
+
+1 4 8
+
+Batch Size (BS) 
+
+400 200 0
+
+> Qwen3.8-27B-FP8
+> Tok/s ↑
+
++72% 
+
+49K BS=16 41K BS=16 
+
+0200 400  
+
+> Wall Time (s) ↓
+> 2.45× 2.33×
+
+Reprefill PORTAL w/o Cache&Sched PORTAL 
+
+Figure 11: Concurrency scaling and tight-HBM contention. Table 3: Single-Request Latency. Mean TTFT and decode TPOT at bs = 1 on the 36K SWE-bench trace (82K HBM budget, T P = 4). 
+
+Model Method TTFT (ms) ↓ TPOT (ms) ↓
+
+Qwen3-Coder-30B Reprefill 126.6 3.63 PORTAL 85.3 3.64 Qwen3.8-27B-FP8 Reprefill 265.5 5.68 PORTAL 140.3 5.71 
+
+ideal reduction in attended tokens. 
+
+Single-Request Latency and View Overhead. Ta-ble 3 isolates execution-path overhead at bs = 1 on the 36K trace without queueing or eviction. Materializing 
+
+view_req_to_token once at turn boundaries and updating it alongside req_to_token inside pre-captured CUDA Graphs keeps decode TPOT within 0.3%–0.5% ( +0.01–0 .03 ms) of native SGLang across full-attention and hybrid models, while canonical prefix reuse cuts mean TTFT by 32.6%–47.2%. 
+
+7 Related Work 
+
+Agent Context Management. MemGPT [14] manages con-text through a hierarchical memory system, while Head-room [15] and LangChain [34] provide context compression 36K, C=8 36K, C=16 94K, C=6 
+
+0.3 110 100       
+
+> Tokens (M) ↓
+> 3.56 5.63 24.2 1.88 1.87 19.1 3.74 6.12 53.9 2.12 1.69 35.0
+> 0.41 0.49 0.60
+
+(a) Recomputed Prefill Tokens 
+
+36K 94K 
+
+10K 100K 1M 10M    
+
+> Nodes ↓  1.8M 19.1M 28.7K 298K 367K 564K 367K 563K
+> 5.7K 8.8K
+
+(b) Constructed RadixTree Size 
+
+36K, C=8 36K, C=16 94K, C=6 
+
+100 300 1,000 3,000       
+
+> Time (s) ↓
+> 286 247 426 126 200 401 141 261 4,145 105 95 672
+> 87 90 229
+
+(c) End-to-End Serving Time   
+
+> Reprefill (P=1) AKV (P=1) Reprefill (P=64) PORTAL (P=64) PORTAL (P=1) AKV (P=64)
+
+Figure 12: Comparison with AKV and Reprefill. Recom-puted prefill tokens, radix-tree size, and replay wall time on Qwen3-Coder-30B across 36K and 94K traces. and editing mechanisms. The Complexity Trap [54] compares observation masking with summarization, AgentDiet [55] removes redundant trajectory content, and AgentFold [56] learns to consolidate agent history at multiple scales. Unlike 0 180 360 540 
+
+> Cumulative Recalls
+> 0300 600 900
+> Tree Nodes
+> 949 (29.7×) 32 (flat)
+
+(a) Tree Fork Explosion (↓)  
+
+> Total Active (C=10) 080 160 240
+> Size (GB)
+> 208 69
+> 103 34
+
+(b) Tree Footprint (↓)  
+
+> Reprefill PORTAL
+
+Figure 13: Cache stability under context recall. Radix-tree growth and cache footprint across repeated O2 recalls on AsyncTool. 11 0 200 400         
+
+> Reprefill PORTAL w/o Cache PORTAL
+> +0.1% -2% +1.3%
+> (a) Qwen3-Coder-30B · 94K
+> 0200 400 600
+> -0.2% -15% +4%
+> (b) Qwen3.8-27B-FP8 · 94K
+> 0100 200
+> Wall Time (s) ←
+> Reprefill PORTAL w/o Cache PORTAL
+> -32% -49% -50%
+> (c) Qwen3-Coder-30B · 36K
+> 0100 200
+> Wall Time (s) ←
+> -17% -32% -19%
+> (d) Qwen3.8-27B-FP8 · 36K
+> w/o Sched (Native) w/ Sched (PORTAL)
+
+Figure 14: Cache and scheduling ablation. 0123
+
+> Qwen3-Coder-30B TTFT (s)
+> 1.9×
+
+(a) Mean TTFT (↓) 
+
+> Reprefill PORTAL w/o Cache&Sched PORTAL w/o Sched PORTAL
+> 025 50 75
+> HBM Hit (%)
+> 5.7×
+
+(b) HBM Hit Rate (↑)       
+
+> Reprefill PORTAL w/o Cache&Sched PORTAL w/o Sched PORTAL
+> 0–15 15–35 35–55 ≥55
+> 01234
+> Qwen3.8-27B-FP8 TTFT (s)
+> 2.5×
+> 0–15 15–35 35–55 ≥55
+> 020 40 60
+> HBM Hit (%)  2.5×
+
+Turn Hidden Ratio 
+
+Figure 15: Impact of hidden context ratio. 1 16 64 256 1K             
+
+> Page Size (P)
+> 050 100 150
+> TTFT (ms)
+> P=64–512
+> 1.37× 1.36× 1.72× 1.71×
+> (a) TTFT, BS=1 (↓)
+> 116 64 256 1K
+> Page Size (P)
+> 0246
+> TTFT (s)
+> P=64–512
+> 2.65× 2.70× 3.10× 2.77×
+> (b) TTFT, BS=16 (↓)
+> 116 64 256 1K
+> Page Size (P)
+> 0.3K 3K 30K 300K 3M
+> Nodes
+> 1.8M
+> 367K 5.7K (5.0×↓)
+> (c) RadixTree (↓)
+> Reprefill (SGLang) PORTAL
+
+Figure 16: Sensitivity to physical KV page size. Mean TTFT (BS = 1 and BS = 16) and radix-tree size from P = 1 to 1 ,024 on Qwen3-Coder-30B. these context management policies, PORTAL does not deter-mine which information to retain, hide, or compress. Instead, PORTAL operates at the inference-serving layer and is or-thogonal to these policies, supporting their context hiding and recall operations for efficient cache reuse. 
+
+KV Cache Management and Reuse. PagedAttention [17] manages KV allocation, while RadixAttention [16] enables prefix sharing. Tail-Replay and SuffixReplay [49, 57] enable fine-grained prefix reuse in hybrid LLMs by reconstructing approximate recurrent states through bounded suffix replay. Pensieve, CachedAttention, and LMCache [58–60] extend 0 25 50 75 88     
+
+> Hidden KV (%)
+> 246
+> Speedup (×) ↑
+> 1.87× 3.51× 6.06×
+> (a) Decode (q=1)
+> Ideal 16K 32K 64K 128K
+> 025 50 75 88
+> Hidden KV (%)
+> 2.5 5.0 7.5
+> 1.88× 3.94× 7.58×
+> (b) Extend (q=512)
+> Ideal 16K 32K 64K 128K
+
+Figure 17: FA3 sparse-attention kernel speedup. Speedup over full-context FA3 for Decode ( q = 1) and Extend ( q =
+
+512) across hidden KV ratios. KV reuse across requests and memory tiers, with Cache-dAttention also supporting context truncation. CacheBlend and CacheSlide [61, 62] reuse KV across modified contexts, while Continuum [63] retains states across tool calls. Con-texture [64] coordinates context removal with cache pressure but requires suffix re-prefilling. AKV [27] represents context operations as drop /repos nodes in its radix tree, potentially creating separate branches for different operation histories, and supports active-request eviction and state reconstruction. In contrast, PORTAL separates context visibility from canon-ical cache identity, preserving prefix reuse across hiding and recall without creating additional branches for different visi-bility histories, supporting efficient inference serving across both full-attention and hybrid models. 
+
+Sparse Attention and Efficient Execution. H2O [65] re-tains KV based on attention statistics, Quest [66] performs query-aware page selection, RelaxKV [67] uses query-guided sparse attention for selective KV recomputation, and MInfer-ence [68] exploits sparse attention patterns. InfiniGen and ShadowKV [69, 70] combine selective KV access with of-floading. Unlike these model-driven approaches, PORTAL follows policy-defined visible intervals, including boundaries within physical pages, while preserving hidden states for re-call. Building on efficient attention infrastructure [24, 71], PORTAL supports token-level visibility without attention-kernel modifications, integrating sparse access with cache reuse and CUDA Graph decoding. 
+
+Networked AI and State Reuse. Recent networked AI paradigms co-optimize computation, communication, and memory across distributed tiers [72]. AI Flow [73, 74] coordi-nates multi-scale models with aligned features across device-edge-cloud hierarchies, while GenTrans [75] reuses cross-clip and runtime states to reduce bandwidth and compute over-head. PORTAL applies a similar state-reuse principle to multi-turn, tool-using LLM agent serving [76], decoupling context visibility from prefix caching and tiered KV cache management. 
+
+8 Conclusion 
+
+We presented PORTAL, a serving interface and high-performance prefix-caching system that decouples agent con-text management from prefix-cache reuse. By natively sup-12 porting a stateless, token-level visibility control primitive alongside existing context operations, PORTAL lets agent harnesses dynamically hide and restore historical tokens with-out modifying the prompt, while preserving high KV cache reuse, low GPU memory overhead, and fast execution across full-attention and hybrid models. Evaluations across diverse agent benchmarks and multi-turn serving traces show that PORTAL sustains ∼98% cache hit rates, cuts uncached pre-fill by up to 86.0%, and delivers up to 2.45 × speedup over re-prefill (18.12 × over AKV), empowering harness designers to build more flexible and effective context policies without prefix-caching constraints. 
+
+References 
+
+[1] Shunyu Yao, Jeffrey Zhao, Dian Yu, Nan Du, Izhak Shafran, Karthik Narasimhan, and Yuan Cao. React: Synergizing reasoning and acting in language models, 2023. [2] Carlos E Jimenez, John Yang, Alexander Wettig, Shunyu Yao, Kexin Pei, Ofir Press, and Karthik R Narasimhan. SWE-bench: Can language models re-solve real-world github issues? In The Twelfth Interna-tional Conference on Learning Representations , 2024. [3] John Yang, Carlos E. Jimenez, Alexander Wettig, Kilian Lieret, Shunyu Yao, Karthik R. Narasimhan, and Ofir Press. SWE-agent: Agent-computer interfaces enable automated software engineering. In Advances in Neural Information Processing Systems (NeurIPS) , 2024. [4] Xingyao Wang, Boxuan Li, Yufan Song, Frank F. Xu, Xiangru Tang, Mingchen Zhuge, Jiayi Pan, Yueqi Song, Bowen Li, Jaskirat Singh, Hoang H. Tran, Fuqiang Li, Ren Ma, Mingzhang Zheng, Bill Qian, Yanjun Shao, Niklas Muennighoff, Yizhe Zhang, Binyuan Hui, Jun-yang Lin, Robert Brennan, Hao Peng, Heng Ji, and Graham Neubig. OpenHands: An open platform for AI software developers as generalist agents. In Interna-tional Conference on Learning Representations (ICLR) ,2025. [5] Ji Zeng, Dayuan Fu, Tiantian Mi, Yumin Zhuang, Yax-ing Huang, Xuefeng Li, Lyumanshan Ye, Muhang Xie, Qishuo Hua, Zhen Huang, Mohan Jiang, Hanning Wang, Jifan Lin, Yang Xiao, Jie Sun, Yunze Wu, and Pengfei Liu. davinci-dev: Agent-native mid-training for soft-ware engineering, 2026. [6] Shuyan Zhou, Frank F. Xu, Hao Zhu, Xuhui Zhou, Robert Lo, Abishek Sridhar, Xianyi Cheng, Tianyue Ou, Yonatan Bisk, Daniel Fried, Uri Alon, and Graham Neubig. WebArena: A realistic web environment for building autonomous agents. In International Confer-ence on Learning Representations (ICLR) , 2024. [7] Hongliang He, Wenlin Yao, Kaixin Ma, Wenhao Yu, Yong Dai, Hongming Zhang, Zhenzhong Lan, and Dong Yu. WebVoyager: Building an end-to-end web agent with large multimodal models. In Proceedings of the 62nd Annual Meeting of the Association for Computa-tional Linguistics (ACL) , pages 6864–6890, 2024. [8] Jason Wei, Zhiqing Sun, Spencer Papay, Scott McK-inney, Jeffrey Han, Isa Fulford, Hyung Won Chung, Alex Tachard Passos, William Fedus, and Amelia Glaese. Browsecomp: A simple yet challenging bench-mark for browsing agents, 2025. [9] Mingxuan Du, Benfeng Xu, Chiwei Zhu, Licheng Zhang, Xiaorui Wang, and Zhendong Mao. DeepRe-search Bench: A comprehensive benchmark for deep research agents. In International Conference on Learn-ing Representations (ICLR) , 2026. [10] Tianbao Xie, Danyang Zhang, Jixuan Chen, Xiaochuan Li, Siheng Zhao, Ruisheng Cao, Toh Jing Hua, Zhoujun Cheng, Dongchan Shin, Fangyu Lei, Yitao Liu, Yiheng Xu, Shuyan Zhou, Silvio Savarese, Caiming Xiong, Vic-tor Zhong, and Tao Yu. OSWorld: Benchmarking mul-timodal agents for open-ended tasks in real computer environments. In Advances in Neural Information Pro-cessing Systems (NeurIPS) , 2024. [11] Christopher Rawles, Sarah Clinckemaillie, Yifan Chang, Jonathan Waltz, Gabrielle Lau, Marybeth Fair, Alice Li, William Bishop, Wei Li, Folawiyo Campbell-Ajala, Daniel Toyama, Robert Berry, Divya Tyamagundlu, Timothy Lillicrap, and Oriana Riva. AndroidWorld: A dynamic benchmarking environment for autonomous agents. In International Conference on Learning Repre-sentations (ICLR) , 2025. [12] Pranjal Aggarwal and Sean Welleck. Programming with pixels: Can computer-use agents do software en-gineering? In International Conference on Learning Representations (ICLR) , 2026. [13] Anthropic. Effective context engineering for ai agents. Anthropic Engineering Blog, 2025. [14] Charles Packer, Sarah Wooders, Kevin Lin, Vivian Fang, Shishir G. Patil, Ion Stoica, and Joseph E. Gonzalez. Memgpt: Towards llms as operating systems, 2023. [15] Headroom Contributors. Headroom: Context optimiza-tion for ai agents. GitHub repository, 2026. [16] Lianmin Zheng, Liangsheng Yin, Zhiqiang Xie, Chuyue Sun, Jeff Huang, Cody Hao Yu, Shiyi Cao, Christos Kozyrakis, Ion Stoica, Joseph E. Gonzalez, Clark Bar-rett, and Ying Sheng. SGLang: Efficient execution of structured language model programs. In Advances 
+
+13 in Neural Information Processing Systems , volume 37, pages 62557–62583, 2024. [17] Woosuk Kwon, Zhuohan Li, Siyuan Zhuang, Ying Sheng, Lianmin Zheng, Cody Hao Yu, Joseph E. Gonza-lez, Hao Zhang, and Ion Stoica. Efficient memory man-agement for large language model serving with pagedat-tention, 2023. [18] Ruoyu Qin, Zheming Li, Weiran He, Mingxing Zhang, Yongwei Wu, Weimin Zheng, and Xinran Xu. Moon-cake: A KVCache-centric disaggregated architecture for LLM serving, 2024. [19] Anthropic. Context editing. https://platform. claude.com/docs/en/build-with-claude/ context-editing , 2025. [20] Google. Gemini CLI: An open-source AI agent in your terminal. https://github.com/google-gemini/ gemini-cli , 2025. [21] Headroom Contributors. Phase a+b realignment: Cache safety and live-zone-only compression. GitHub Pull Request #350, 2026. [22] Nelson F. Liu, Kevin Lin, John Hewitt, Ashwin Paran-jape, Michele Bevilacqua, Fabio Petroni, and Percy Liang. Lost in the middle: How language models use long contexts, 2023. [23] Rulin Shao, Shannon Zejiang Shen, Junjie Oscar Yin, Yuetai Li, Minheng Wang, Hamish Ivison, Radha Poovendran, Nathan Lambert, Teng Xiao, Mike Lewis, Wen tau Yih, Luke Zettlemoyer, and Pang Wei Koh. Context language models, 2026. [24] Jay Shah, Ganesh Bikshandi, Ying Zhang, Vijay Thakkar, Pradeep Ramani, and Tri Dao. Flashattention-3: Fast and accurate attention with asynchrony and low-precision. In Advances in Neural Information Process-ing Systems , volume 37, 2024. [25] Victor Barres, Honghua Dong, Soham Ray, Xujie Si, and Karthik Narasimhan. τ2-bench: Evaluating conver-sational agents in a dual-control environment, 2025. [26] Harsh Trivedi, Tushar Khot, Mareike Hartmann, Ruskin Manku, Vinty Dong, Edward Li, Shashank Gupta, Ashish Sabharwal, and Niranjan Balasubramanian. Ap-pWorld: A controllable world of apps and people for benchmarking interactive coding agents. In Proceed-ings of the 62nd Annual Meeting of the Association for Computational Linguistics (ACL) , 2024. [27] Tianyu Fu, Ruoxi Wang, Zihan Min, Zhongqi Ren, Zhi-hao Li, Tengxuan Liu, Shengxu Mu, Hanling Zhang, and Yu Wang. Cache engineering for agents, 2026. [28] Paul Barbaste, Tristan Darrigol, Germain Vu, and Tom Wiltberger. Harness engineering: Anatomy, architec-ture, and evolution of coding agents – a source-code study of eleven systems, 2026. [29] Saransh Dhage. Harness engineering for predictable agentic systems: An empirical study of deterministic execution constraints, 2026. [30] Haichuan Hu, Quanjun Zhang, Shengcheng Yu, Zhifei Chen, et al. Beyond the model: Demystifying harness effects in software engineering agents, 2026. [31] Ruiyao Xu, Yanfei Chen, Zhongying CuiZhu, Bha-vana Dalvi Mishra, Yifei Ming, Han Yu, Rujun Han, Chen-Yu Lee, and Tomas Pfister. Harness 2: Recursive agent harnessing for an open world, 2026. [32] Anthropic. Effective harnesses for long-running agents. Anthropic Engineering Blog, 2025. [33] LangChain. Improving deep agents with harness engi-neering. LangChain Blog, 2026. [34] LangChain. Prebuilt middleware. LangChain Docu-mentation, 2026. [35] DeepSeek-AI, Anyi Xu, B. Li, Bangcai Lin, and et al. Bing Xue. Deepseek-v4.1-flash: Pushing the limits of kv cache compression, 2026. [36] OpenAI. Openai api pricing, 2026. [37] Anthropic. Claude platform pricing, 2026. [38] DeepSeek. Deepseek api models and pricing, 2026. [39] Moonshot AI. Model inference pricing, 2026. [40] Alibaba Cloud. Context cache for qwen models, 2026. [41] Ashish Vaswani, Noam Shazeer, Niki Parmar, Jakob Uszkoreit, Llion Jones, Aidan N. Gomez, Łukasz Kaiser, and Illia Polosukhin. Attention is all you need. In Advances in Neural Information Processing Systems (NeurIPS) , volume 30, 2017. [42] Noam Shazeer. Fast transformer decoding: One write-head is all you need, 2019. [43] Joshua Ainslie, James Lee-Thorp, Michiel de Jong, Yury Zemlyanskiy, Federico Lebrón, and Sumit Sanghai. GQA: Training generalized multi-query transformer models from multi-head checkpoints. In Proceedings of the 2023 Conference on Empirical Methods in Natural Language Processing (EMNLP) , 2023. [44] DeepSeek-AI, Aixin Liu, Aoxue Mei, Bangcai Lin, and et al. Bing Xue. Deepseek-v3.2: Pushing the frontier of open large language models, 2025. 14 [45] Qwen Team. Qwen3.8-27B model card. Hugging Face, 2026. [46] Kimi Team, Yu Zhang, et al. Kimi linear: An expressive, efficient attention architecture, 2025. [47] Albert Gu and Tri Dao. Mamba: Linear-time sequence modeling with selective state spaces, 2023. [48] SGLang Team. Unified radix cache in sglang: One tree for hybrid model prefix caching. SGLang Technical Blog, September 2026. [49] Yirui Liu, Ruoling Qi, Xuaner Wu, Yuxin Jin, Jian Chen, Penghang Liu, Yafei Huang, Jiawei Shao, and Xuelong Li. Just let linear states forget the distant past: Prefix caching via SuffixReplay for hybrid LLMs, 2026. [50] An Yang, Anfeng Li, Baosong Yang, Beichen Zhang, Binyuan Hui, Bo Zheng, Bowen Yu, Chang Gao, Chen-gen Huang, Chenxu Lv, Chujie Zheng, Dayiheng Liu, Fan Zhou, Fei Huang, Feng Hu, Hao Ge, Haoran Wei, Huan Lin, Jialong Tang, Jian Yang, Jianhong Tu, Jian-wei Zhang, Jianxin Yang, Jiaxi Yang, Jing Zhou, Jingren Zhou, Junyang Lin, Kai Dang, Keqin Bao, Kexin Yang, Le Yu, Lianghao Deng, Mei Li, Mingfeng Xue, Mingze Li, Pei Zhang, Peng Wang, Qin Zhu, Rui Men, Ruize Gao, Shixuan Liu, Shuang Luo, Tianhao Li, Tianyi Tang, Wenbiao Yin, Xingzhang Ren, Xinyu Wang, Xinyu Zhang, Xuancheng Ren, Yang Fan, Yang Su, Yichang Zhang, Yinger Zhang, Yu Wan, Yuqiong Liu, Zekun Wang, Zeyu Cui, Zhenru Zhang, Zhipeng Zhou, and Zihan Qiu. Qwen3 technical report, 2025. [51] Ruisheng Cao, Mouxiang Chen, Jiawei Chen, Zeyu Cui, Yunlong Feng, Binyuan Hui, Yuheng Jing, Kaixin Li, Mingze Li, Junyang Lin, Zeyao Ma, Kashun Shum, Xuwu Wang, Jinxi Wei, Jiaxi Yang, Jiajun Zhang, Lei Zhang, Zongmeng Zhang, Wenting Zhao, and Fan Zhou. Qwen3-Coder-Next technical report, 2026. [52] Qwen Team. Qwen4-35B-A3B, December 2026. [53] Kou Shi, Ziao Zhang, Shiting Huang, Avery Nie, Zhen Fang, Qiuchen Wang, Lin Chen, Huaian Chen, Zehui Chen, and Feng Zhao. Asynctool: Evaluating the asyn-chronous function calling capability under multi-task scenarios, 2026. Preprint. [54] Tobias Lindenbauer, Igor Slinko, Ludwig Felder, Egor Bogomolov, and Yaroslav Zharov. The complexity trap: Simple observation masking is as efficient as LLM summarization for agent context management, 2025. [55] Yuan-An Xiao, Pengfei Gao, Chao Peng, and Yingfei Xiong. Reducing cost of llm agents with trajectory reduction. Proceedings of the ACM on Software Engi-neering , 3(FSE):1241–1263, 2026. [56] Rui Ye, Zhongwang Zhang, Kuan Li, Huifeng Yin, Zhengwei Tao, Yida Zhao, Liangcai Su, Liwen Zhang, Zile Qiao, Xinyu Wang, Pengjun Xie, Fei Huang, Si-heng Chen, Jingren Zhou, and Yong Jiang. AgentFold: Long-horizon web agents with proactive context man-agement, 2025. [57] Yirui Liu, Ruoling Qi, Xuaner Wu, Penghang Liu, and Jian Chen. Tail-Replay: Escaping the curse of linear attention in prefix caching for hybrid LLMs. arXiv preprint arXiv:2608.30310 , 2026. [58] Lingfan Yu, Jinkun Lin, and Jinyang Li. Stateful large language model serving with Pensieve, 2023. [59] Bin Gao, Zhuomin He, Puru Sharma, Qingxuan Kang, Djordje Jevdjic, Junbo Deng, Xingkun Yang, Zhou Yu, and Pengfei Zuo. Cost-efficient large language model serving for multi-turn conversations with CachedAtten-tion, 2024. [60] Yuhan Liu, Yihua Cheng, Jiayi Yao, Yuwei An, Xiaokun Chen, Shaoting Feng, Yuyang Huang, Samuel Shen, Rui Zhang, Kuntai Du, and Junchen Jiang. LMCache: An efficient KV cache layer for enterprise-scale LLM inference, 2025. [61] Jiayi Yao, Hanchen Li, Yuhan Liu, Siddhant Ray, Yi-hua Cheng, Qizheng Zhang, Kuntai Du, Shan Lu, and Junchen Jiang. Cacheblend: Fast large language model serving for rag with cached knowledge fusion, 2025. [62] Yang Liu, Yunfei Gu, Liqiang Zhang, Chentao Wu, Guangtao Xue, Jie Li, Minyi Guo, Junhao Hu, and Jie Meng. CacheSlide: Unlocking cross position-aware KV cache reuse for accelerating LLM serving. In 24th USENIX Conference on File and Storage Technologies (FAST 26) , pages 83–99. USENIX Association, 2026. [63] Hanchen Li, Qiuyang Mang, Runyuan He, Qizheng Zhang, Huanzhi Mao, Xiaokun Chen, Alvin Cheung, Joseph Gonzalez, and Ion Stoica. Continuum: Efficient and robust multi-turn LLM agent scheduling with KV cache time-to-live, 2025. [64] Colin Hong, Bryan Shan, Wei Siong Pang, Chengzhi Lu, Xu Guo, Nitin Shivaraman, Tao Luo, Esha Choukse, Kisson Lin, and Dmitrii Ustiugov. Contexture: Run-time context eviction for high-throughput agent serving, 2026. [65] Zhenyu Zhang, Ying Sheng, Tianyi Zhou, Tianlong Chen, Lianmin Zheng, Ruisi Cai, Zhao Song, Yuandong Tian, Christopher Ré, Clark Barrett, Zhangyang Wang, and Beidi Chen. H 2O: Heavy-hitter oracle for efficient generative inference of large language models, 2023. 15 [66] Jiaming Tang, Yilong Zhao, Kan Zhu, Guangxuan Xiao, Baris Kasikci, and Song Han. Quest: Query-aware sparsity for efficient long-context LLM inference, 2024. [67] Ruoling Qi, Yirui Liu, Xuaner Wu, Yuxin Jin, Jian Chen, Jiayu Qin, Yin Chen, and Jiawei Shao. RelaxKV: Re-computation guided by the query with sparse context attention for efficient KV cache reuse. arXiv preprint arXiv:2609.33503 , 2026. [68] Huiqiang Jiang, Yucheng Li, Chengruidong Zhang, Qianhui Wu, Xufang Luo, Surin Ahn, Zhenhua Han, Amir H. Abdi, Dongsheng Li, Chin-Yew Lin, Yuqing Yang, and Lili Qiu. MInference 1.0: Accelerating pre-filling for long-context LLMs via dynamic sparse attention, 2024. [69] Wonbeom Lee, Jungi Lee, Junghwan Seo, and Jaewoong Sim. InfiniGen: Efficient generative inference of large language models with dynamic KV cache management, 2024. [70] Hanshi Sun, Li-Wen Chang, Wenlei Bao, Size Zheng, Ningxin Zheng, Xin Liu, Harry Dong, Yuejie Chi, and Beidi Chen. ShadowKV: KV cache in shadows for high-throughput long-context LLM inference, 2024. [71] Zihao Ye, Lequn Chen, Ruihang Lai, Wuwei Lin, Yineng Zhang, Stephanie Wang, Tianqi Chen, Baris Kasikci, Vinod Grover, Arvind Krishnamurthy, and Luis Ceze. FlashInfer: Efficient and customizable attention engine for LLM inference serving, 2025. [72] Y. Fan, Q. Weng, and X. Li. Computation-bandwidth-memory trade-offs: A unified paradigm for AI infras-tructure. Vicinagearth , 3:11, 2026. [73] Hongjun An, Wenhan Hu, Sida Huang, Siqi Huang, Ruanjun Li, Yuanzhi Liang, Jiawei Shao, Yiliang Song, Zihan Wang, Cheng Yuan, Chi Zhang, Hongyuan Zhang, Wenhao Zhuang, and Xuelong Li. AI flow: Perspectives, scenarios, and approaches. Vicinagearth , 3:1, 2026. [74] Jiawei Shao and Xuelong Li. AI flow at the network edge. IEEE Network , 40(1):330–336, 2026. [75] Xiangyu Chen, Jixiang Luo, Yuankai Fan, Haibin Huang, Chi Zhang, and Xuelong Li. Generative trans-mission: Rethinking computation, bandwidth, and mem-ory in communication, 2026. [76] J. Chen, H. Wu, J. Pang, et al. Tool learning with language models: A comprehensive survey of methods, pipelines, and benchmarks. Vicinagearth , 2:16, 2025. [77] Headroom Contributors. Docs: README and pub-lic docs still market retired IntelligentContext / history dropping. GitHub Issue #1444, 2026. 16 A Additional Design Details and Analysis A.1 Commercial API Prefix-Cache Pricing 
+
+Table 4 summarizes cached versus uncached input-token pric-ing across major commercial LLM API providers (§2.2). Table 4: Input token pricing with and without cache hits across different LLM API providers. Prices are per million input tokens. 
+
+Provider Model Miss Hit Saving (%) 
+
+OpenAI GPT-6 Astra 10.00 1.00 90 GPT-6.1 Sol 2.00 0.10 95 Anthropic Claude Opus 5.5 4.00 0.20 95 Claude Sonnet 5.5 2.00 0.10 95 Moonshot AI Kimi K3.1 Pro 2.00 0.20 90 Kimi K3 3.00 0.30 90 DeepSeek V4.1 Flash 0.30 0.006 98 V4 Pro 1.32 0.044 96.7 Alibaba Cloud Qwen-Plus 0.80 0.16 80 Qwen-Flash 0.15 0.03 80 
+
+Note: Prices are in USD/MTok except Qwen (CNY/MTok). Prices are based on listed configurations as of November 25, 2026. 
+
+A.2 Detailed SWE-bench Results 
+
+Table 5 reports the per-model pass rates and cache hit rates for the SWE-bench experiments in §6.2. 
+
+A.3 End-to-End Execution Workflow 
+
+Algorithm 1 summarizes PORTAL’s request lifecycle across turn-level admission, continuous-batching decoding, and com-pletion in §4.1–§5. Prefix matching caps n ≤ Lt − 2 so the final prompt token produces first-token logits without over-writing cached white KV, sets st = −1 when no ordinary turn precedes visibility control, and subdivides multi-page radix edges only at P-token visibility transitions without forking new branches. Prefix Lookup FA3 / Graph View / Gather CUDA Event 
+
+CPU Async GPU             
+
+> Lookup View H2D Compact
+> Prefill GD1 GD2 GD3
+> Time Prefill Decode 1 Decode 2 Decode 3
+
+Figure 18: Asynchronous overlap of view materialization with prefill. PORTAL builds view_req_to_token once at the prefill-to-decode boundary, overlapping CPU enqueue, H2D span upload, and compaction with GPU prefill behind a CUDA event. Subsequent decode steps D1 –D3 reuse the materialized view directly without CPU or async view main-tenance, running only a fused GPU gather G before CUDA Graph replay. 
+
+Algorithm 1 PORTAL End-to-End Serving Workflow              
+
+> Input: Request rwith Ht,Vt,st,Lt=|Ht|; decode batch B; page size P
+
+1: procedure ADMIT AND PREFILL (r, Ht ,Vt , st ) ▷ Once per turn 
+
+2: if Vt = ⊥ then ▷ Ordinary path 
+
+3: n ← match white prefix; load pages to req_to_token [r]
+
+4: Allocate slots; prefill (n, Lt −1] unmasked to req_to_token [r]
+
+5: else ▷ Visibility-controlled path 
+
+6: n ← match white on [0, st ] then black on (st , Lt −1]
+
+7: Load visible/mixed pages to req_to_token [r]; mark hidden −1
+
+8: Allocate slots for (n, Lt −1] via Tier-1/Tier-2 eviction 
+
+9: if n < st then prefill (n, st ] unmasked to req_to_token [r]
+
+10: m ← max {n, st }; prefill (m, Lt −1] under Vt to req_to_token [r]
+
+11: Compact visible slots of req_to_token [r] to view_req_to_token [r]
+
+12: B ← B ∪ { r}
+
+13: procedure DECODE STEP (B) ▷ Per decode step on GPU 
+
+14: for all r ∈ B in parallel do 
+
+15: Allocate slot pnew ; append pnew to req_to_token [r]
+
+16: if r uses visibility control then append pnew to view_req_to_token [r]
+
+17: FA3_page_size ← 1 if B has mixed pages else P
+
+18: Gather view_req_to_token or req_to_token into FA3 page table 
+
+19: Replay unified CUDA Graph at FA3_page_size 
+
+20: procedure FINALIZE REQUEST (r) ▷ Upon turn completion 
+
+21: B ← B \ { r}; commit P-token pages from req_to_token [r] to tree 
+
+22: Schedule async DRAM backup, release locks, and free row r
+
+Asynchronous Overlap with Prefill. Figure 18 illustrates how PORTAL hides view construction behind GPU pre-fill under SGLang’s overlap scheduler. While the GPU ex-ecutes prefill forward, the CPU scheduler thread invokes 
+
+materialize_turn_views once at the prefill-to-decode boundary, issuing a non-blocking H2D upload of the vis-ible span descriptors and a Triton compaction kernel on the async stream to populate view_req_to_token from 
+
+req_to_token . On a 94K-token context with 12 visible spans, this one-time CPU enqueue averages 102 .1 μs, account-ing for less than 0 .15% of prefill latency, and completes asyn-chronously behind a CUDA event before the first decode step. Once materialized, the view is reused across all subsequent decode steps with zero CPU or async view maintenance, leav-ing only a lightweight fused GPU page-table gather before CUDA Graph replay. 
+
+A.4 Prefill and State Management for Hybrid Models 
+
+Expanding on §5, PORTAL coordinates prefix lookup, prefill, and cache reclamation across heterogeneous state components in hybrid models that interleave full-attention layers with linear or recurrent layers such as GDN, KDA, and Mamba. 
+
+Joint Two-Component Prefix Lookup and Loading. In SGLang’s UnifiedRadixCache , each radix-tree node pairs P-token paged KV caches in FullComponent with fixed-size recurrent checkpoints in MambaComponent that store the temporal state and sliding convolution window. During two-color prefix lookup, PORTAL resolves the matched boundary 
+
+n to the deepest page-aligned prefix along the deterministic color path that holds both recoverable FullComponent pages in HBM or DRAM and a valid MambaComponent check-point. On admission, FullComponent performs visibility-aware sparse loading over [0, n] by transferring only visible and mixed P-token pages into GPU HBM while filling −117 Table 5: Pass rate and cache hit rate (CHR) on SWE-bench Lite and SWE-bench Verified.                                                                                                                              
+
+> Method Qwen3-Coder-30B Qwen3.8-27B-FP8 Qwen3-Coder-Next Kimi-Linear-48B Avg. Pass ↑CHR ↑Pass ↑CHR ↑Pass ↑CHR ↑Pass ↑CHR ↑Pass ↑CHR ↑
+> Policy-Execution SWE-bench Lite Full 28.62 98.35 63.00 97.23 32.70 92.99 22.30 97.91 36.66 96.62 Delete-SGLang 27.27 -1.35 92.44 50.30 -12.70 89.10 26.70 -6.00 80.97 15.00 -7.30 92.90 29.82 -6.84 88.85 Delete-PORTAL 27.95 -0.67 97.22 55.00 -8.00 95.62 26.40 -6.30 85.46 16.70 -5.60 97.78 31.51 -5.15 94.02 Headroom-SGLang 28.67 +0.05 94.57 59.67 -3.33 91.05 34.90 +2.20 87.98 20.00 -2.30 88.35 35.81 -0.85 90.49 Headroom-PORTAL 31.21 +2.59 98.28 59.00 -4.00 97.23 34.90 +2.20 98.13 18.33 -3.97 98.31 35.86 -0.80 97.99 SWE-bench Verified Full 36.60 98.30 71.60 97.44 42.40 98.27 23.20 98.22 43.45 98.06 Delete-SGLang 31.80 -4.80 92.26 53.80 -17.80 88.75 35.00 -7.40 89.03 17.60 -5.60 92.60 34.55 -8.90 90.66 Delete-PORTAL 34.40 -2.20 98.33 60.40 -11.20 97.49 35.80 -6.60 98.04 22.80 -0.40 97.19 38.35 -5.10 97.76 Headroom-SGLang 36.20 -0.40 92.51 72.80 +1.20 91.60 42.60 +0.20 89.99 25.40 +2.20 88.03 44.25 +0.80 90.53 Headroom-PORTAL 38.80 +2.20 98.27 72.20 +0.60 97.25 42.80 +0.40 98.16 24.80 +1.60 98.30 44.65 +1.20 98.00
+
+in req_to_token for skipped fully invisible pages, whereas 
+
+MambaComponent restores only the single compact check-point at boundary n summarizing [0, n].
+
+Prefill Execution and Page-Aligned Co-Commit. Dur-ing prefill over the uncached suffix (n, Lt − 1], full-attention and recurrent layers execute over the same canonical token sequence with decoupled state semantics. Full-attention lay-ers run visibility-masked FA3 attention under Vt at canoni-cal RoPE positions, attending only to visible historical slots where v j = 1 while writing newly computed KV vectors for (n, Lt − 1] into req_to_token so any currently hidden span remains recallable later; whenever n < st , the missed 
+
+white span (n, st ] is prefilled unmasked first before switch-ing to Vt . Meanwhile, linear and recurrent layers initialize from the restored checkpoint at n and advance sequentially across the canonical suffix (n, Lt − 1], which in multi-turn agent loops typically comprises newly appended visible ob-servations while hidden spans reside in earlier turns up to 
+
+n. Advancing sequentially keeps newly snapshotted Mamba-Component checkpoints consistent with canonical radix-tree keys, while coloring nodes at p > st black isolates visibility-affected trajectories from white ordinary requests. Upon turn completion, PORTAL commits FullComponent KV pages and MambaComponent checkpoints together at matching P-token boundaries, and restricts Tier-1 and Tier-2 interior HBM eviction to memory-dominant FullComponent pages while keeping compact MambaComponent checkpoints intact. 
+
+A.5 Generalization to Qwen4-35B-A3B-FP8 
+
+While sparse-attention models with token-level top-k
+
+indexers can consume compacted token-slot views in 
+
+view_req_to_token directly as described in §5, we fur-ther adapt and evaluate PORTAL on block-compressed sparse attention in Qwen4-35B-A3B-FP8 [52] at P = 64 on SGLang 0.5.22. This 40-layer FP8 MoE hybrid model with 256 experts and top-8 routing combines both architectural trends in §2.3 by interleaving GDN linear-attention layers, managed as in Appendix A.4, with Qwen Sparse Attention layers, denoted QSA, in a 3:1 ratio. Each QSA layer pools Table 6: Task effectiveness and cache hit rate (CHR) on 
+
+Qwen4-35B-A3B-FP8 across SWE-bench, τ2-bench, and AppWorld.                                           
+
+> Method SWE-bench Lite SWE-bench Verified
+> Pass ↑CHR ↑Pass ↑CHR ↑
+> Full 50.33 97.85 61.40 97.81 Delete-SGLang 44.00 -6.33 87.17 55.00 -6.40 87.28 Delete-PORTAL 50.00 -0.33 97.38 56.00 -5.40 97.44 Headroom-SGLang 53.33 +3.00 89.37 60.40 -1.00 89.67 Headroom-PORTAL 52.33 +2.00 97.57 61.00 -0.40 97.54
+> τ2-bench AppWorld
+> Full 40.65 92.68 73.21 91.58 Reprefill 38.13 89.28 73.81 81.82 PORTAL 41.01 93.14 76.19 91.88
+
+every r = 16 consecutive canonical token keys into a com-pressed block key, selects the top-kb historical blocks via a lightweight indexer, and expands them together with the un-pooled tail back into candidate token slots for sparse attention. To bridge selective DRAM-to-HBM loading and −1 hidden holes in FullComponent with QSA’s two-level block-to-token indexing without modifying core sparse-attention kernels, Table 7: Qwen4-35B-A3B-FP8 Replay Efficiency. End-to-end replay across the 245-turn 36K SWE-bench trace at 
+
+T P =4, bs =1, and 82K HBM top, and T P =2 masked replay under 16K HBM bottom with 50% single-request hiding and 56% concurrent C=4 hiding over 26K active context. Wall time is in seconds and TTFT, P95, and TPOT are in millisec-onds; lower is better except Speedup.                                      
+
+> 36K SWE-bench Trace Replay, T P =4,bs =1
+> Method Wall TTFT P95 TPOT Uncached
+> Reprefill 311.6 249.2 548.3 4.84 2.06M PORTAL 290.8 152.2 182.9 4.85 0.42M
+> 12K, bs =1,T P =2Tight-HBM, C=4,T P =2
+> Method TTFT TPOT Wall TTFT Speedup
+> Reprefill 133.5 5.26 3.03 348.3 1.00 ×
+> PORTAL 73.3 5.27 2.11 161.0 1.44 ×
+
+18 Table 8: Extreme context fragmentation on Qwen3-Coder-30B. PORTAL latency and performance relative to Reprefill .
+
+Fragmentation TTFT Decode TPOT Single-turn E2E 
+
+G (tokens) Spans K Mixed pages ms Speedup ms Change ms Speedup 16 ,384 4 0 73.0 7.0× 3.725 −2.4% 546.0 1.82 ×
+
+4,096 10 0 57.3 8.9× 3.726 −2.4% 530.5 1.88 ×
+
+512 66 0 59.5 8.6× 3.727 −2.4% 532.8 1.87 ×
+
+64 514 0 90.0 5.7× 3.810 −0.3% 573.9 1.74 ×
+
+32 1,026 1,024 75.7 6.8× 3.873 +1.4% 567.5 1.76 ×
+
+8 4,098 1,024 81.0 6.3× 3.766 −1.4% 559.3 1.78 ×
+
+2 16,386 1,024 150.7 3.4× 3.819 +0.1% 635.7 1.57 ×
+
+1 32,770 1,024 258.0 2.0× 4.000 +4.9% 766.0 1.30 ×
+
+Reprefill — 0 511.5 1.0× 3.817 0.0% 996.2 1.00 ×
+
+Setup: bs = 1, T P = 4, P = 64, and a 96K-token HBM budget. Each turn uses a 69.6K-token canonical context with 50% hidden (34.8K tokens), appends 512 visible tokens, and decodes 128 tokens. Results average six masked turns after warming the canonical prefix. A shared, page-aligned 4K control header fixes 
+
+Reprefill ’s invalidation point; its baseline applies to all G.
+
+PORTAL instantiates the pool-scoped GPU view mechanism of §4.2.1 and §5 as paired pool-scoped block- and token-level visibility views materialized once at turn boundaries. Inside unified GDN+QSA CUDA Graphs, a lightweight two-stage Triton filter masks fully hidden r-token blocks prior to top-kb
+
+scoring so they never consume indexer budget, and filters hidden tokens from partially visible blocks before gather-ing visible KV slots from req_to_token , while unmasked requests take a zero-overhead scalar bypass. 
+
+Effectiveness and Replay Efficiency. Across SWE-bench Lite/Verified, τ2-bench, and AppWorld, Table 6 shows that PORTAL eliminates the cache-hit drops of physical prompt truncation while preserving or improving task pass rates across policies. Table 7 further confirms strong serving replay efficiency with decode CUDA Graph capture: on the 36K SWE-bench trace, PORTAL cuts uncached prefill by 79.5% and lowers mean and P95 TTFT by 38.9% and 66.6% with negligible TPOT overhead; under T P = 2 masked replay, it cuts single-request TTFT by 45.1% and achieves a 1 .44 ×
+
+end-to-end speedup under C = 4 tight-HBM contention while supporting selective H2D loading and lossless O2 recall. 
+
+A.6 Stress Test under Extreme Context Frag-mentation 
+
+Real-world agent policies typically hide contiguous tool out-puts or conversation rounds spanning hundreds to thousands of tokens, yet fine-grained token pruning or line-level diff masking could carve historical context into highly fragmented spans. To characterize PORTAL’s worst-case behavior and identify potential crossover boundaries against Reprefill , Ta-ble 8 sweeps visible-hidden span granularity G across four orders of magnitude ( G ∈ { 16 ,384 , . . . , 1}, yielding K = 4to 32 ,770 disjoint visible intervals) on Qwen3-Coder-30B (T P = 4, P = 64). Visible Hidden / Pruned            
+
+> Turn 46 Turn 47 Turn 48 Turn 50 Turn 59 Turn 60
+> 0 (0.0%) 1,039 (3.6%) 2,192 (7.4%) 5,416 (17.5%) 7,712 (21.3%)
+> 9,079 (24.6%)
+> 010,000 20,000 30,000 40,000
+> Original canonical token position
+> Turn 33 Turn 39 Turn 47 Turn 50 Turn 59 Turn 60
+> 170 (0.9%) 531 (2.3%) 531 (1.8%) 531 (1.7%) 531 (1.5%)
+> 531 (1.4%)
+> 04,027 5,066 7,000
+> 1,039 tokens (1 span)
+> 19,000 20,500 22,000 23,500
+> 531 tokens (148 sub-spans)
+> Qwen3.8-27B-FP8 | SWE-bench Verified
+> astropy__astropy-13398 (60 turns, 36,890 canonical tokens; target budget = 28,672)
+> Hidden tokens
+> (a) Headroom-ICM (Global Semantic History Selection, Pre-Realignment) (b) Latest Headroom (v0.45.0 Live-Zone-Only Prefix-Frozen Compression)
+> Turn 47 zoom (Headroom-ICM): whole-message span Turn 60 zoom (Latest Headroom): sub-message cuts
+> Original token positions are preserved; hidden/pruned spans are projected onto canonical history coordinates.
+
+Figure 19: Hidden-token positions under Headroom-ICM versus latest Headroom ( v0.45.0 ) across a 60-turn SWE-bench Verified trajectory on Qwen3.8-27B-FP8. 
+
+A.7 Context Policy Analysis 
+
+A.7.1 Headroom Policy 
+
+In §6.2, our Headroom workload uses Headroom-ICM [15], which scores the full conversation history and prunes low-value messages once the prompt exceeds a token budget (28 ,672 tokens). To avoid breaking prefix caches on historical edits, however, the latest upstream Headroom ( v0.45.0 ) re-moved historical message pruning and restricted compression to newly appended outputs so that the earlier prefix remains unchanged [21,77]. Figure 19 compares which tokens the two versions hide on the same 60-turn SWE-bench Verified tra-jectory ( astropy__astropy-13398 on Qwen3.8-27B-FP8, 36 ,890 tokens in total). As shown in Figure 19(a), Headroom-ICM keeps the en-tire prompt visible through Turn 46 so that newly read code and test logs remain intact. Once Turn 47 exceeds the 28 ,672-token budget, it prunes outdated tool calls and outputs from earlier turns—hiding 9 ,079 tokens (24 .6%) across four con-19 tiguous spans by Turn 60 and keeping the visible prompt within 27 ,811 tokens. By contrast, Latest Headroom (Fig-ure 19(b)) leaves all previously sent messages untouched and only compresses new outputs as they arrive. Because newly read source files and error logs are needed for the current turn, they cannot be compressed right away; by the next turn, they become part of the historical prefix and can no longer be re-moved even after they become outdated. Consequently, latest Headroom prunes only 531 tokens (1 .4%, scattered across 148 fine-grained spans in Turns 33–39), leaving 36 ,458 visi-ble tokens in the prompt by Turn 60. This contrast illustrates the cost of coupling context man-agement to prefix caching. Under existing text-only serving APIs, pruning earlier spans as in Headroom-ICM breaks pre-fix continuity (e.g., at token 4 ,027), invalidating up to 89% of the cached prompt and triggering costly re-prefill—precisely why upstream Headroom gave up historical pruning despite leaving thousands of outdated tokens in the prompt. By de-coupling per-turn visibility Vt from the unchanged prompt 
+
+Ht , PORTAL supports Headroom-ICM’s full 24 .6% histori-cal pruning while preserving a 97 .25% prefix-cache hit rate (Table 5), enabling more flexible context policy design to achieve better task performance. 20

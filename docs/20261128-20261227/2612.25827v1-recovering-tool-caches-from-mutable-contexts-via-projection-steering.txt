@@ -1,0 +1,1296 @@
+Title: Recovering Tool Caches from Mutable Contexts via Projection Steering
+
+URL Source: https://arxiv.org/pdf/2612.25827v1
+
+Published Time: Sun, 20 Dec 2026 16:34:57 GMT
+
+Number of Pages: 22
+
+Markdown Content:
+## Recovering Tool Caches from Mutable Contexts via Projection Steering 
+
+Nuowei Liu 1,2 *, Lu Wang 2†, Hang Dong 2, Bo Qiao 2, Chaoyun Zhang 2,Fangkai Yang 2, Pu Zhao 2, Si Qin 2, Mingzheng Li 2, Zhengxin Zeng 2,Ruiheng Chang 2, Weihao Han 2, Yuefeng Zhan 2, Hao Sun 2, Weiwei Deng 2,Yuanbin Wu 1†, Qingwei Lin 2, Saravan Rajmohan 2, Qi Zhang 2
+
+> 1
+
+School of Computer Science and Technology, East China Normal University 
+
+> 2
+
+Microsoft 
+
+nwliu@stu.ecnu.edu.cn , wlu@microsoft.com , ybwu@cs.ecnu.edu.cn 
+
+Abstract 
+
+Long-horizon agents solve complex tasks through multi-turn tool calling, where tool re-sponses dominate the trajectory tokens and in-cur substantial prefill costs. Under periodic context compaction, identical tool responses frequently reappear after a different prefix and at different positions, yet they still have to be re-prefilled. Existing Key-Value (KV) cache reuse techniques either require identical pre-fixes or rely on caches precomputed offline, and thus cannot effectively reuse tool responses produced on the fly. The key challenge is that a cached tool response already encodes the in-fluence of its original prefix, which must be removed and replaced by that of the new prefix at a lower cost than full recomputation, espe-cially for hybrid models whose recurrent states compress the prefix and the response jointly. To this end, we propose R EPRISE , which steers the cached hidden states of tool responses along the mean representation directions of the orig-inal and new prefixes, rebuilding both the KV caches and the recurrent states with only a few recomputed tokens. On SWE-Bench Pro and BrowseComp-Plus, R EPRISE stays within 1.66% of full recomputation in mean accuracy across Pi and Codex. Meanwhile, it outper-forms the state-of-the-art baseline by up to 8.00% and reduces its agent timeout rate by up to 47.17%, while recontextualizing long tool responses 1.46 × faster. 
+
+1 Introduction 
+
+Long-horizon agents tackle tasks across domains such as coding and research through multi-turn interactions with tool calling (Yang et al., 2024; Zheng et al., 2025). As these interactions accumu-late, tool responses account for roughly 60%–80% of trajectory tokens (Lindenbauer et al., 2025; Xiao et al., 2026), resulting in substantial prefill costs.   
+
+> *Work done during an internship at Microsoft.
+> †Corresponding authors
+
+Meanwhile, growing trajectories need periodic con-text compaction to stay within the context window. In this paper, we focus on the contexts of tool responses, which become mutable under com-paction. 1 Compaction may evict tool responses that the ongoing task still needs, causing agents to repeat tool calls to recover them (Min et al., 2026). Furthermore, some agents keep their recent histo-ries, including tool responses, and append them ver-batim after the compaction summary (Packer et al., 2023; Ye et al., 2025). As illustrated in Figure 1(a), both scenarios cause identical tool responses to reappear in the context after a different prefix and at different positions. This repetition is common in practice. As shown in Figure 1(b), repeated re-sponses account for 49.5% and 38.9% of the tool calls made by Pi (Earendil Works, 2026) and Codex (OpenAI, 2025) on BrowseComp-Plus (Chen et al., 2026), respectively. Both agents also sustain high tool-cache hit rates in Figure 1(c), suggesting sub-stantial opportunities for reusing the tool caches. Formally, let s(P ) denote the model state after processing a prefix P , including the KV caches and, for hybrid models (Qwen Team, 2026a), the recurrent states. Compaction moves a tool response 
+
+T from its original prefix Po to a new prefix Pn (i.e., from Po∥T to Pn∥T ). Our goal is to approximate 
+
+s(Pn∥T ) by reusing the cache of T captured under 
+
+Po, at a lower cost than re-prefilling T .However, existing KV cache reuse techniques fall short in this setting. Prefix caching (Zheng et al., 2024; Kwon et al., 2023) reuses caches only across identical prefixes and thus cannot reuse the cache of T once Po is replaced by Pn. Position-Independent Caching (PIC) (Hu et al., 2024; Yao et al., 2025) enables reuse across prefixes and posi-tions, but relies on document chunks precomputed offline for Retrieval-Augmented Generation (RAG) 
+
+> 1Here, mutable refers to the context: unlike the immutable documents in EPIC (Hu et al., 2024), a tool response is cached under a prefix that compaction later replaces.
+
+1arXiv:2612.25827v1 [cs.AI] 16 Dec 2026 You are a deep research agent. […] 
+
+> Question: A scientist got two degrees between 1971 and 1982,
+> both in the same university […]
+
+Codex  
+
+> User Turn 0
+> Assistant (Qwen3.5-9B) Turn 35
+> I found a 2011 paper about gene silencing with 7 authors. Let me retrieve this full document (docid 100159) […]
+> Tool Call Turn 35
+> get-document "100159"
+> Tool Response Turn 35
+> […] title: Potato Snakin -1 Gene Silencing
+> Affects Cell Division […]
+> /compact
+> Summary:
+> ### Current Status
+> […]
+> - Still need to verify acknowledgments for "technical assistance" and find "Julieta" reference
+> - 2016 excavation paper not yet identified
+> ### Remaining Tasks
+> 1. Examine docid 100159 full document for acknowledgments section and Julieta reference
+> […]
+> Assistant (Qwen3.5-9B) Turn 38
+> I'll continue the research to identify the scientist by first
+> examining the full document […]
+> Tool Call Turn 38
+> get-document "100159"
+> Tool Response Turn 38
+> […] title: Potato Snakin -1 Gene Silencing
+> Affects Cell Division […]
+
+Pi         
+
+> User Turn 0
+> I've uploaded a code repository in the directory /app. […]
+> Add a new fact ansible_processor_nproc […]
+> Your task is to make the minimal changes to non-tests files […]
+> Assistant (Qwen3.5-9B) Turn 22
+> The code looks good now. Let me run the existing tests […]
+> Tool Call Turn 22 Tool Response Turn 22
+> python -m pytest […]/
+> test_linux_get_cpu_info.py
+> […]
+> […]
+> ERight contains 1 more item:
+> E{'processor_nproc': 96}
+> /compact
+> Summary:
+> ## Original Request
+> The user asked me to implement a new fact
+> `ansible_processor_nproc ` in the Linux hardware […]
+> […]
+> ## Early Progress
+> -Found the target file `/app/lib/ansible/[…]/hardware/linux.py`
+> - Found the `get_cpu_facts()` method at line 158
+> […]
+> Retained history Turns 18 –23
+> Assistant (Qwen3.5-9B) Turn 22 Retained
+> The code looks good now. Let me run the existing tests […]
+> Tool Call Retained Tool Response Retained
+> python -m pytest […]/
+> test_linux_get_cpu_info.py
+> […]
+> […]
+> ERight contains 1 more item:
+> E{'processor_nproc': 96}
+> Identical Tool Response Identical Tool Response
+
+(a) Pi Codex 010 20 30 40 50 60 Repeated tool responses (%) 
+
+(b) 0 5 10 15 20 LLM requests (thousands) 020 40 60 80 100 Tool cache hit rate (%) 
+
+> Pi Codex
+
+(c) 0 15 30 45 60 75 90 Agent timeout rate (%) ↓
+
+0510 15 20 25 30 Accuracy (%)  ↑
+
+> Ours Linear (w/ EPIC) Linear (w/ CacheBlend) Linear (w/ ProphetKV)
+> BrowseComp-Plus (30 min) SWE-Bench Pro (50 min)
+
+(d) 
+
+Figure 1: Repeated tool calls in long-horizon agents powered by Qwen3.5-9B (Qwen Team, 2026a). (a) Two compaction scenarios: Codex repeats an evicted tool call, and Pi appends its retained history verbatim after the summary. In both cases, the same tool response (highlighted in blue) follows a new prefix. (b) Repeated responses account for 49.5% (Pi) and 38.9% (Codex) of tool calls on BrowseComp-Plus. (c) Token-weighted tool-cache hit rates over the first 20K requests, averaging 67.8% (Pi) and 71.0% (Codex). (d) Accuracy versus timeout rate. Our method achieves higher accuracy with significantly fewer timeouts than the baselines. 
+
+(Gao, 2023), whereas tool responses are produced on the fly. As shown in Figure 1(d), existing PIC methods struggle to exploit these reuse opportuni-ties and frequently cause agent timeouts. Despite their success in RAG, PIC methods and their hybrid-model extensions (Liu et al., 2026a,b) face two key challenges in long-horizon agents. (1) Decontextualization. Unlike independently pre-filled chunks, the cache of T is generated after 
+
+Po and already encodes its influence in both the KV caches and recurrent states and this influence must be removed without an additional prefill. (2) Recontextualization. Existing methods place in-dependently cached chunks before the user query and recompute a small subset of tokens to restore cross-chunk interactions, whereas the cache of T
+
+must be integrated after the prefilled Pn, restoring the influence of Pn without full recomputation. 2
+
+To address these challenges, we pro-pose REPRISE , which migrates online tool caches across mutable contexts and rebuilds the 
+
+2We use full recomputation and no reuse interchangeably, both denoting re-prefilling T after Pn.
+
+states of hybrid models in a unified manner. Specif-ically, R EPRISE transfers the cache of T from Po to 
+
+Pn by removing the influence of Po and injecting that of Pn into the cached hidden states of T ,from which both the KV caches and the recurrent states are computed. To estimate prefix influence at a low cost, R EPRISE approximates it along the mean hidden representation of each prefix and constructs steering vectors by projecting onto this direction. For decontextualization, R EPRISE 
+
+steers each cached token against the component of the mean response representation along Po,in proportion to its attention to Po, requiring no additional prefill. For recontextualization, REPRISE recomputes a few selected tokens per chunk under Pn and projects their representation shifts onto the direction of Pn, yielding a steering vector for the remaining tokens. The adapted hidden states then rebuild both types of states, without separating T from Po within the fixed-size recurrent states. REPRISE stays within 1.66% of full recomputation in mean accuracy on both SWE-Bench Pro and BrowseComp-Plus, while 2outperforming LinearKV, the state-of-the-art PIC baseline, by up to 8.00% in mean accuracy and reducing its agent timeout rate by up to 47.17%. REPRISE is also efficient. Since the steering vec-tors depend only on the prefix mean and attention mass, R EPRISE maintains running prefix statistics instead of storing prefix hidden states, and obtains the attention mass from the existing attention com-putation. Moreover, unselected tokens are updated by steering without recomputing their outputs, yet still contribute to both types of states. On long tool responses, R EPRISE recontextualizes 1.46 × faster than the fastest PIC baseline, LinearKV with EPIC. Compared with its naive implementation, R EPRISE 
+
+further accelerates decontextualization by 5.51 ×
+
+and reduces evicted tokens by up to 27.9%, achiev-ing a GPU cache hit rate close to the upper bound. 
+
+2 Background and Motivation 
+
+2.1 Background Hybrid Models Qwen3.5 (Qwen Team, 2026a) and Qwen3.8 (Qwen Team, 2026b) are hybrid mod-els that interleave full attention layers with linear attention layers implemented by Gated DeltaNet (GDN) (Yang et al., 2025). For each head, a full attention layer retains a token-indexed KV cache Kt = [ k1, . . . , k t]⊤ and Vt = [ v1, . . . , v t]⊤,whereas a GDN layer maintains fixed-size recur-rent and convolution states. The recurrent state summarizes the prefix via 
+
+St = αt(︂ I − βtktk⊤
+
+> t
+
+)︂ St−1 + ut, (1) where αt and βt control state decay and updating, respectively, and ut is a token-dependent outer-product update. The convolution state stores the most recent projected query, key, and value inputs for causal convolution. 
+
+Problem Formulation For a hybrid model, s(P )
+
+consists of the KV caches of full attention layers and the recurrent and convolution states of linear attention layers. We aim to design a cache capture method E and a reuse method R. During the prefill of Po∥T , E captures a cache cT = E(Po, T ) with-out additional prefill, subject to a GPU memory budget B for all retained caches. After compaction, 
+
+R combines cT with the prefilled s(Pn) to approxi-mate full recomputation: 
+
+ˆs = R(︁ s(Pn), c T)︁ ⏞ ⏟⏟ ⏞
+
+> reuse
+
+≈ s(Pn∥T )
+
+⏞ ⏟⏟ ⏞
+
+> full recomputation
+
+, (2) where the total cost of E and R must remain below that of full recomputation, a non-trivial constraint since the cached states of T are entangled with Po
+
+in both full and linear attention layers. 
+
+2.2 Motivation Decontextualization Is Challenging. We first examine whether removing the influence of the original prefix improves tool-cache reuse. Specif-ically, we consider an oracle decontextualization that prefills each tool response without any prefix (i.e., computing s(T )). As shown in Figure 2(a), oracle decontextualization yields higher KL diver-gence than reusing the original caches across all methods, indicating that eliminating prefix influ-ence alone does not ensure faithful reuse. A possi-ble explanation is that the original prefix conditions tool representations on both highly related inter-action history and task-relevant information that remains useful after compaction. In Figure 2(b), the selected code snippets in the tool response at-tend more to the task requirements and the current tool call than to the exploration noise (e.g., irrel-evant search results). This is consistent with the hypothesis that removing all prefix influence may also discard useful task conditioning, highlighting the challenge of reducing irrelevant contextual in-fluence while preserving useful information. Naive Reuse LinearKV (w/ EPIC) LinearKV (w/ CacheBlend) LinearKV (w/ ProphetKV) 
+
+> 0.00 0.05 0.10 0.15 0.20
+> KL divergence  ↓
+> w/o Decontextualization w/ Projection Decontextualization (Ours) w/ Oracle Decontextualization
+
+(a) Task Exploration noise Tool call System Other pre fi x     
+
+> is_sine_nomine(...) .lower() == 'sn' publisher(self) else 'Sine nomine' get('publishers', [])
+> Mean attention (log scale)
+
+(b) 
+
+Figure 2: (a) Full-vocabulary KL divergence between the output distributions of full recomputation and those of the baseline methods under the same new prefix. (b) 
+
+Attention map from selected code snippets in the tool response to the original-prefix tokens (grouped by se-mantic category) on a task from SWE-Bench Pro. 
+
+3Selective Recomputation Alone Is Insufficient. 
+
+A natural question is then whether decontextual-ization can be omitted in favor of selective token recomputation alone, as in previous PIC methods. As shown in Figure 3(a), LinearKV with EPIC, CacheBlend, and ProphetKV as selectors time out in 52.0%–67.3% of runs, compared with 3.3% for full recomputation. Many timeout runs also re-peatedly explore identical file contents. In the SWE-Bench Pro case in Figure 3(b), LinearKV with CacheBlend retrieves the same tool response 192 times before exhausting the 50-minute budget. Consistent with the observations in AgentKVShift (Pandey et al., 2026), these results suggest that un-selected tokens retain substantial influence from the original prefix, which selective recomputation alone may not adequately correct. Combined with the oracle results, they indicate that neither remov-ing all prefix influence nor relying solely on se-lective recomputation is sufficient. This motivates decontextualizing the cached representations of un-selected tokens to reduce irrelevant prefix influence while preserving useful task conditioning, comple-menting selective recomputation. LinearKV (w/ EPIC) LinearKV (w/ CacheBlend) LinearKV (w/ ProphetKV) Naive Reuse Ours No Reuse 
+
+> 020 40 60 80
+> Timeout rate (%)
+> Agent timeout rate With repeated exploration ( ≥10)
+
+(a) 0 10 20 30 40 50 
+
+> Agent execution time (min)
+> 050 100 150 200
+> Cumulative repeated explorations
+> Budget LinearKV (w/ EPIC) LinearKV (w/ CacheBlend) LinearKV (w/ ProphetKV) Naive Reuse Ours No Reuse
+
+(b) 
+
+Figure 3: Failure modes of tool-cache reuse (without de-contextualization) on SWE-Bench Pro. Details of these cases are provided in Appendix F. (a) Agent timeout rates under a 50-minute budget. Dark bars represent the timeout runs in which the agent retrieves the same tool response at least 10 times. (b) Cumulative number of repeated exploration turns. 
+
+Projection Steering Improves Cache Reuse. 
+
+Given the effectiveness of projection-based decon-textualization in Figure 2(a), we start from the resulting caches and examine whether projection steering can further recontextualize them toward the new prefix. As shown in Figure 4, projec-tion steering consistently brings the cached hidden states closer to full recomputation. Layer 8 Layer 16 Layer 28   
+
+> w/o Projection Recontextualization w/ Projection Recontextualization (Ours) Full Recomputation
+
+Figure 4: UMAP visualization of the mean hidden-state errors of cached tool responses at different layers of Qwen3.5-9B, relative to full recomputation (in red star, i.e., zero error). Gray and blue points denote errors without and with projection-based recontextualization, respectively (both with projection-based decontextual-ization and 20% selective recomputation), and arrows indicate the resulting shift. 
+
+Furthermore, R EPRISE , which incorporates pro-jection steering, achieves the lowest KL divergence and state deviations among all methods in Table 1, indicating that it approximates full recomputation more faithfully than existing methods. Methods KL ( ↓) ∆K (↓) ∆V (↓) ∆S (↓)Naive Reuse 0.0589 
+
+> (+0.0413)
+
+0.4767 
+
+> (+0.0332)
+
+0.4360 
+
+> (+0.0300)
+
+0.3729 
+
+> (+0.1624)
+
+LinearKV (w/ EPIC) 0.0682 
+
+> (+0.0506)
+
+0.4740 
+
+> (+0.0305)
+
+0.4353 
+
+> (+0.0293)
+
+0.5739 
+
+> (+0.3634)
+
+LinearKV (w/ CacheBlend) 0.0821 
+
+> (+0.0645)
+
+0.5230 
+
+> (+0.0795)
+
+0.4840 
+
+> (+0.0780)
+
+0.5302 
+
+> (+0.3197)
+
+LinearKV (w/ ProphetKV) 0.0798 
+
+> (+0.0622)
+
+0.6004 
+
+> (+0.1569)
+
+0.5697 
+
+> (+0.1637)
+
+0.5486 
+
+> (+0.3381)
+
+REPRISE 0.0176 0.4435 0.4060 0.2105 
+
+Table 1: Comparison of tool-cache reuse methods in terms of full-vocabulary KL divergence and relative deviations in K/V, and GDN recurrent states (S), using full recomputation as the reference. Values in brackets denote the absolute gaps relative to R EPRISE .
+
+3 Method 
+
+3.1 Overview 
+
+As illustrated in Figure 5, R EPRISE caches and steers the hidden states (i.e., the residual stream) of 
+
+T , rather than the KV caches and recurrent states derived from them as in previous methods (Liu et al., 2026a,b). Let hℓt ∈ Rd denote the hidden state of token t at the output of layer ℓ in an L-layer 4Linear Attention Layer × 3                  
+
+> Full Attention Layer
+> Original Prefix Tool Response
+> Attention Mass
+> Mean INT8 Mean INT8
+> Tool Cache
+> Projection Steering
+> Linear Attention Layer ×3
+> Full Attention Layer
+> New Prefix Tool Response
+> Projection Steering
+> Selected Token Steered Token
+> Updated KV Caches and States
+> Selective
+> Recompute
+> Sys User Think Tool Call …Summary Think Tool Call …
+> /compact Reuse Tool Response
+> Decontextualization Recontextualization
+> Cache
+> Read
+
+Figure 5: Overview of R EPRISE .
+
+model. Steering at this level adapts full and linear attention layers in a unified manner, and avoids disentangling T from Po within the fixed-size re-current state (Section 2), since hidden states remain token-indexed. Both stages build on a shared op-eration, termed projection-based steering. For a prefix P , we take its mean hidden representation 
+
+μℓ(P ) = 1
+
+|P |∑︁ t∈P hℓt as the prefix direction at layer ℓ, with μℓo = μℓ(Po) and μℓn = μℓ(Pn). The projection of x ∈ Rd onto μ is 
+
+Πμ(x) = x⊤μ
+
+∥μ∥22
+
+μ, (3) where x is the mean representation of T in de-contextualization and the representation shift of recomputed tokens in recontextualization. 
+
+Decontextualization During the prefill of Po∥T ,
+
+E reduces the influence of Po on the hidden states of T . Since Po may also carry task conditioning that remains useful after compaction (Section 2.2), 
+
+E removes only the component of the mean repre-sentation of T along μℓo, distributed across tokens by their attention to Po:
+
+˜hℓt = hℓt − λ a ℓt Πμℓo(︁ ¯hℓT)︁ , (4) where ¯hℓT = 1
+
+|T |∑︁ t∈T hℓt , aℓt ∈ [0 , 1] is the head-averaged attention mass that token t assigns to Po,and λ ∈ [0 , 1] controls the decontextualization strength. Since linear attention layers lack explicit attention weights, they take aℓt from the nearest subsequent full attention layer. Intuitively, the pro-jection estimates the prefix component shared by the tokens of T , while aℓt assigns larger corrections to tokens that rely more on Po.
+
+Recontextualization R adapts cT to Pn and re-builds the state of T on top of s(Pn). We parti-tion T into consecutive chunks T1∥ · · · ∥ TM of size 
+
+w, and recompute the leading ⌈r|Tj |⌉ tokens Ωj
+
+of each chunk Tj under Pn, yielding ˆhℓt , where 
+
+r ∈ (0 , 1] is the recomputation ratio. Their mean shift from the cached representations, 
+
+δℓj = 1
+
+|Ωj |∑︂ t∈Ωj(︁ 
+
+ˆhℓt − ˜hℓt)︁ , (5) measures how Pn changes the representations within Tj . Projecting it onto μℓn yields a steering vector shared by all unselected tokens t ∈ Tj \ Ωj :
+
+ˆhℓt = ˜hℓt + Π μℓn(︁ δℓj)︁ . (6) Since δℓj is estimated from only a few tokens, the projection may also reduce variations specific to them. Unlike previous PIC methods, which reuse the cached states of unselected tokens unchanged, 
+
+R further adapts them through steering. We provide a detailed theoretical analysis in Appendix D. 
+
+3.2 System Design 
+
+We implement R EPRISE based on vLLM (Kwon et al., 2023) and optimize it in two aspects: effi-ciency (its overhead must remain below the prefill computation saved through reuse) and GPU mem-ory (its cached hidden states must fit within the budget B). 
+
+Efficiency Apart from the original prefill, REPRISE requires only a sparse replay of T , with three optimizations. (1) Online prefix statistics. 
+
+We maintain per-layer running sums of hidden states for each request, so that μℓ(P ) is available at any time without storing prefix hidden states. (2) Attention mass as a by-product. We obtain 
+
+aℓt from the log-sum-exp values of the existing full attention computation, without materializing atten-tion weights. (3) Sparse replay. For unselected tokens, R executes only the operations that write KV caches and recurrent states, skipping query projections, output gates, attention outputs, and feed-forward networks. Details are provided in Appendix C.2. 
+
+GPU Memory To fit within the budget B, cT
+
+stores only what the reuse method R needs. Since 
+
+R recomputes the selected tokens, cT stores hidden states only for unselected tokens, together with the mean cached representation of the selected tokens in each chunk. These hidden states are further quan-tized to INT8 (Dettmers et al., 2022), and entries in Tcache are evicted in LRU order to satisfy the budget B. Details are provided in Appendix C.3. 5Methods Pi Codex Mean Accuracy ( ↑)Pass@3 (↑)Timeout Rate ( ↓)Tokens per Success ( ↓)Mean Accuracy ( ↑)Pass@3 (↑)Timeout Rate ( ↓)Tokens per Success ( ↓)No Reuse (upper bound) 19.67 33 3.33 8.36M 21.00 35 64.33 42.45M Naive Reuse (lower bound) 16.00 28 31.00 30.62M 20.00 36 91.67 57.60M LinearKV (w/ CacheBlend) 15.00 30 51.84 40.34M 11.33 21 90.00 90.47M LinearKV (w/ EPIC) 14.67 30 57.00 24.26M 11.33 20 89.00 91.07M LinearKV (w/ ProphetKV) 9.33 23 67.33 35.68M 11.67 20 94.67 67.98M REPRISE (w = 256 ) 17.33 33 3.67 11.60M 14.33 26 73.00 56.37M REPRISE (w = 1024 ) 19.00 35 4.67 8.26M 19.67 34 73.00 42.75M 
+
+Table 2: Performance on SWE-Bench Pro with Qwen3.5-9B evaluated in Pi and Codex under a recomputation ratio of 20% ( r = 0 .2). For R EPRISE , w denotes the chunk size. 
+
+4 Experiments 
+
+4.1 Experimental Setups Implementation We implement R EPRISE based on vLLM v0.27.1 and conduct all experiments on a single 80 GB NVIDIA A100 GPU. We adopt two coding agents, Pi v0.84.2 and Codex v0.146.0, both powered by Qwen3.5-9B, and further evaluate our method with a larger and more recent Qwen model, Qwen3.8-27B. 3 Unless otherwise specified, we use 4 concurrent requests with a 32 GB tool cache budget for Qwen3.5-9B, and a single request with an 8 GB budget for Qwen3.8-27B. 
+
+Baselines We compare our method with full re-computation (i.e., no reuse) as the upper bound, naive reuse as the lower bound, and LinearKV (Liu et al., 2026b) equipped with three selectors: EPIC (Hu et al., 2024), CacheBlend (Yao et al., 2025), and ProphetKV (Wang et al., 2026). For naive reuse, following previous work (Yao et al., 2025; He et al., 2025), we remove the RoPE (Su et al., 2024) applied at the original positions and reapply it at the new positions. 
+
+Benchmarks We evaluate our method in two agentic scenarios: coding and deep research. For coding, we use SWE-Bench Pro (Deng et al., 2025), which contains real-world software engineering tasks requiring multi-file changes. For deep re-search, we use BrowseComp-Plus (Chen et al., 2026), which contains complex questions requir-ing iterative retrieval and reasoning over a fixed web corpus. Due to constrained computational re-sources, we randomly sample 100 tasks from each 
+
+> 3We also explored hybrid models from other families (e.g., OLMo-Hybrid-7B (Merrill et al., 2026) and Nemotron-3-Nano-4B (Blakeman et al., 2025)) in preliminary experiments, but excluded them as they perform considerably worse than Qwen3.5-9B even under full recomputation.
+
+benchmark and conduct three independent runs per task with different random seeds. All evaluations are performed with the Harbor framework (Harbor Framework Team, 2026), with detailed evaluation settings and more results provided in Appendix B and Appendix E, respectively. 
+
+Metrics We report Mean Accuracy (i.e., the av-erage success rate over trials) and Pass@3 (i.e., the proportion of tasks solved in at least one of three trials). Additionally, we report the Agent Timeout Rate, defined as the proportion of runs in which the agent exceeds its time budget, 4 which indicates whether tool reuse disrupts agent execu-tion, as insufficient context adaptation can degrade agent behavior (e.g., repeated exploration) and ex-haust the budget. Similarly, we report Tokens per Success, defined as the average token cost of each success, accounting for the input and output tokens consumed across all trials. A fairer and more di-rect comparison of efficiency across methods is provided in Section 4.3. 
+
+4.2 Main Results SWE-Bench Pro We highlight our key findings on SWE-Bench Pro (Table 2) as follows: 
+
+(1) Naive reuse serves as a strong baseline, whereas existing PIC methods even underper-form it. By removing RoPE from the cached keys and reapplying it at the new positions, naive reuse already corrects the positional mismatch in full at-tention layers, and outperforms all existing PIC methods in mean accuracy on both agents, by up to 8.33% with Codex. A possible explanation is that these methods do not correct the states of linear attention layers, suggesting that such correction is critical for tool reuse in hybrid models. 
+
+> 4The time budgets are set to 50 and 30 minutes for SWE-Bench Pro and BrowseComp-Plus, respectively.
+
+6Methods Pi Codex Mean Accuracy ( ↑)Pass@3 (↑)Timeout Rate ( ↓)Tokens per Success ( ↓)Mean Accuracy ( ↑)Pass@3 (↑)Timeout Rate ( ↓)Tokens per Success ( ↓)No Reuse (upper bound) 23.00 42 10.67 8.76M 30.33 45 0.33 8.27M Naive Reuse (lower bound) 19.67 34 32.67 9.98M 27.00 40 1.67 12.51M LinearKV (w/ CacheBlend) 15.00 26 79.00 7.22M 25.00 39 1.33 11.73M LinearKV (w/ EPIC) 16.67 30 71.67 5.83M 27.33 43 3.00 11.63M LinearKV (w/ ProphetKV) 18.67 31 72.00 5.03M 25.67 41 15.33 13.23M REPRISE (w = 256 ) 20.67 34 36.67 8.08M 28.67 42 0.67 8.95M REPRISE (w = 1024 ) 22.67 38 36.33 7.25M 27.00 40 29.00 4.94M 
+
+Table 3: Performance on BrowseComp-Plus with Qwen3.5-9B evaluated in Pi and Codex under a recomputation ratio of 20% ( r = 0 .2). For R EPRISE , w denotes the chunk size. 
+
+(2) R EPRISE nearly matches full recomputa-tion across both agents. With chunk size w =1024 , R EPRISE achieves a mean accuracy only 0.67% and 1.33% lower than full recomputation with Pi and Codex, respectively, and even improves Pass@3 by 2% with Pi. Meanwhile, it surpasses LinearKV with its strongest selector by 4.00% and 8.00% with Pi and Codex, respectively, and still outperforms LinearKV regardless of the selector even with a smaller chunk size of w = 256 .
+
+(3) R EPRISE causes far less disruption to agent execution, thereby reducing the token cost per success. With Pi, R EPRISE keeps the time-out rate comparable to that of full recomputation, whereas naive reuse and LinearKV yield rates over 26% and 47% higher, respectively. With Codex, although timeouts are frequent even under full re-computation due to its more complex harness and the larger toolset of SWE-Bench Pro, R EPRISE still reduces the timeout rate by 16.00%–21.67% com-pared with naive reuse and LinearKV. Therefore, REPRISE with w = 1024 achieves a token cost per success comparable to full recomputation, while reducing it by up to 79.5% with Pi and 53.1% with Codex compared with naive reuse and LinearKV. 
+
+BrowseComp-Plus We highlight our key find-ings on BrowseComp-Plus under the same setting (Table 3) and with the larger Qwen3.8-27B using Pi (Table 5) as follows: 
+
+(1) With an appropriate chunk size, R EPRISE 
+
+outperforms existing PIC methods across both agents. With Pi, R EPRISE with w = 1024 sur-passes the state-of-the-art baseline, LinearKV with ProphetKV, by 4.00% in mean accuracy and 7% in Pass@3, while nearly matching full recomputation. With Codex, R EPRISE with w = 256 achieves the highest mean accuracy among all reuse methods, only 1.66% lower than full recomputation, indicat-ing that the more suitable chunk size varies across agents (analyzed in Appendix E.6). 
+
+(2) R EPRISE substantially reduces agent time-outs compared with existing PIC methods. With Pi, R EPRISE roughly halves the timeout rate of LinearKV under both chunk sizes. With Codex, REPRISE with w = 256 keeps the timeout rate close to that of full recomputation (0.67% vs. 0.33%), whereas LinearKV with ProphetKV suf-fers from a considerably higher rate of 15.33%. However, a larger chunk size of w = 1024 raises the timeout rate to 29.00%, a gap that persists across recomputation ratios (see Appendix E.5), suggesting that overly coarse steering may disrupt agent behavior in Codex. Meanwhile, R EPRISE 
+
+with w = 1024 reduces the tokens per success by 17.2% compared with full recomputation with Pi, and R EPRISE with w = 256 reduces it by up to 32.4% compared with LinearKV with Codex. 
+
+(3) The advantages of R EPRISE persist when scaling to a larger model. With Qwen3.8-27B, REPRISE achieves the highest mean accuracy of 38.33% and the highest Pass@3 of 57% among all methods, even surpassing full recomputation. Meanwhile, R EPRISE maintains a timeout rate com-parable to that of full recomputation, whereas Lin-earKV with CacheBlend and ProphetKV increases it by 17.33% and 17.66% over R EPRISE , respec-tively. Moreover, R EPRISE reduces the tokens per success by 8.9% compared with full recomputation. 
+
+4.3 Efficiency Optimization 
+
+To evaluate efficiency, we randomly sample 200 trajectories from the No Reuse runs in our main SWE-Bench Pro results, following the real distri-bution of tool response lengths, and replay them with all methods. Unlike end-to-end evaluation, replay excludes environment noise (e.g., depen-7Overhead <255 256 – 
+
+> 1023 1024 –
+> 4095
+> ≥4096
+> Tool response tokens
+> 0200 400 600 800
+> Time (ms)
+> Overhead Oracle Decontextualization Ours (Naive Implementation) Ours (Optimized)
+
+(a) Overhead <255 256 –  
+
+> 1023 1024 –
+> 4095
+> ≥4096
+> Tool response tokens
+> 0200 400 600 800 1000 1200
+> Time (ms)
+> Overhead No Reuse LinearKV (w/ ProphetKV) LinearKV (w/ CacheBlend) LinearKV (w/ EPIC) Ours (Naive Implementation) Ours (Optimized)
+
+(b) 100 200 300 400 500      
+
+> Time (ms)
+> 16 18 20 22 24 26 28 30 32
+> Mean accuracy (%)
+> LinearKV (w/ EPIC) LinearKV (w/ CacheBlend) LinearKV (w/ ProphetKV) Ours ( w= 256) Ours ( w= 1024) No Reuse Recomputation ratio 5% 10% 20%
+
+(c) 
+
+Figure 6: (a) Decontextualization and (b) recontextualization latency of R EPRISE with and without the optimizations, compared with the baselines (oracle decontextualization serves only as a latency reference). Overhead denotes the cost of maintaining online prefix statistics, which is marginal and shared by different tool reuses within the same request. (c) Mean accuracy vs. average recontextualization latency. 
+
+dency installation, tool execution, and network la-tency) and prevents baselines such as LinearKV from falling into repeated exploration and timeouts, which would otherwise bias the comparison. As shown in Figure 6, for tool responses with at least 4096 tokens, obtaining the attention mass as a by-product reduces the decontextualization latency of R EPRISE from 251.85 ms to 45.74 ms, which is 5.51 × and 18 .32 × faster than its naive imple-mentation and oracle decontextualization 5, respec-tively. On these responses, sparse replay reduces the recontextualization latency from 437.50 ms to 330.53 ms, 1.46 × faster than the fastest baseline, LinearKV with EPIC. In contrast, LinearKV with ProphetKV is even slower than No Reuse, since probing with the user query, which typically con-tains the full task description in agentic scenarios, accounts for 37%–49% of its latency. Moreover, as the response length increases, the decontextualiza-tion and recontextualization latencies of R EPRISE 
+
+grow by only 4.61 × and 3.98 ×, compared with 
+
+13 .68 × and 12 .91 × for oracle and No Reuse, re-spectively, making R EPRISE well suited to agentic scenarios dominated by long tool responses. 
+
+4.4 GPU Memory Optimization 
+
+Following the setup in Section 4.3, we define the opportunity hit rate as the fraction of tool-response token reuse opportunities that are cache hits rather than eviction misses under a fixed GPU memory budget, where a higher rate indicates more effective GPU memory management. As shown in Figure 8, under an 8 GB budget, our optimized method achieves an average opportunity 
+
+> 5
+
+It underperforms reuse without decontextualization (Fig-ure 2(a)) and serves only as a latency reference. 
+
+hit rate of 96.31%, closely approaching the 96.50% achieved by the baseline caching both KV and re-current states, which serves as our upper bound. By allocating prefix statistics on demand in host mem-ory, our method frees GPU memory for reusable tool representations. Compared to our naive imple-mentation, these optimizations reduce cumulative evicted tokens by 27.9% and 8.5% under the 4 GB and 8 GB budgets, respectively, suggesting that they are particularly effective at mitigating memory pressure under tighter budgets. 
+
+5 Related Work 
+
+Most Position-Independent Caching (PIC) meth-ods (Yao et al., 2025; Liu et al., 2026a) reuse context-free chunk caches and recompute only se-lected tokens, while KV offset correction meth-ods (Ye et al., 2026; Pandey et al., 2026) cannot be applied to hybrid models. In contrast, R EPRISE mi-grates prefix-conditioned tool caches by adapting the hidden states of all tokens, rebuilding both KV caches and recurrent states. Extended related work are provided in Appendix A. 
+
+6 Conclusion 
+
+We study tool-cache reuse in long-horizon agents, where context compaction makes identical tool re-sponses reappear after new prefixes. We propose REPRISE , which recontextualizes cached tool re-sponses via projection-based hidden-state steering for both KV caches and hybrid-model recurrent states. On SWE-Bench Pro and BrowseComp-Plus, REPRISE nearly matches full recomputation, out-performs existing PIC methods with substantially fewer timeouts, and remains efficient in latency and GPU memory. 8Limitations 
+
+REPRISE reuses a tool response when it reappears verbatim in the context. Such repeated responses already account for a large fraction of tool calls in practice. Beyond exact repetitions, near-duplicate tool responses (e.g., a file re-read after a minor edit) may offer additional reuse opportunities. We leave extending R EPRISE to such content for future work. Moreover, R EPRISE keeps the cached tool responses in GPU memory under a fixed budget. Our memory optimizations already achieve an op-portunity hit rate very close to the upper bound. Still, R EPRISE is orthogonal to hierarchical cache storage that offloads caches to host memory or disk, which could further increase the cache capacity for even longer agent trajectories. 
+
+References 
+
+Yushi Bai, Xin Lv, Jiajie Zhang, Hongchang Lyu, Jiankai Tang, Zhidian Huang, Zhengxiao Du, Xiao Liu, Aohan Zeng, Lei Hou, et al. 2024. Longbench: A bilingual, multitask benchmark for long context understanding. In Proceedings of the 62nd annual meeting of the association for computational linguis-tics (volume 1: Long papers) , pages 3119–3137. Max Belitsky, Dawid J Kopiczko, Michael Dorken-wald, M Jehanzeb Mirza, James R Glass, Cees GM Snoek, and Yuki M Asano. 2025. Kv cache steer-ing for controlling frozen llms. arXiv preprint arXiv:2507.08799 .Aaron Blakeman, Aaron Grattafiori, Aarti Basant, Ab-hibha Gupta, Abhinav Khattar, Adi Renduchintala, Aditya Vavre, Akanksha Shukla, Akhiad Bercovich, Aleksander Ficek, et al. 2025. Nemotron 3 nano: Open, efficient mixture-of-experts hybrid mamba-transformer model for agentic reasoning. arXiv preprint arXiv:2512.20848 .Zijian Chen, Xueguang Ma, Shengyao Zhuang, Ping Nie, Kai Zou, Sahel Sharifymoghaddam, Andrew Liu, Joshua Green, Kshama Patel, Ruoxi Meng, et al. 2026. Browsecomp-plus: a fair and disentangled evaluation benchmark for deep search agents. In 
+
+Proceedings of the 64th Annual Meeting of the As-sociation for Computational Linguistics (Volume 1: Long Papers) , pages 22349–22370. Tri Dao. 2024. Flashattention-2: Faster attention with better parallelism and work partitioning. In Inter-national Conference on Learning Representations ,volume 2024, pages 35549–35562. Tri Dao, Dan Fu, Stefano Ermon, Atri Rudra, and Christopher Ré. 2022. Flashattention: Fast and memory-efficient exact attention with io-awareness. 
+
+Advances in neural information processing systems ,35:16344–16359. Xiang Deng, Jeff Da, Edwin Pan, Yannis Yiming He, Charles Ide, Kanak Garg, Niklas Lauffer, Andrew Park, Nitin Pasari, Chetan Rane, et al. 2025. Swe-bench pro: Can ai agents solve long-horizon software engineering tasks? arXiv preprint arXiv:2509.16941 .Tim Dettmers, Mike Lewis, Younes Belkada, and Luke Zettlemoyer. 2022. Gpt3. int8 (): 8-bit matrix mul-tiplication for transformers at scale. Advances in neural information processing systems , 35:30318– 30332. Earendil Works. 2026. Pi: Agent harness mono repo. GitHub repository. Accessed: 2026-10-01. Yunfan Gao. 2023. Retrieval-augmented generation for large language models: A survey. arXiv preprint arXiv:2312.10997 .Harbor Framework Team. 2026. Harbor: A framework for evaluating and optimizing agents and models in container environments. Zhenyu He, Jun Zhang, Shengjie Luo, Jingjing Xu, Zhi Zhang, and Di He. 2025. Let the code llm edit itself when you edit the code. In International Conference on Learning Representations , volume 2025, pages 59637–59653. Roee Hendel, Mor Geva, and Amir Globerson. 2023. In-context learning creates task vectors. In Find-ings of the Association for Computational Linguis-tics: EMNLP 2023 , pages 9318–9333. Cheng-Ping Hsieh, Simeng Sun, Samuel Kriman, Shan-tanu Acharya, Dima Rekesh, Fei Jia, Yang Zhang, and Boris Ginsburg. 2024. Ruler: What’s the real context size of your long-context language models? 
+
+arXiv preprint arXiv:2404.06654 .Junhao Hu, Wenrui Huang, Weidong Wang, Haoyi Wang, Tiancheng Hu, Qin Zhang, Hao Feng, Xusheng Chen, Yizhou Shan, and Tao Xie. 2024. Epic: Efficient position-independent caching for serving large language models. arXiv preprint arXiv:2410.15332 .Woosuk Kwon, Zhuohan Li, Siyuan Zhuang, Ying Sheng, Lianmin Zheng, Cody Hao Yu, Joseph Gon-zalez, Hao Zhang, and Ion Stoica. 2023. Efficient memory management for large language model serv-ing with pagedattention. In Proceedings of the 29th symposium on operating systems principles , pages 611–626. Tobias Lindenbauer, Igor Slinko, Ludwig Felder, Egor Bogomolov, and Yaroslav Zharov. 2025. The com-plexity trap: Simple observation masking is as effi-cient as llm summarization for agent context manage-ment. arXiv preprint arXiv:2508.21433 .Sheng Liu, Haotian Ye, Lei Xing, and James Zou. 2023. In-context vectors: Making in context learning more effective and controllable through latent space steer-ing. arXiv preprint arXiv:2311.06668 .
+
+9Yifei Liu, Juntong Wu, Yang Liu, Junhao Hu, Ming-hao Li, Xiaoxu Chen, and Weihang Chen. 2026a. Hypic: Accelerating hybrid-attention llm serving with position-independent caching. arXiv preprint arXiv:2607.01299 .Yirui Liu, Ruoling Qi, Longwen Wang, Xuaner Wu, Jian Chen, Yuxin Jin, Jiawei Shao, and Xuelong Li. 2026b. Linearkv: One cached state suffices for position-independent caching in hybrid llms. arXiv preprint arXiv:2608.11231 .William Merrill, Yanhong Li, Tyler Romero, Anej Svete, Caia Costello, Pradeep Dasigi, Dirk Groeneveld, David Heineman, Bailey Kuehl, Nathan Lambert, et al. 2026. Olmo hybrid: From theory to practice and back. arXiv preprint arXiv:2604.03444 .Guanghui Min, Liang Wu, Mayank Darbari, Chen Chen, and Liangjie Hong. 2026. Toward reliable context compression for long-horizon agents: An empiri-cal study of execution instability. arXiv preprint arXiv:2608.06503 .OpenAI. 2025. Codex cli. GitHub repository. Ac-cessed: 2026-10-01. Charles Packer, Sarah Wooders, Kevin Lin, Vivian Fang, Shishir G Patil, Ion Stoica, and Joseph E Gonzalez. 2023. Memgpt: Towards llms as operating systems. 
+
+arXiv preprint arXiv:2310.08560 .Nilesh Prasad Pandey, Jason Kong, Lanxiang Hu, Quan-ling Zhao, Yujie Zhao, Onat Gungor, Hao Zhang, and Tajana Rosing. 2026. Agentkvshift: Efficient kv cache reuse for agentic memory systems. arXiv preprint arXiv:2607.21604 .Qwen Team. 2026a. Qwen3.5: Towards native multi-modal agents. Qwen Team. 2026b. Qwen3.8-Max: A new bar for coding and cowork. Nina Rimsky, Nick Gabrieli, Julian Schulz, Meg Tong, Evan Hubinger, and Alexander Turner. 2024. Steer-ing llama 2 via contrastive activation addition. In 
+
+Proceedings of the 62nd Annual Meeting of the As-sociation for Computational Linguistics (Volume 1: Long Papers) , pages 15504–15522. Stephen E Robertson, Steve Walker, Susan Jones, Micheline Hancock-Beaulieu, and Mike Gatford. 1993. Okapi at trec-2. In TREC , pages 21–34. Jianlin Su, Murtadha Ahmed, Yu Lu, Shengfeng Pan, Wen Bo, and Yunfeng Liu. 2024. Roformer: En-hanced transformer with rotary position embedding. 
+
+Neurocomputing , 568:127063. Alexander Matt Turner, Lisa Thiergart, Gavin Leech, David Udell, Juan J Vazquez, Ulisse Mini, and Monte MacDiarmid. 2023. Steering language mod-els with activation engineering. arXiv preprint arXiv:2308.10248 .Shihao Wang, Jiahao Chen, Yanqi Pan, Hao Huang, Yichen Hao, Xiangyu Zou, Wen Xia, Wen-tao Zhang, Chongyang Qiu, and Pengfei Wang. 2026. Prophetkv: User-query-driven selective recomputation for efficient kv cache reuse in retrieval-augmented generation. arXiv preprint arXiv:2602.02579 .Guangxuan Xiao, Yuandong Tian, Beidi Chen, Song Han, and Mike Lewis. 2024. Efficient streaming lan-guage models with attention sinks. In International Conference on Learning Representations , volume 2024, pages 21875–21895. Yuan-An Xiao, Pengfei Gao, Chao Peng, and Yingfei Xiong. 2026. Reducing cost of llm agents with trajec-tory reduction. Proceedings of the ACM on Software Engineering , 3(FSE):1241–1263. John Yang, Carlos Jimenez, Alexander Wettig, Kilian Lieret, Shunyu Yao, Karthik Narasimhan, and Ofir Press. 2024. Swe-agent: Agent-computer interfaces enable automated software engineering. Advances in Neural Information Processing Systems , 37:50528– 50652. Songlin Yang, Jan Kautz, and Ali Hatamizadeh. 2025. Gated delta networks: Improving mamba2 with delta rule. In International Conference on Learning Rep-resentations , volume 2025, pages 29687–29707. Songlin Yang, Bailin Wang, Yikang Shen, Rameswar Panda, and Yoon Kim. 2023. Gated linear attention transformers with hardware-efficient training. arXiv preprint arXiv:2312.06635 .Jiayi Yao, Hanchen Li, Yuhan Liu, Siddhant Ray, Yihua Cheng, Qizheng Zhang, Kuntai Du, Shan Lu, and Junchen Jiang. 2025. Cacheblend: Fast large lan-guage model serving for rag with cached knowledge fusion. In Proceedings of the twentieth European conference on computer systems , pages 94–109. Hancheng Ye, Zhengqi Gao, Mingyuan Ma, Qinsi Wang, Yuzhe Fu, Ming-Yu Chung, Yueqian Lin, Zhijian Liu, Jianyi Zhang, Danyang Zhuo, et al. 2026. Kvcomm: Online cross-context kv-cache communication for efficient llm-based multi-agent systems. Advances in Neural Information Processing Systems , 38:17882– 17928. Rui Ye, Zhongwang Zhang, Kuan Li, Huifeng Yin, Zhengwei Tao, Yida Zhao, Liangcai Su, Liwen Zhang, Zile Qiao, Xinyu Wang, et al. 2025. Agent-fold: Long-horizon web agents with proactive con-text management. arXiv preprint arXiv:2510.24699 .Lianmin Zheng, Liangsheng Yin, Zhiqiang Xie, Chuyue Sun, Jeff Huang, Cody H Yu, Shiyi Cao, Christos Kozyrakis, Ion Stoica, Joseph E Gonzalez, et al. 2024. Sglang: Efficient execution of structured language model programs. Advances in neural information processing systems , 37:62557–62583. Yuxiang Zheng, Dayuan Fu, Xiangkun Hu, Xiaojie Cai, Lyumanshan Ye, Pengrui Lu, and Pengfei Liu. 2025. 
+
+10 Deepresearcher: Scaling deep research via reinforce-ment learning in real-world environments. In Pro-ceedings of the 2025 Conference on Empirical Meth-ods in Natural Language Processing , pages 414–431. 
+
+A Extended Related Work 
+
+Position-Independent Caching (PIC) Existing PIC methods reuse precomputed chunk caches and mainly differ in which tokens they recompute to restore cross-chunk interactions. EPIC (Hu et al., 2024) recomputes the leading tokens of each chunk to mitigate the attention sink (Xiao et al., 2024). CacheBlend (Yao et al., 2025) selects tokens based on key deviations, and ProphetKV (Wang et al., 2026) prioritizes tokens relevant to the user query. For hybrid models, HYPIC (Liu et al., 2026a) and LinearKV (Liu et al., 2026b) further compose or initialize the recurrent states of linear attention lay-ers from cached segments, while still recomputing a subset of tokens to repair the full attention layers. However, most of these methods reuse caches en-coded without any preceding context and leave the caches of unselected tokens unchanged. In contrast, REPRISE migrates tool caches that are produced during agent execution and already conditioned on the original prefix to the new context. It removes the influence of the original prefix and adapts the representations of all tokens, including unselected ones. 
+
+Steering Vectors and Representation Correc-tion Steering vectors shift intermediate activa-tions at inference time to control model behav-ior. They are typically derived from contrastive prompts (Turner et al., 2023; Rimsky et al., 2024) or in-context demonstrations (Liu et al., 2023; Hen-del et al., 2023), and are added to the residual stream or to the KV cache (Belitsky et al., 2025). While these methods steer what a model generates, REPRISE uses steering only as a means to migrate cached representations across contexts. Closer to our work, KVCOMM (Ye et al., 2026) and Agen-tKVShift (Pandey et al., 2026) correct reused KV caches with estimated offsets: KVCOMM interpo-lates offsets observed in previous requests, while AgentKVShift, the most related work, estimates a shared offset from a few recomputed probe tokens. However, both methods estimate offsets directly on KV caches and thus cannot be applied to hybrid models, whose linear attention layers expose no token-level KV caches. In contrast, R EPRISE ex-plicitly decomposes cross-context migration into attenuating the influence of the original prefix with-out an additional prefill and restoring that of the new prefix. Moreover, since R EPRISE operates on token-level hidden states, it rebuilds the KV caches and the recurrent states in a unified manner, with-out requiring the fixed-size recurrent states to be decomposed by token. 
+
+B Details of Experimental Setups 
+
+BrowseComp-Plus Setups To support evalua-tion on BrowseComp-Plus through Harbor, we make the following modifications. We pro-vide bash commands that access the search and 
+
+get_document tools through an MCP server, al-lowing at most 100 tool calls in total per task. Each search returns five document snippets, each with up to 512 tokens. For simplicity, we use BM25 (Robertson et al., 1993) as the retriever. To verify the final answers, we adopt GPT-5.6 Luna as the judge while retaining the official judging prompt and correctness criterion. 
+
+Models and Coding Agents Setups Unless oth-erwise specified, we set the reasoning effort to medium, the context window to 256K tokens, and the compaction threshold to 32K tokens. Addition-ally, we follow the recommended decoding settings for thinking mode, with temperature 0.6, top-p 0.95, and top-k 20. The decontextualization strength λ
+
+is set to 0.1. 
+
+C Details of System Design 
+
+C.1 Preprocessing Tool Responses 
+
+For each request, we identify the tool responses in the prompt based on the tool messages in the conversation. We exclude the metadata (i.e., output headers prepended to each tool response) added by the specific agent harness (e.g., execution time), which may differ across repeated tool calls even when the tool outputs are identical. For example, Codex adds an output header containing a chunk ID, wall-clock execution time, process exit sta-tus, and the original token count, followed by an 
+
+Output: marker. 
+
+C.2 Efficiency Online Prefix Statistics Both the capture method 
+
+E (i.e., decontextualization) and the reuse method 
+
+R (i.e., recontextualization) require the prefix direc-tion μℓ(P ) of the current prefix P . To make it avail-able at any time (instead of recomputing it from the 11 hidden states of all prefix tokens), we maintain the prefix statistics of each request, which consist of the per-layer sums ∑︁ t∈P hℓt for ℓ = 1 , . . . , L − 1
+
+and the token count |P |. These statistics are up-dated online with the layer outputs at each prefill and decoding step, as well as with ˆhℓt at each layer of R. Therefore, whenever T is captured or reused, 
+
+μℓo or μℓn is obtained by a single division. Moreover, the prefix statistics have a constant size of (L − 1) d
+
+values per request regardless of the prefix length, whereas storing the hidden states of all prefix to-kens would require (L − 1) |P |d values that grow linearly with |P |. Furthermore, since hybrid mod-els resume from the prefix cache only at positions where the GDN states are checkpointed, we check-point the prefix statistics at the same positions in host (CPU) memory, each taking only (L − 1) d
+
+values. Therefore, when a request hits the prefix cache, it restores the prefix statistics checkpointed at the same position as its cached states. 
+
+Attention Mass as a By-Product Computing aℓt
+
+in Equation 4 requires the attention weights of each token in T over Po. However, FlashAttention (Dao et al., 2022; Dao, 2024) only returns the attention outputs and their log-sum-exp (LSE) values. To avoid an additional pass over the attention scores, the capture method E replaces the attention for the queries in T at each full attention layer with Al-gorithm 1 during the prefill of Po∥T . Specifically, we split the attention into a non-causal call over 
+
+Po and a causal call over T , and merge their out-puts by their LSE values, which is mathematically equivalent to standard attention. The merge weight of the first call is exactly the attention mass on Po,so aℓt is obtained as a by-product while ot is passed to the subsequent layers as usual. Once T is fully processed and ¯hℓT becomes available, Equation 4 is applied to the historical cache cT captured from T
+
+as a one-time computation. Consequently, future reuses of cT incur no additional decontextualiza-tion cost. 
+
+Sparse Replay Since the historical cache cT
+
+stores hidden states rather than KV caches or recur-rent states, the reuse method R rebuilds the states of T on top of s(Pn) by replaying T layer by layer from its token embeddings, as described in Algo-rithm 2. Unlike full recomputation, which executes every operation for all tokens in T , R executes the operations that write states for all tokens in 
+
+T , whereas the operations that only produce layer outputs, including query projections, output gates, 
+
+Algorithm 1 Attention mass on Po at a full atten-tion layer ℓ during the prefill of Po∥T .
+
+Require: Queries qt,i of t ∈ T for heads i =1, . . . , H ; keys and values of Po∥T
+
+Ensure: Attention output ot and attention mass aℓt
+
+for t ∈ T 
+
+> 1:
+
+(oPo 
+
+> t,i
+
+, LSE Po 
+
+> t,i
+
+) ← ATTN (qt,i , P o) ▷ non-causal  
+
+> 2:
+
+(oTt,i , LSE Tt,i ) ← ATTN (qt,i , T ) ▷ causal  
+
+> 3:
+
+LSE t,i ← log (︁ exp(LSE Po 
+
+> t,i
+
+) + exp(LSE Tt,i ))︁  
+
+> 4:
+
+mt,i ← exp (︁ LSE Po 
+
+> t,i
+
+− LSE t,i )︁ ▷ attention mass on Po 
+
+> 5:
+
+ot,i ← mt,i oPo 
+
+> t,i
+
++ (1 − mt,i ) oTt,i  
+
+> 6:
+
+aℓt ← 1
+
+> H
+
+∑︁ Hi=1 mt,i  
+
+> 7:
+
+return ot, a ℓt
+
+attention outputs, and feed-forward networks, are executed only for the selected tokens Ω = ⋃︁ j Ωj .However, standard implementations fuse the pro-jections of queries, keys, values, and output gates into a single matrix multiplication, and compute the GDN outputs together with the state update, so that these operations would still be executed for all tokens. We therefore split the fused projections and decouple the GDN output computation from the state update. The outputs of the selected tokens then determine the projection-based steering of the unselected tokens through Equations 5 and 6, and the hidden states of all tokens form the input to the next layer. Since the steering vectors at each layer depend on the outputs of the selected tokens at that layer, the replay proceeds layer by layer. In full attention layers, the keys and values of all tokens are computed at their new positions and written into the KV caches, whereas the queries and output gates are computed only for the selected tokens. In linear attention layers, the state update re-quires the keys, values, and gating terms of all to-kens, whereas the queries and output gates are only needed to produce outputs. Since the queries pass through a short causal convolution, we compute them only for the tokens within the convolution windows of the selected tokens, as well as the last few tokens of T that form the convolution state. The chunk-wise scan of GDN (Yang et al., 2025) processes T in fixed-size GDN chunks (may differ-ent from Tj ) and yields the initial state SC of each GDN chunk C as part of the state update. Given 12 Algorithm 2 Sparse replay of T on top of s(Pn) in the reuse method R.
+
+Require: Token embeddings ˆh0 
+
+> t
+
+of t ∈ T ; histori-cal cache cT ; prefix state s(Pn); prefix direc-tions μℓn
+
+Ensure: Approximate target state ˆs ≈ s(Pn∥T ) 
+
+> 1:
+
+for ℓ = 1 , . . . , L − 1 do  
+
+> 2:
+
+Write the states of layer ℓ from ˆhℓ−1 
+
+> t
+
+for all 
+
+t ∈ T ▷ all tokens  
+
+> 3:
+
+Compute the outputs ˆhℓt for t ∈ Ω ▷
+
+selected tokens only  
+
+> 4:
+
+for each chunk Tj do  
+
+> 5:
+
+δℓj ← 1 
+
+> |Ωj|
+
+∑︁ t∈Ωj(︁ ˆhℓt − ˜hℓt)︁  
+
+> 6:
+
+ˆhℓt ← ˜hℓt + Π μℓn(︁ δℓj)︁ for t ∈ Tj \ Ωj 
+
+> 7:
+
+end for  
+
+> 8:
+
+end for  
+
+> 9:
+
+Write the states of layer L from ˆhL−1 
+
+> t
+
+for all 
+
+t ∈ T 
+
+> 10:
+
+return ˆs
+
+these states, the output of a selected token t ∈ C is 
+
+ot = γt S⊤C qt +∑︂ 
+
+> s∈C , s ≤t
+
+γt
+
+γs(︁ k⊤ 
+
+> s
+
+qt)︁ ˜vs, (7) where γt is the product of the decay factors from the start of C to t, ˜vs denotes the value of token s
+
+after the delta-rule correction, and the scaling factor is omitted for brevity. To this end, we implement the kernels that compute the queries only within the convolution windows of Ω and evaluate Equation 7 only for t ∈ Ω, following the chunk-wise output computation in FlashLinearAttention (Yang et al., 2023). As a result, the outputs are computed only for the |Ω| selected tokens, while the states are still updated with all tokens in T .
+
+C.3 GPU Memory Cache Layout For ℓ = 1 , . . . , L − 1, the histori-cal cache cT captured from T stores only what the reuse method R requires in Equation 5 (the mean hidden state of the selected tokens in each chunk) and Equation 6 (the hidden states of the unselected tokens). The hidden states of the selected tokens are excluded since R recomputes them. Moreover, 
+
+cT contains no KV caches or GDN states, which are rebuilt by R. The footprint of cT is thus dominated by the hidden states of the unselected tokens, which we further quantize to INT8 (Dettmers et al., 2022), roughly halving the footprint relative to BFloat16. 
+
+Prefix Statistics Maintaining the prefix statistics discussed in Appendix C.2 should not break Auto-matic Prefix Caching (APC) in vLLM. Since hybrid models resume from the prefix cache only at po-sitions where the GDN states are checkpointed, a request that hits the prefix cache skips its cached tokens, and its prefix statistics must be restored at the same position. However, keeping a copy of the statistics for every checkpointed GDN state in GPU memory would compete with the KV caches and 
+
+Tcache , since the number of checkpoints grows with the prefix cache. Therefore, we keep only the prefix statistics of running requests in GPU memory and offload the checkpoints to host memory. At the end of each step, the prefix statistics of each request are asynchronously copied to host memory alongside its latest GDN checkpoint, and a request that hits the prefix cache restores the statistics checkpointed at the same position as its cached states. As a result, the GPU memory occupied by the prefix statistics remains constant per request regardless of the size of the prefix cache. 
+
+D Theoretical Analysis of Projection Steering 
+
+In this section, we provide a theoretical analy-sis of the two core design choices of R EPRISE :representing each prefix by its mean hidden state and adapting cached tool responses via rank-1 pro-jection. Throughout the analysis, we fix a layer 
+
+ℓ ∈ {1, . . . , L − 1} and omit the superscript 
+
+ℓ for readability. For any nonzero prefix mean 
+
+μ = μ(P ) = 1 
+
+> |P|
+
+∑︁ t∈P ht, we identify the pro-jection operator Πμ in Equation 3 with the rank-1
+
+orthogonal projection matrix Πμ = μμ ⊤
+
+> ∥μ∥22
+
+, so that 
+
+Πμ(x) = Π μx, and denote its orthogonal comple-ment by Π⊥ 
+
+> μ
+
+= I −Πμ, where Π⊥ 
+
+> μ
+
+(x) = x−Πμ(x).
+
+D.1 Why Mean Hidden States Proposition 1 (Optimality of the Prefix Mean) .
+
+For any prefix P with nonzero mean hidden state 
+
+μ(P ) = 1 
+
+> |P|
+
+∑︁ t∈P ht, (i) μ(P ) is the unique single-vector minimizer of the uniform mean squared distance 1 
+
+> |P|
+
+∑︁ t∈P ∥ht − z∥22 over z ∈ Rd, and (ii) the normalized prefix mean μ(P )/∥μ(P )∥2 is the unique maximizer of the average signed align-ment 1 
+
+> |P|
+
+∑︁ t∈P ξ⊤ht over all unit vectors ξ ∈ Rd
+
+(∥ξ∥2 = 1 ). Proof. Expanding the mean squared distance 13 around μ(P ) yields 
+
+1
+
+|P |∑︂ t∈P
+
+∥ht − z∥22 = 1
+
+|P |∑︂ t∈P
+
+∥ht − μ(P )∥22
+
++ ∥z − μ(P )∥22,
+
+(8) since ∑︁ t∈P (ht − μ(P )) = 0. Because ∥z −
+
+μ(P )∥22 ≥ 0 with equality if and only if z = μ(P ),
+
+μ(P ) is the unique least-squares single-vector sum-mary of P . Moreover, for any unit vector ξ ∈ Rd
+
+(∥ξ∥2 = 1 ), the Cauchy–Schwarz inequality gives 
+
+1
+
+|P |∑︂ t∈P
+
+ξ⊤ht = ξ⊤μ(P ) ≤ ∥ μ(P )∥2, (9) with equality achieved uniquely at ξ =
+
+μ(P )/∥μ(P )∥2.Thus, the normalized prefix mean 
+
+μ(P )/∥μ(P )∥2 captures a shared directional offset across P . In contrast, maximizing the average squared alignment 1 
+
+> |P|
+
+∑︁ t∈P (ξ⊤ht)2
+
+yields the top right singular vector of the prefix hidden-state matrix, which captures an unsigned principal axis and requires spectral decomposition, whereas R EPRISE maintains O(d) running sums online (Section 3.2 and Appendix C.2). 
+
+Attention Mass. Uniform averaging also con-nects naturally to how full attention layers prop-agate prefix influence and motivates the attention mass gating in Equation 4. In Algorithm 1, for any full attention head i at layer ℓ, let mt,i ∈
+
+[0 , 1] denote the total attention mass that token 
+
+t ∈ T places on Po. Whenever mt,i > 0, let 
+
+ρs ≥ 0 (∑︁ s∈Po ρs = 1 ) be the normalized atten-tion weights over Po, let vs be the value vector of prefix token s, and let ¯vPo = 1
+
+> |Po|
+
+∑︁ s∈Po vs. Since ∑︁  
+
+> s∈Po
+
+(ρs − 1/|Po|) = 0 , the prefix contribution to head i’s attention output decomposes as 
+
+mt,i oPo 
+
+> t,i
+
+= mt,i ¯vPo
+
++ mt,i ∑︂ 
+
+> s∈Po
+
+(︃ 
+
+ρs − 1
+
+|Po|)︃ (vs − ¯vPo ).
+
+(10) Applying the triangle and Cauchy–Schwarz in-equalities bounds the residual norm by ⃦⃦⃦⃦⃦ 
+
+mt,i ∑︂ 
+
+> s∈Po
+
+(︃ 
+
+ρs − 1
+
+|Po|)︃ (vs − ¯vPo )⃦⃦⃦⃦⃦ 
+
+> 2
+
+≤ mt,i √︁ χ2(ρ ∥ Unif) √︄ 1
+
+|Po|∑︂ s∈Po
+
+∥vs − ¯vPo ∥22,
+
+(11) where χ2(ρ ∥ Unif) = |Po|∑︁ s∈Po (ρs − 1/|Po|)2.Equation 10 directly supports both mechanisms in Equation 4. The total attention mass mt,i scales the entire prefix contribution (motivating token-wise gating by the head-averaged mass at), while the uniform mean term mt,i ¯vPo forms the leading component whenever within-prefix attention is rel-atively diffuse or value dispersion is small, with Equation 11 bounding the remaining token-specific residual. 
+
+Empirical Verification on SWE-Bench Pro. To complement this analysis, we empirically compare alternative prefix-direction choices on SWE-Bench Pro. Following the hidden-state deviation evalu-ation in Appendix E.6, we measure hidden-state deviation reduction on unselected tool-response to-kens relative to full recomputation under Pn, com-paring the full prefix mean against the final prefix token and the top SVD direction computed from sampled prefix states. As shown in Table 4, steer-ing along the full prefix mean achieves a 5.04% deviation reduction, outperforming both the final prefix token (4.49%) and the top SVD direction (4.95%). These results indicate that the full pre-fix mean captures the shared prefix direction more effectively than either a single boundary token or a principal singular direction, while avoiding the computational overhead of SVD through O(d) on-line running sums. Prefix Direction Deviation Reduction ( ↑)Final prefix token 4.49% Top SVD direction 4.95% Full prefix mean (R EPRISE ) 5.04% 
+
+Table 4: Comparison of prefix-direction choices on SWE-Bench Pro, measured by hidden state deviation reduction (higher is better) on unselected tool response tokens relative to full recomputation under Pn.
+
+D.2 Why Projection Proposition 2 (Least-Squares Optimality of Projec-tion) . Given a nonzero prefix direction μ ∈ Rd and any non-empty set of vectors {xt}t∈I ⊂ Rd with mean ¯x = 1
+
+> |I|
+
+∑︁ t∈I xt, the unique least-squares fit of the form θμ (θ ∈ R) to {xt}t∈I is given by 
+
+ˆθμ = Π μ(¯ x), where ˆθ = μ⊤ ¯x
+
+> ∥μ∥22
+
+.Proof. Expanding the mean squared error around 14 ¯x yields 
+
+1
+
+|I| ∑︂ t∈I 
+
+∥xt − θμ ∥22
+
+= 1
+
+|I| ∑︂ t∈I 
+
+∥xt − ¯x∥22 + ∥¯x − θμ ∥22,
+
+(12) since ∑︁ t∈I (xt − ¯x) = 0 . The first term is indepen-dent of θ, while the second term is a strictly convex quadratic function of θ since μ̸ = 0 . Setting its derivative 
+
+∂∂θ ∥¯x − θμ ∥22 = 2 θ∥μ∥22 − 2μ⊤ ¯x
+
+to zero gives the unique minimizer 
+
+ˆθ = μ⊤ ¯x
+
+∥μ∥22
+
+, ˆθμ = Π μ(¯ x). (13) In contrast, minimizing the same squared loss over an unrestricted vector y ∈ Rd yields the un-projected mean y = ¯ x. Thus, projecting onto μ
+
+compresses d-dimensional estimation into a single scalar along the prefix axis, unifying both stages of REPRISE as special cases of Proposition 2. 
+
+Decontextualization. Instantiating Proposition 2 with I = T , xt = ht, and μ = μo shows that 
+
+Πμo (¯hT ) is the least-squares shared component of tool response representations along the original prefix direction μo. Equation 4 then removes a gated fraction of this component from each token via ˜ht = ht − λa tΠμo (¯hT ). This rank-1 update satisfies two exact properties: 
+
+(1) Orthogonal subspace preservation. Be-cause Π⊥ 
+
+> μo
+
+Πμo = 0 , every token t ∈ T satisfies 
+
+Π⊥ 
+
+> μo
+
+(˜ht) = Π ⊥ 
+
+> μo
+
+(ht). (14) Consequently, any linear readout ϕ ∈ Rd
+
+changes by ϕ⊤(˜ht − ht) = −λa tϕ⊤Πμo (¯hT ) = 
+
+−λa t (ϕ⊤μo)( μ⊤  
+
+> o¯hT)
+> ∥μo∥22
+
+, which vanishes whenever ϕ ⊥
+
+μo and otherwise scales with at and the readout’s alignment with μo.
+
+(2) Controlled mean-axis attenuation. Averag-ing Equation 4 over t ∈ T and applying Πμo (using 
+
+Π2 
+
+> μo
+
+= Π μo ) gives 
+
+Πμo (¯˜hT ) = (1 − λ¯aT ) Π μo (¯hT ), (15) where ¯˜hT = 1 
+
+> |T|
+
+∑︁ t∈T ˜ht and ¯aT = 
+
+> 1
+> |T|
+
+∑︁ t∈T at ∈ [0 , 1] . Hence, at least a frac-tion 1 − λ of the mean component along μo is retained (e.g., at least 90% under our default setting λ = 0 .1). Together, Equations 14 and 15 explain why con-servative gated attenuation is effective in practice. Because R EPRISE derives μo directly from the un-labeled prefix Po instead of contrastive pairs (Rim-sky et al., 2024), components in μ⊥ 
+
+> o
+
+are preserved exactly, while obsolete prefix interference and any task-relevant conditioning aligned with μo are scaled along the same axis. Retaining most of the mean projection therefore suppresses prefix inter-ference without removing useful task conditioning, consistent with our finding in Section 2.2 that com-pletely removing prefix influence (i.e., oracle de-contextualization) worsens output KL divergence. 
+
+Recontextualization. Instantiating Proposition 2 for each chunk Tj with I = Ω j , xt = ˆht − ˜ht,and μ = μn yields the shared steering vector 
+
+Πμn (δj ) in Equation 6. Compared with applying the full d-dimensional shift δj directly, projecting onto μn reduces per-chunk estimation from d de-grees of freedom to a single scalar, filtering out token-specific variations in the (d−1) -dimensional orthogonal subspace μ⊥ 
+
+> n
+
+when δj is estimated from only a few leading tokens. Furthermore, adding this shared rank-1 vector to all unselected tokens 
+
+t ∈ Tj \ Ωj preserves both their orthogonal com-ponents Π⊥ 
+
+> μn
+
+(ˆht) = Π⊥ 
+
+> μn
+
+(˜ht) and their within-chunk pairwise differences ˆht − ˆht′ = ˜ht − ˜ht′
+
+for t, t ′ ∈ Tj \ Ωj .To characterize how projection improves the rep-resentations of unselected tokens over no steering, let h⋆t denote the full-recomputation hidden state of 
+
+t ∈ Tj \ Ωj under Pn∥T , let δ⋆t = h⋆t − ˜ht be the target correction, and let ¯δ⋆j = 1  
+
+> |Tj\Ωj|
+
+∑︁ t∈Tj \Ωj δ⋆t .For any shared steering vector y ∈ Rd applied to 
+
+Tj \ Ωj , the mean squared error decomposes as 
+
+Lj (y) = 1
+
+|Tj \ Ωj |∑︂ t∈Tj \Ωj
+
+∥δ⋆t − y∥22
+
+= Lj (¯δ⋆j ) + ∥¯δ⋆j − y∥22.
+
+(16) Using the orthogonal decomposition ∥x∥22 =
+
+∥Πμn (x)∥22 + ∥Π⊥ 
+
+> μn
+
+(x)∥22 for y = Π μn (δj ) yields 
+
+Lj (0) − L j(︁ Πμn (δj ))︁ 
+
+= ∥Πμn (¯δ⋆j )∥22 − ∥ Πμn (δj − ¯δ⋆j )∥22. (17) Equation 17 decomposes the improvement over no steering ( y = 0 ) into the recoverable target 15 SWE-Bench Pro with Pi SWE-Bench Pro with Codex BrowseComp-Plus with Pi BrowseComp-Plus with Codex 
+
+> 010 20 30 40 50 Mean accuracy (%)  ↑
+> AgentKVShift Ours
+
+(a) SWE-Bench Pro with Pi SWE-Bench Pro with Codex BrowseComp-Plus with Pi BrowseComp-Plus with Codex  
+
+> 010 20 30 40 50 Pass@3 (%)  ↑
+> AgentKVShift Ours
+
+(b) SWE-Bench Pro with Pi SWE-Bench Pro with Codex BrowseComp-Plus with Pi BrowseComp-Plus with Codex 
+
+> 025 50 75 100 Timeout rate (%)  ↓
+> AgentKVShift Ours
+
+(c) SWE-Bench Pro with Pi SWE-Bench Pro with Codex BrowseComp-Plus with Pi BrowseComp-Plus with Codex  
+
+> 030 60 90 120 Tokens per success (M)  ↓ AgentKVShift Ours
+
+(d) 
+
+Figure 7: Comparison of R EPRISE and AgentKVShift with Qwen3.5-9B. 
+
+shift along μn minus the estimation and extrapo-lation error from Ωj to Tj \ Ωj along μn. This directly explains the chunk-size trade-off observed in Appendix E.6. Small chunks ( w = 64 ) incur larger estimation error ∥Πμn (δj − ¯δ⋆j )∥22 due to fitting from only a few leading tokens, whereas overly large chunks ( w = 4096 ) extrapolate from unrepresentative leading tokens to the point that 
+
+∥Πμn (δj − ¯δ⋆j )∥22 > ∥Πμn (¯δ⋆j )∥22, resulting in the negative deviation reduction in Figure 13(b). Consistent with this layer-level hidden-state anal-ysis, projection steering empirically reduces full-vocabulary output KL divergence as well as devia-tions in both KV caches and recurrent states, while improving end-to-end agent performance. 
+
+E Additional Results 
+
+E.1 Additional Results with Qwen3.8-27B 
+
+Additional results on BrowseComp-Plus with Qwen3.8-27B are shown in Table 5. 
+
+E.2 Additional Comparison with AgentKVShift 
+
+While we evaluate R EPRISE against various base-lines in Tables 2 and 3, we do not include Agen-tKVShift (Pandey et al., 2026) as a direct baseline because it only updates the KV cache and cannot be applied to hybrid models or serve as a LinearKV se-lector. In contrast, R EPRISE updates hidden states Methods Mean Accuracy ( ↑)Pass@3 (↑)Timeout Rate ( ↓)Tokens per Success ( ↓)No Reuse (upper bound) 35.67 55 20.67 825.60K Naive Reuse (lower bound) 34.67 49 27.00 845.03K LinearKV (w/ CacheBlend) 32.33 47 40.00 689.44K 
+
+LinearKV (w/ EPIC) 36.00 53 22.67 834.23K LinearKV (w/ ProphetKV) 33.67 46 40.33 690.23K REPRISE 38.33 57 22.67 752.45K 
+
+Table 5: Performance on BrowseComp-Plus with Qwen3.8-27B evaluated in Pi under a recomputation ratio of 20% ( r = 0 .2). For R EPRISE , we use a chunk size of w = 256 .
+
+via steering vectors, enabling it to support differ-ent architectures. Nevertheless, we compare both methods in Figure 7. For Qwen3.5-9B, the Agen-tKVShift baseline corrects only the KV caches of full attention layers while retaining the new prefix’s state in linear attention layers. Compared to AgentKVShift, R EPRISE consis-tently improves Pass@3 by 6%-21% across SWE-Bench Pro and BrowseComp-Plus. Although Agen-tKVShift reduces timeouts relative to LinearKV, REPRISE achieves higher mean accuracy and lower timeout rates than AgentKVShift in all settings, as its projection-based steering adapts both KV caches 16 0 5000 10000 15000 20000 25000 
+
+> Tool queries
+> 70 80 90 100
+> Opportunity hit rate (%)
+> Baseline Ours (Naive Implementation) Ours (Optimized)
+
+(a) 0 5000 10000 15000 20000 25000  
+
+> Tool queries
+> 0100 200 300 400 500
+> Cumulative evicted tokens (thousands)
+> −8.5% Baseline Ours (Naive Implementation) Ours (Optimized)
+
+(b) 
+
+Figure 8: GPU memory management under an 8 GB memory budget. (a) Opportunity hit rate over the most recent 1,000 tool queries. (b) Cumulative eviction-miss tokens. Results under a 4 GB budget are shown in Figure 9. 0 5000 10000 15000 20000 25000 
+
+> Tool queries
+> 40 60 80 100
+> Opportunity hit rate (%)
+> Baseline Ours (Naive Implementation) Ours (Optimized)
+
+(a) 0 5000 10000 15000 20000 25000  
+
+> Tool queries
+> 0500 1000 1500 2000
+> Cumulative evicted tokens (thousands)
+> −27.9% Baseline Ours (Naive Implementation) Ours (Optimized)
+
+(b) 
+
+Figure 9: GPU memory management under an 4 GB memory budget. (a) Opportunity hit rate over the most recent 1,000 tool queries. (b) Cumulative eviction-miss tokens. 
+
+and recurrent states. Additionally, R EPRISE uses fewer tokens per success in three of the four set-tings, further highlighting its overall advantage in both accuracy and efficiency. 
+
+E.3 Additional Results on End-to-End Efficiency Evaluation 
+
+Methods SWE-Bench Pro BrowseComp-Plus Pi Codex Pi Codex 
+
+Latency (min/trial, ↓)
+
+LinearKV (w/ CacheBlend) 34.58 47.54 26.40 18.23 LinearKV (w/ EPIC) 40.55 47.29 25.01 18.73 LinearKV (w/ ProphetKV) 41.79 49.11 24.57 22.24 REPRISE (w = 256 ) 14.90 43.66 21.95 16.25 
+
+Throughput (trials/h, ↑)
+
+LinearKV (w/ CacheBlend) 4.63 4.73 6.62 11.60 LinearKV (w/ EPIC) 4.74 3.96 9.28 11.39 LinearKV (w/ ProphetKV) 4.83 3.96 8.52 9.83 REPRISE (w = 256 ) 10.20 4.84 10.50 12.93 
+
+Table 6: End-to-end agent efficiency (latency and throughput) on SWE-Bench Pro and BrowseComp-Plus with Qwen3.5-9B. Latency (lower is better) is the mean wall-clock time spent on agent execution per trial. Throughput (higher is better) is the number of trials exe-cuted per hour over the total wall-clock duration. 
+
+In Section 4.3, we adopt replay to isolate infer-ence efficiency from environment noise and prevent baselines from falling into repeated exploration and timeouts. To provide a more comprehensive eval-uation, we report the end-to-end efficiency results comparing R EPRISE and LinearKV in Table 6. The results show that R EPRISE consistently reduces latency and improves throughput across all four settings. 
+
+E.4 Additional Results on GPU Memory Optimization 
+
+Results on GPU memory management are shown in Figures 8 and 9. We evaluate GPU memory management in Sec-tion 4.4 by replaying randomly sampled trajecto-ries. To further examine it under real agent ex-ecution, we additionally collect the opportunity hit rate and the (actual tool-cache) hit rate from the vLLM logs of our main experiments on SWE-Bench Pro and BrowseComp-Plus. As shown in Figure 10, R EPRISE achieves opportunity hit rates and hit rates very close to those of the best-performing baseline, LinearKV with ProphetKV, 17 0 20k 40k 60k 80k 100k 120k                       
+
+> LLM requests
+> 85 90 95 100
+> Opportunity hit rate (%)
+> Ours ( w= 1024) LinearKV (w/ ProphetKV) (a) 020k 40k 60k 80k 100k 120k
+> LLM requests
+> 70 75 80 85 90 95 100
+> Hit rate (%)
+> Ours ( w= 1024) LinearKV (w/ ProphetKV) (b) 010k 20k 30k 40k 50k
+> LLM requests
+> 85 90 95 100
+> Opportunity hit rate (%)
+> Ours ( w= 256) LinearKV (w/ ProphetKV)
+> (c) 010k 20k 30k 40k 50k
+> LLM requests
+> 55 60 65 70 75 80 85
+> Hit rate (%)
+> Ours ( w= 256) LinearKV (w/ ProphetKV) (d)
+
+Figure 10: Tool-cache hit rates for R EPRISE and LinearKV with ProphetKV using Codex. (a) Opportunity hit rate on SWE-Bench Pro. (b) Hit rate on SWE-Bench Pro. (c) Opportunity hit rate on BrowseComp-Plus. (d) Hit rate on BrowseComp-Plus. 
+
+on both benchmarks. These results are consistent with the replay results, suggesting that the memory optimizations of R EPRISE remain effective in real agentic workloads. 
+
+E.5 Effect of Recomputation Ratio 
+
+We investigate the effect of the recomputation ra-tio on BrowseComp-Plus with Qwen3.5-9B in Codex, varying it from 0.05 to 0.4. On long-context benchmarks commonly used to evaluate PIC methods (e.g., LongBench (Bai et al., 2024) and RULER (Hsieh et al., 2024)), a higher recom-putation ratio typically leads to better performance. In contrast, each task in BrowseComp-Plus has a 30-minute time budget, where a higher ratio incurs additional computation at each tool reuse and may cause the agent to time out. As shown in Table 7, increasing the recomputation ratio of LinearKV from 0.2 to 0.4 consistently degrades its mean accuracy by 2.67%–3.34% across all se-lectors, while the timeout rate rises sharply from 1.33%–15.33% to 31.67%–45.00%. Conversely, an overly low ratio also leads to frequent timeouts due to insufficient context adaptation (e.g., LinearKV with ProphetKV reaches a timeout rate of 53.33% at a ratio of 0.05), and the optimal ratio of Lin-earKV varies across selectors, making it sensitive to this hyperparameter. In contrast, R EPRISE with 
+
+w = 256 achieves the highest mean accuracy of 29.00% among all configurations with a ratio of only 0.1, surpassing the strongest LinearKV con-figuration (i.e., EPIC with a ratio of 0.2) by 1.67% while reducing the tokens per success by 59.8%. Moreover, R EPRISE with w = 1024 keeps the time-out rate within 23.33%–29.00% and the tokens per success within 4.94M–5.85M across all ratios, whereas those of LinearKV fluctuate within 1.33%– 53.33% and 5.75M–13.23M, respectively. These results suggest that R EPRISE effectively adapts reused tool responses to the new context by re-computing only a small subset of tokens, which is particularly desirable for agentic scenarios with a limited time budget. 18 Methods Recomputation Ratio Mean Accuracy ( ↑)Pass@3 (↑)Timeout Rate ( ↓)Tokens per Success ( ↓)LinearKV (w/ CacheBlend) 0.05 26.00 45 25.00 5.75M 0.1 24.33 43 14.33 6.32M 0.2 25.00 39 1.33 11.73M 0.4 22.33 33 45.00 6.11M LinearKV (w/ EPIC) 0.05 22.00 37 29.67 6.76M 0.1 25.33 39 28.67 5.91M 0.2 27.33 43 3.00 11.63M 0.4 24.00 42 31.67 6.14M LinearKV (w/ ProphetKV) 0.05 17.67 32 53.33 9.51M 0.1 21.67 36 39.00 7.29M 0.2 25.67 41 15.33 13.23M 0.4 22.33 33 45.00 6.11M REPRISE (w = 256 )0.05 25.67 41 24.33 5.20M 0.1 29.00 45 26.00 4.68M 0.2 28.67 42 0.67 8.95M 0.4 24.67 39 25.00 5.60M REPRISE (w = 1024 )0.05 27.33 40 23.33 5.35M 0.1 26.00 46 28.67 5.12M 0.2 27.00 40 29.00 4.94M 0.4 23.33 38 28.67 5.85M 
+
+Table 7: Performance on BrowseComp-Plus with Qwen3.5-9B evaluated in Codex across different recomputation ratios. 
+
+E.6 Effect of Chunk Size 
+
+We evaluate R EPRISE with chunk sizes from 64 to 4,096 on BrowseComp-Plus with Pi in Figure 11. A chunk size of 1,024 achieves the highest mean accuracy of 22.67% and Pass@3 of 38%, while yielding the lowest timeout rate of 36.33% and requiring the fewest tokens per success at 7.25M. Increasing the chunk size to 4,096 worsens all four metrics, indicating that larger chunks do not neces-sarily improve performance. To further analyze the effect of the chunk size w,we examine two illustrative cases of tool-response reuse. For each case, we report the hidden state deviation of the unselected tokens from their fully recomputed counterparts. We also report the devia-tion reduction, which quantifies the improvement over the cached states before recontextualization. The chunk size involves a trade-off between the granularity of local updates and the reliability of coefficient estimation. Smaller chunks enable finer-grained local updates, yet their steering coefficients are estimated from only a few leading recomputed tokens, whose states can be affected by the approx-imate cache states of preceding chunks. In the first case illustrated in Figure 12, w = 64 
+
+yields larger deviations than w = 256 and w =1024 in later layers, which is consistent with esti-64 256 1024 4096 Chunk size 010 20 30 40 50 Mean accuracy (%) 
+
+> Mean accuracy Pass@3
+> 010 20 30 40 50 Pass@3 (%)
+
+(a) 64 256 1024 4096 Chunk size 010 20 30 40 50 Timeout rate (%)  ↓
+
+> Timeout rate Tokens per success
+> 0246810 12 Tokens per success (M)  ↓
+
+(b) 
+
+Figure 11: Effect of chunk size on BrowseComp-Plus with Qwen3.5-9B evaluated in Pi. 
+
+19 0 8 16 24 31 Layer 020 40 60 Hidden state deviation (%)      
+
+> w= 64 w= 256 w= 1024
+
+(a) 0 8 16 24 31         
+
+> Layer
+> −10 010 20
+> Hidden state deviation reduction (%)
+> 15 20 25 30
+> −0.10 0.00 0.05
+> w= 64 w= 256 w= 1024
+
+(b) 
+
+Figure 12: (a) Hidden state deviation and (b) deviation reduction under a small chunk size, comparing w = 64 
+
+with w = 256 and w = 1024 .
+
+mation errors limiting the benefits of local fitting. In contrast, larger chunks can suffer when the lead-ing tokens are not representative of the remaining tokens in the chunk. In the second case shown in Figure 13, w =4096 yields negative deviation reductions in mul-tiple layers, indicating that recontextualization in-creases the deviation from full recomputation. Fur-ther analysis shows that the updates estimated from the leading tokens exceed those required by the remaining tokens. This mismatch persists even when the estimates are obtained from fully recom-puted states, which closely match those obtained from replayed states. These results suggest that the leading tokens are insufficiently representative of the rest of the chunk, causing their estimated updates to overcorrect the remaining tokens. To-gether, these two cases demonstrate that estima-tion errors can limit the benefits of local fitting in small chunks, whereas insufficiently representative leading tokens can cause the estimated updates to extrapolate poorly to the remaining tokens in large chunks. 0 8 16 24 31 Layer 020 40 60 Hidden state deviation (%)      
+
+> w= 256 w= 1024 w= 4096
+
+(a) 0 8 16 24 31 Layer      
+
+> −10 010 20 Hidden state deviation reduction (%)
+> w= 256 w= 1024 w= 4096
+
+(b) 
+
+Figure 13: (a) Hidden state deviation and (b) deviation reduction under a large chunk size, comparing w =4096 with w = 256 and w = 1024 .
+
+E.7 Effect of Token Selection Strategy 
+
+We select leading tokens within each chunk for re-computation as a trade-off between performance and efficiency. To evaluate the effect of different token selection strategies, we compare leading-token selection with other simple strategies and an importance-based strategy. Specifically, we use middle, trailing, and random tokens as the sim-ple baselines. Additionally, we adopt the selection strategy from CacheBlend (based on K deviations) as the importance-based baseline. As shown in Table 8, we observe that Leading outperforms Middle, Trailing, and Random on KL. A possible explanation is that its selected tokens have no preceding reused (cached) tokens within the same chunk, which may help them more ac-curately estimate the steering induced by the new prefix. In contrast, Leading performs slightly worse than the importance-based baseline. However, the importance-based method incurs 2.39x the latency of Leading, and Random likewise exhibits even higher latency while achieving worse performance. In particular, both methods typically scatter the se-lected tokens across each chunk, whereas Leading 20 Strategies KL ( ↓) Latency ( ↓)Leading 20% 0.0176 1.00 ×
+
+Middle 20% 0.0192 1.00 ×
+
+Trailing 20% 0.0187 1.00 ×
+
+Random 20% 0.0182 3.18 ×
+
+Top 20% by K deviation 0.0167 2.39 ×
+
+> Table 8: Comparison of token selection strategies for re-computation. In all strategies, 20% of the tokens in each chunk are recomputed. KL denotes the full-vocabulary KL divergence from full recomputation under the same new prefix. Latency is relative to the leading-token se-lection strategy used in R EPRISE .
+
+recomputes a contiguous block. This splits atten-tion queries into more short runs and reduces over-lap between GDN convolution windows, thereby increasing latency. 
+
+F Failure Mode Analysis of PIC Methods 
+
+We present two representative cases of repeated exploration, where the model repeatedly issues an exploratory tool call even after receiving a success-ful and non-empty response, failing to move on to subsequent actions. In Figure 14(a), the agent is asked to replace the integer run and failure states of Ansible’s PlayIterator with a public enum type. After locating the remaining usages of the legacy constants in the strategy file via grep , the agent states that it will update the file, yet re-issues the identical grep command 55 consecutive times, receiving the same response each time without mak-ing any edit. In Figure 14(b), the agent attempts to verify the educational background of Dan Poven-mire. Although it repeatedly acknowledges that the retrieved results lack the required biographical in-formation and claims to “try a different approach”, it submits the same query (tool call) “Dan Poven-mire Wikipedia” 12 times obtaining the same five documents (2,851 tokens) each time. 
+
+G Disclosures 
+
+AI assistance. We used generative AI to polish the manuscript and assist with coding. The authors reviewed all outputs and take full responsibility for the final text and implementation. 
+
+Benchmark use and licensing. We use SWE-bench Pro and BrowseComp-Plus for evaluation and analysis. For SWE-bench Pro, tasks are ac-cessed through Harbor, and the underlying source code remains governed by the licenses of the re-spective repositories. For BrowseComp-Plus, both the dataset and the retrieval corpus are listed under the MIT License. 21 User 
+
+Right now `PlayIterator` exposes run and failure states as plain integers like `ITERATING_TASKS` or `FAILED_SETUP`. 
+
+We need one public, explicit representation for these states so the meaning is clear and consistent across the codebase, and we also need a safe migration so external plugins 
+
+do not break. […] 
+
+Assistant (Qwen3.5-9B) 
+
+Now I can see all the remaining usages of the old constants in play_iterator.py. I need to update them to use the new enum values. Let me also check the strategy files. 
+
+Tool Call  Tool Response 
+
+grep -n "ITERATING_\|FAILED_" /app/lib/ansible/plugins/strategy/__init__.py | head -50 
+
+568: if iterator.is_failed(original_host) and state and state.run_state == iterator.ITERATING_COMPLETE: 
+
+575: if state and (iterator.get_active_state(state).run_state == iterator.ITERATING_RESCUE or 
+
+1161: iterator._host_states[host.name].fail_state = iterator.FAILED_NONE 
+
+[… 209 tokens … ]
+
+Assistant 
+
+Now let me update the strategy/__init__.py file: 
+
+Tool Call  Tool Response 
+
+grep -n "ITERATING_\|FAILED_" /app/lib/ansible/plugins/strategy/__init__.py 
+
+568: if iterator.is_failed(original_host) and state and state.run_state == iterator.ITERATING_COMPLETE: 
+
+575: if state and (iterator.get_active_state(state).run_state == iterator.ITERATING_RESCUE or 
+
+1161: iterator._host_states[host.name].fail_state = iterator.FAILED_NONE 
+
+[… 209 tokens …] 
+
+Assistant (Qwen3.5-9B) 
+
+I need to update the strategy/__init__.py file to use the new enums. Let me read the relevant sections of the file to understand the context better. 
+
+Tool Call  Tool Response 
+
+grep -n "ITERATING_\|FAILED_" /app/lib/ansible/plugins/strategy/__init__.py 
+
+568: if iterator.is_failed(original_host) and state and state.run_state == iterator.ITERATING_COMPLETE: 
+
+575: if state and (iterator.get_active_state(state).run_state == iterator.ITERATING_RESCUE or 
+
+1161: iterator._host_states[host.name].fail_state = iterator.FAILED_NONE 
+
+[… 209 tokens …] 
+
+Repeated Exploration 55 ×(a) User 
+
+An animated TV series for children first premiered in America between 2001 and 2010. The creator of this show is a physicist who obtained their PhD from a university 
+
+established between 1940 and 1960 and received a civilian award between 2005 and 2015. […] Name the reviewer. 
+
+Assistant (Qwen3.5-9B) 
+
+Let me search more specifically for Dan Povenmire's Wikipedia page or biographical information. 
+
+Tool Call  Tool Response 
+
+bcp search "Dan Povenmire Wikipedia" 
+
+87249: Night of the Living Pharmacists 
+
+18042: List of Disney Television Animation productions - Wikipedia 
+
+78753: List of American films of 2020 - Wikipedia 
+
+87671: The 75 Most Powerful People in Kids' Entertainment [… 2,851 tokens … ]
+
+Assistant (Qwen3.5-9B) 
+
+Repeat Pattern 1: The search results are still not giving me the specific information I need about Dan Povenmire's educational background. Let me try a different approach and search for Dan Povenmire's Wikipedia page directly. 
+
+bcp search "Dan Povenmire Wikipedia"  [… 2,851 tokens …] 
+
+Repeat Pattern 2: The search results are not giving me the specific information I need about Dan Povenmire's educational background. Let me try a different approach and search for his Wikipedia page directly or look for biographical information about him. 
+
+bcp search "Dan Povenmire Wikipedia"  [… 2,851 tokens …] 
+
+Repeat Pattern 3: The search results are still not giving me the biographical information I need about Dan Povenmire. Let me try a different approach - searching for his Wikipedia page directly. 
+
+Tool Call  Tool Response 
+
+bcp search "Dan Povenmire Wikipedia" 
+
+87249: Night of the Living Pharmacists 
+
+18042: List of Disney Television Animation productions - Wikipedia 
+
+78753: List of American films of 2020 - Wikipedia 
+
+87671: The 75 Most Powerful People in Kids' Entertainment [… 2,851 tokens …] 
+
+Repeated Exploration 12 ×
+
+(b) 
+
+Figure 14: Two representative cases of repeated exploration observed on (a) SWE-Bench Pro using LinearKV with EPIC and (b) BrowseComp-Plus using LinearKV with ProphetKV. 
+
+22
