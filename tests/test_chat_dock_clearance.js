@@ -1,48 +1,37 @@
-'use strict';
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
 
-const assert = require('assert');
-const fs = require('fs');
-const path = require('path');
+global.window = {};
+require('../app/chat.discussion.js');
 
-const root = path.resolve(__dirname, '..');
-const css = fs.readFileSync(path.join(root, 'app/app.css'), 'utf8');
-const chatJs = fs.readFileSync(path.join(root, 'app/chat.discussion.js'), 'utf8');
+const { syncChatDockClearance } = window.PrivateDiscussionChat.__test;
+const properties = new Map();
+let dockTop;
+const root = {
+  style: { setProperty: (name, value) => properties.set(name, value) },
+  querySelector: (selector) => {
+    assert.equal(selector, '.input-area');
+    return { getBoundingClientRect: () => ({ top: dockTop, height: window.innerHeight - dockTop }) };
+  },
+};
 
-// CSS: dock clearance tokens must exist and be used by the fixed chat dock.
-assert.match(css, /--dpr-chat-dock-mask-height:\s*135px/);
-assert.match(css, /--dpr-chat-dock-fade-height:\s*40px/);
-assert.match(css, /--dpr-chat-dock-padding:\s*220px/);
-assert.match(css, /#paper-chat-container\s*\{[\s\S]*?padding-bottom:\s*var\(--dpr-chat-dock-padding\)/);
-assert.match(css, /#paper-chat-container::before\s*\{[\s\S]*?height:\s*var\(--dpr-chat-dock-mask-height\)/);
-assert.match(css, /#paper-chat-container::after\s*\{[\s\S]*?bottom:\s*var\(--dpr-chat-dock-mask-height\)/);
-assert.match(css, /#paper-chat-container::after\s*\{[\s\S]*?height:\s*var\(--dpr-chat-dock-fade-height\)/);
+for (const { viewport, compact, expanded } of [
+  { viewport: 900, compact: 750, expanded: 630 },
+  { viewport: 640, compact: 460, expanded: 390 },
+]) {
+  window.innerHeight = viewport;
+  for (const top of [compact, expanded]) {
+    dockTop = top;
+    assert.equal(syncChatDockClearance(root), viewport - top);
+    assert.equal(properties.get('--dpr-chat-dock-height'), `${viewport - top}px`);
+  }
+}
 
-// Mobile override keeps a larger padding so the dock never covers final chat text.
-assert.match(
-  css,
-  /@media[^{]*max-width:\s*1023px[\s\S]*?--dpr-chat-dock-padding:\s*240px/,
-);
-
-// Padding must remain strictly larger than mask + fade, otherwise the last
-// assistant message can sit under the fixed composer / white mask.
-const desktopPad = Number((css.match(/--dpr-chat-dock-padding:\s*(\d+)px/) || [])[1]);
-const desktopMask = Number((css.match(/--dpr-chat-dock-mask-height:\s*(\d+)px/) || [])[1]);
-const desktopFade = Number((css.match(/--dpr-chat-dock-fade-height:\s*(\d+)px/) || [])[1]);
-assert.ok(desktopPad > desktopMask + desktopFade, 'desktop dock padding must clear mask+fade');
-
-// JS: auto-scroll must reserve the dock clearance instead of scrolling to raw document bottom.
-assert.match(chatJs, /const getChatDockClearance\s*=\s*\(\)\s*=>/);
-assert.match(chatJs, /const isNearPageBottom\s*=\s*\(/);
-assert.match(chatJs, /const scrollPageToChatBottom\s*=\s*\(/);
-assert.match(chatJs, /docHeight - scrollTop - windowHeight - clearance/);
-assert.match(chatJs, /docHeight - windowHeight - clearance/);
-assert.match(chatJs, /scrollPageToChatBottom\('smooth'\)/);
-assert.match(chatJs, /applyAnswerView\(\);\s*\n\s*scrollToBottomIfNeeded\(\);/);
-
-// Regression: do not scroll to raw document bottom while chat dock is fixed.
-assert.doesNotMatch(
-  chatJs,
-  /window\.scrollTo\(\{\s*top:\s*document\.documentElement\.scrollHeight/,
-);
+const css = fs.readFileSync(require.resolve('../app/app.css'), 'utf8');
+const paddingRules = Array.from(css.matchAll(
+  /#paper-chat-container\s*\{[^}]*?padding-bottom:\s*calc\(var\(--dpr-chat-dock-height,[^)]+\)\s*\+\s*var\(--dpr-chat-fade-height,[^)]+\)\s*\+\s*(\d+)px\)/g
+));
+assert.ok(paddingRules.length >= 2, 'desktop and mobile must reserve clearance for the dock and fade');
+for (const [, extraGap] of paddingRules) assert.ok(Number(extraGap) > 0);
 
 console.log('test_chat_dock_clearance.js: ok');

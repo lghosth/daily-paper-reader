@@ -96,6 +96,7 @@ jobs:
               raise SystemExit('fetch_days 必须在 1–365 天之间')
           with open(os.environ['GITHUB_OUTPUT'], 'a') as output:
               output.write(f'long_range={str(days > 30).lower()}\n')
+              output.write(f'days={days}\n')
           PY
 
       - name: Cache Python deps
@@ -162,7 +163,9 @@ jobs:
           python src/main.py "${ARGS[@]}" --embedding-device cpu --embedding-batch-size 8
 
           # 让前端可以在不配置 GitHub Token 的情况下直接读取配置（只读快照）
-          cp -f config.yaml docs/config.yaml
+          if [ "${{ steps.window.outputs.long_range }}" != "true" ]; then
+            cp -f config.yaml docs/config.yaml
+          fi
 
 
       - name: Save long-range review progress
@@ -192,31 +195,37 @@ jobs:
 
       - name: Commit results
         if: github.repository != 'ziwenhahaha/daily-paper-reader'
+        env:
+          REQUESTED_DAYS: ${{ steps.window.outputs.days }}
         run: |
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           branch="${GITHUB_REF_NAME:-main}"
 
-          shopt -s nullglob
-          paths=(docs config.yaml)
-          if [ -f archive/arxiv_seen.json ]; then
-            paths+=(archive/arxiv_seen.json)
-          fi
-          if [ -f archive/crawl_state.json ]; then
-            paths+=(archive/crawl_state.json)
-          fi
-          if [ -f archive/carryover.json ]; then
-            paths+=(archive/carryover.json)
-          fi
-          for d in archive/*/recommend; do
-            paths+=("$d")
-          done
+          if [ "$REQUESTED_DAYS" -gt 30 ]; then
+            git add docs
+          else
+            shopt -s nullglob
+            paths=(docs config.yaml)
+            if [ -f archive/arxiv_seen.json ]; then
+              paths+=(archive/arxiv_seen.json)
+            fi
+            if [ -f archive/crawl_state.json ]; then
+              paths+=(archive/crawl_state.json)
+            fi
+            if [ -f archive/carryover.json ]; then
+              paths+=(archive/carryover.json)
+            fi
+            for d in archive/*/recommend; do
+              paths+=("$d")
+            done
 
-          echo '{"owner":"'"$GITHUB_REPOSITORY_OWNER"'","repo":"'"${GITHUB_REPOSITORY#*/}"'"}' > docs/.repo-owner.json
+            echo '{"owner":"'"$GITHUB_REPOSITORY_OWNER"'","repo":"'"${GITHUB_REPOSITORY#*/}"'"}' > docs/.repo-owner.json
 
-          git add "${paths[@]}"
-          if [ -n "$(git ls-files -- archive)" ]; then
-            git add -u -- archive
+            git add "${paths[@]}"
+            if [ -n "$(git ls-files -- archive)" ]; then
+              git add -u -- archive
+            fi
           fi
           if git diff --cached --quiet; then
             echo "No changes to commit."
@@ -239,3 +248,8 @@ jobs:
             fi
           fi
           git push origin HEAD:"$branch"
+
+      - name: Finalize workflow status
+        if: always() && github.repository != 'ziwenhahaha/daily-paper-reader'
+        run: |
+          python src/workflow_status.py --workflow-key daily-now --workflow-file daily-paper-reader.yml --label "每日论文" --status completed --conclusion "${{ job.status }}" --step-code done --step-label "任务结束" || true
