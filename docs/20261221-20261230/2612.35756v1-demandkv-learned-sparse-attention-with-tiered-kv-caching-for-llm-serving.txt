@@ -1,0 +1,714 @@
+Title: DemandKV: Learned Sparse Attention with Tiered KV Caching for LLM Serving
+
+URL Source: https://arxiv.org/pdf/2612.35756v1
+
+Published Time: Wed, 23 Dec 2026 01:16:24 GMT
+
+Number of Pages: 23
+
+Markdown Content:
+# DemandKV: Learned Sparse Attention with Tiered KV Caching for LLM Serving 
+
+Chao Fei Panos Kalnis  
+
+> chao.fei@kaust.edu.sa panos.kalnis@kaust.edu.sa
+
+King Abdullah University of Science and Technology (KAUST) 
+
+Abstract 
+
+Multi-turn LLM applications such as coding agents, tool-use workflows, and document assistants accumulate large key-value (KV) caches that routinely overflow GPU HBM. Offloading full KV histories to host DRAM provides ample capacity, but dense attention stalls on much slower PCIe links. Sparse attention can decouple active BF16 KV residency and PCIe traffic from context length, yet existing sparse methods lose accuracy on real multi-turn, coding, and agent tasks. We present DemandKV, a serving system that unites learned sparse attention on frozen weights with demand-paged host-GPU KV caching. DemandKV retains the complete KV history in host DRAM and keeps only a compact 68 B per-KV-head routing index per token in GPU HBM (6 .6%–13 .3% of BF16 KV). To preserve full accuracy without fine-tuning the model, the router models token meaning apart from relative position, allocates larger budgets to sensitive layers, and restores unselected background tokens using a running value mean. As adjacent decode steps reuse most active tokens, a small HBM hot cache serves most reads locally; GPU kernels fetch the few missed pages directly from host DRAM in parallel with compute, and reuse existing host prefixes in place without bulk HBM reloads. On 4 × H200 GPUs across 27B to 109B hybrid, MoE, and dense models, DemandKV matches Full-KV macro-average accuracy across all five benchmarks, lifts SLO-compliant request capacity by up to 1 .81 × over HBM-only engines, and delivers 1 .23 ×–3 .39 × higher goodput than SGLang-HiCache (4 .4×–36 .4× over vLLM-Offload). Code will be available at https://github.com/cf3i/DemandKV .
+
+1 Introduction 
+
+Multi-turn LLM applications, including repository coding agents, tool-use workflows, and document assistants, accumulate tens of thousands of context tokens across dialogue turns. Online serving must satisfy two latency targets at once (Dual-SLO): low time to first token (TTFT) on new turns and smooth per-request time per output token (TPOT, typically P95 ≤ 100–150 ms) during decode. Even in modern models that combine grouped-query attention (GQA) [2], mixture of experts (MoE), or hybrid linear and local layers [35], global KV caches grow linearly with context length and session concurrency, routinely overflowing GPU HBM. Host DRAM provides large capacity, yet PCIe offers roughly 75 × less bandwidth than HBM. Because current LLM engines [4, 16, 23, 38] execute dense attention, offloading forces them to copy full multi-turn KV histories back across PCIe, causing long admission queues or severe HBM thrashing (Figure 1b). Sparse attention offers a direct way to break this memory and bandwidth wall: if each decode step attends to only a small active budget (e.g., ¯𝑘 = 1K tokens), active BF16 KV residency and PCIe traffic decouple from total context length. However, existing sparse methods degrade sharply outside synthetic needle tests (Figure 1a). While retaining 79%–98% of Full-KV accuracy on single-turn RULER [14], prior methods 
+
+1arXiv:2612.35756v1 [cs.AI] 21 Dec 2026 DemandKV Learned Sparse Attention with Tiered KV Caching for LLM Serving 100%     
+
+> RULER AA-LCR SWE-500 BFCL-LC MRCR
+> 0.32 0.64 0.96 1.28
+> Request Rate (RPS)
+> 30 60 90
+> SLO Attain. (%)
+> 90% SLO
+> (a) 5-task quality (% Full-KV) (b) Multi-turn serving SLO
+> DemandKV Full-KV ShadowKV Quest DSA Ada-SnapKV
+> DemandKV SGLang HiCache vLLM LMCache
+
+Figure 1. Long-context quality and online serving performance on Qwen3.8-27B. (a) Normalized accuracy (% of Full-KV) at ¯𝑘 = 1K across five benchmarks: prior sparse methods degrade sharply on real downstream tasks, whereas DemandKV matches Full-KV across all five. (b) Dual-SLO attainment under the Mooncake multi-turn trace on 1 × H200 against HBM-only (vLLM, SGLang) and host-offloading (LMCache, HiCache) systems. 
+
+drop to as low as 13.5% of Full-KV on multi-round needle dialogues (MRCR) and lose 12 to 51 accuracy points across multi-document QA, repository patching [15], and multi-turn tool use [22]. Three flaws drive this collapse. Permanent token eviction [9, 18, 37] discards historical tokens that later dialogue turns need again. Heuristic full-KV selectors [29, 30] lose recall under compact index budgets because rotary position embeddings (RoPE) [28] mix token meaning with position. Meanwhile, distilled indexers such as DeepSeek Sparse Attention (DSA) [6] add 1.3–10.2 GiB of weights, fail on position-free (NoPE) global layers, and, like heuristic selectors, ignore cross-layer distortion skew and unselected tail probability mass that biases deep models. We present DemandKV, an LLM serving system centered on a learned sparse attention mechanism on frozen backbones, co-designed with a GPU demand-paged tiered KV runtime. DemandKV’s retrieval layer (Section 4) matches Full-KV macro-average accuracy across all three model families at ¯𝑘 = 1K without modifying any backbone weights. First, a RoPE-equivariant router untangles pre-RoPE token meaning (including value norms) from exact 2 × 2 planar RoPE relative distance. It packs a two-group quantized 68 B per-KV-head INT8-2G index per token across global attention layers in GPU HBM (7 .5× to 15 .1× smaller than  
+
+> BF16
+
+KV) under one operator that supports Full-RoPE, Partial-RoPE, and NoPE models. One-time offline calibration (closed-form SVD initialization followed by task-agnostic KL distillation) finishes in 0.85–6.16 GPU-hours on a single H200 and adds only 17–104 MiB of weights (75 × to 100 × smaller than DSA). Second, first-order (L1) water-filling assigns offline quotas to bottleneck layers, while GPU pooling shifts quotas dynamically across heads and layers inside fixed buffer shapes. Third, tail 𝑉 -mean compensation restores unselected attention mass from a 4 KiB running value sum and full index scores with zero extra PCIe reads. Turning lossless sparse selection into high online goodput requires a co-designed serving runtime: cold sparse PCIe reads still take over 80 ms per step, CPU page faults break CUDA Graphs [25], and bulk prefix reloads thrash HBM. To address this, DemandKV (Section 5) stores the master copy of full BF16 KV pages in NUMA-local pinned host DRAM, while GPU HBM holds permanent fixed-size state, the 68 B index, and a compact Clock hot cache (2 ×–3 ×𝑘 ). Because host DRAM always holds completed pages, hot-cache slots are clean read-only copies that evict via instant overwrite with zero PCIe writeback, absorbing 83%–97% of page 
+
+2DemandKV Learned Sparse Attention with Tiered KV Caching for LLM Serving 
+
+reads in HBM. Because retrieval conserves fixed buffer shapes, the full decode step runs inside captured CUDA Graphs: GPU kernels look up page tables, advance Clock hands, overlap < 10% zero-copy UVA miss reads with > 90% HBM hit attention, and merge two-token multi-token prediction (MTP) verification into one index scan and fetch. During prefill, one reusable single-layer HBM staging buffer overlaps host KV flushing ( < 2% TTFT overhead), streams cached multi-turn prefixes in place from host DRAM with 0 GiB HBM eviction, and lets a credit-paced scheduler pause prefill at layer boundaries within the target TPOT budget. We implement DemandKV with 109 custom Triton [31] GPU kernels atop Hopper FP8 backbones (Section 6) and evaluate it on 4 × H200 GPUs across hybrid Qwen3.8-27B, MoE Llama-4-Scout (109B), and dense 80-layer Llama-3.3-70B (Section 7). Across five long-context benchmarks (2,720 samples per model up to 227K tokens), DemandKV at ¯𝑘 = 1K ranks first among sparse methods on 14 of 15 model-task pairs and matches Full-KV macro-average accuracy on all three model families (Figure 1a). Under Mooncake production multi-turn traces, DemandKV adds zero sparse overhead at moderate load, lifts 90% Dual-SLO request capacity by up to 1 .81 × on 4 × H200 (1 .68 ×–1 .86 × on 1 × H200, Figure 1b), and delivers 1 .23 × to 3.39 × higher SLO-compliant goodput than SGLang-HiCache (4 .4× to 36 .4× over vLLM-Offload). At 64K context, DemandKV shrinks per-request HBM footprint by 4 .2×–7 .3×, scales peak decode throughput by 2.23 ×, and eliminates up to 18.8 GiB of prefix-reload HBM evictions. In summary, we make four contributions: • Tiered KV bottleneck analysis (Section 2). We analyze multi-turn HBM overflow, bulk PCIe offloading cliffs, cross-turn token revival, and intra-turn locality on production traces. • Lossless learned sparse attention (Section 4). On frozen backbones, we design a RoPE-equivariant 68 B INT8-2G router, fixed-shape L1 water-filling and dynamic budgets, and 𝑂 (1) tail 𝑉 -mean compensa-tion across Full-RoPE, Partial-RoPE, and NoPE models. • GPU demand-paged runtime (Sections 5 and 6). Without CPU traps, we build a clean-eviction Clock hot cache, graphed UVA decode with native MTP, in-place prefix streaming with zero HBM eviction, and layer-sliced Dual-SLO scheduling. • System evaluation (Section 7). Across 27B to 109B hybrid, MoE, and dense LLMs, we show Full-KV accuracy and large Dual-SLO goodput gains. 
+
+2 Background and Motivation 
+
+2.1 Multi-Turn KV Capacity Demand and the Offloading Cliff 
+
+Interactive assistants, repository coding agents, and multi-turn tool-use workflows accumulate tens of thousands of context tokens across dialogue turns. Serving these workloads online requires meeting two latency bounds at once (Dual-SLO): low time to first token (TTFT) on new turns and smooth per-request time per output token (TPOT, typically P95 ≤ 100–150 ms) during decode. To curb KV growth, recent models pair grouped-query attention (GQA) [2] with fixed-size linear layers such as Gated DeltaNet [35] in Qwen3.8-27B or local attention windows in Llama-4-Scout, alongside dense Llama-3.3-70B. Even so, the remaining global attention layers still store 48–320 KiB of uncompressed BF16 KV state per token, growing linearly with sequence length and active session count. Replaying a one-hour Mooncake production conversation trace [23] shows that live multi-turn KV demand routinely overflows GPU HBM (Figure 2a). Even after deduplicating common 512-token prefixes under a 60-second session retention window, the live KV working set holds a median of 145 GiB (191 GiB peak) on hybrid Qwen3.8-27B and 726 GiB (954 GiB peak) on dense Llama-3.3-70B. On each 141 GiB H200 GPU (0.90 memory cap), model weights and runtime states leave only 96 GiB for KV on Qwen3.8-27B and 53 GiB on Llama-3.3-70B, overflowing single-GPU HBM for 100% of the hour (and exceeding a full 4 × H200             
+
+> 3DemandKV Learned Sparse Attention with Tiered KV Caching for LLM Serving 80 140 200 Qwen3.8-27B
+> HBM Cap: 96 GiB
+> 020 40 60
+> Production Trace Time (min)
+> 0500 1000 Llama-3.3-70B
+> HBM Cap: 53 GiB
+> 0.32 0.64 0.96 1.28
+> Request Rate (RPS)
+> 20 100 1k
+> P95 TPOT (ms, log)
+> 100 ms TPOT SLO
+> Live KV Set (GiB)
+> (a) Mooncake live KV demand (b) Offloading latency cliff
+> Live KV Set 1×H200 KV Cap HiCache (Offload) SGLang (HBM) LMCache (Offload) vLLM (HBM)
+
+Figure 2. Multi-turn KV capacity demand and the offloading latency cliff. (a) Live deduplicated KV working set over a 60-minute Mooncake conversation trace versus single-H200 available KV HBM. (b) P95 decode TPOT on 1 × H200 (Qwen3.8-27B) under the same trace across HBM-only (SGLang, vLLM) and Full-KV host-offloading (HiCache, LMCache) engines. 
+
+node by 3 .4× to 4 .5× on the 70B model). Pure HBM engines such as vLLM [16] and SGLang [38] must therefore block incoming turns in queues or evict and recompute multi-turn histories. Offloading KV caches to host DDR5 DRAM adds hundreds of gigabytes per GPU, but PCIe Gen5 (∼64 GB/s unidirectional peak) offers roughly 75 × less bandwidth than HBM3e (4.8 TB/s). Engines that copy full BF16 KV histories across PCIe, such as LMCache [4] and SGLang-HiCache [38], hit a steep decode latency cliff (Figure 2b). On a single H200 running Qwen3.8-27B, HiCache breaches the 100 ms P95 TPOT bound at 0.64 RPS, earlier than HBM-only SGLang, and rises past 1.0 s from 0.96 RPS onward. Two bottlenecks cause this collapse. Streaming a full 64K KV cache (4 GiB per request, ∼51 GB/s sustained over PCIe) stalls decode for 85.0 ms at batch size 𝐵 = 1 (140.2 ms/step) and 674.1 ms at 𝐵 = 8 (89.4% of a 754.4 ms step). Meanwhile, bulk-copying cached multi-turn prefixes back into saturated HBM evicts running requests and causes severe thrashing. 
+
+2.2 Opportunities and Challenges for Demand-Paged KV 
+
+Attention within any single decode step is sparse, yet the active tokens shift substantially across dialogue turns (Figure 3a). Across 10-turn long-context dialogues on Qwen3.8-27B, the top-1K tokens (64 sink, 256 recent, and 704 far tokens) capture 91.5% of full-sequence attention weight on each step. In turns 2 through 10, however, 48.5% to 60.6% of the active far tokens are newly revived from historical positions unselected in turn 1, expanding the 10-turn active union to 3 .53 × 𝑘 . Permanent eviction methods that discard low-score KV entries after earlier turns [9, 18, 37] therefore lose critical multi-turn context (Section 7.2). Serving multi-turn sessions without accuracy loss requires retaining the full KV history in host DRAM and paging active entries on demand. Sparse selection alone still leaves a PCIe bottleneck, but strong step-to-step locality within a turn makes HBM hot caching effective (Figure 3b). Fetching 𝑘 = 1K sparse tokens cold from host DRAM every step [17] still reads 48–320 MB per request (Figure 3b, middle bars) and takes 86–87 ms per step on Qwen3.8-27B at 64K context, leaving little headroom below 100 ms TPOT. Within a turn, however, adjacent decode steps share 65.1% of their top-1K pages on Qwen3.8-27B, 83.0% on Llama-4-Scout, and 83.8% on Llama-3.3-70B. Absorbing this reuse in a small HBM hot cache (+Hot-Cache) filters 90.6%–96.5% of reads 
+
+4DemandKV Learned Sparse Attention with Tiered KV Caching for LLM Serving T1 T3 T5 T7 T10         
+
+> Dialogue Turn
+> 016K 32K
+> Token Pos.
+> Qwen3.8 27B Llama-4 Scout Llama-3.3 70B
+> 1100 10k
+> PCIe / Step (MB)  3.9G 64
+> 6.3
+> 2.8G 48
+> 2.0
+> 18.9G 320
+> 11.7
+> 3.1% 6.6% 15% 30% 50%
+> GPU Index Footprint (% of Full BF16 KV, log)
+> 20 40 60
+> Far Recall (%)
+> Target Zone
+> Key Slice (21.6%) Quest Min-Max (30.8%) Strided Key (35.7%) Mean-Pool (44.1%) DoubleSparse (55.1%) Full BF16 Key (50% KV, 62.2%)
+> Learned INT8 Index (6.6% KV, 60.1%)
+> Low Top-1K
+
+(a) Cross-turn Top-1K shift (b) Decode PCIe traffic (~60K) (c) GPU index footprint vs. far-token recall (@ k=1K)   
+
+> Full-KV Top-1K +Hot-Cache
+
+Figure 3. Opportunities and challenges for demand-paged KV. (a) Active top-1K token positions shift across dialogue turns on Qwen3.8-27B, requiring full-context KV retention. (b) Combining top-1K selection with an HBM hot cache cuts per-step decode PCIe traffic from gigabytes to 2–12 MB/step ( ∼60K context). (c) Far-token recall ( 𝑘 =1K) versus GPU index footprint on Qwen3.8-27B. 
+
+and cuts per-request PCIe traffic to 2.0–11.7 MB per step, a 627 × to 1 ,619 × drop over Full-KV. Turning demand-paged KV into a lossless online serving system requires solving both a retrieval challenge and a runtime challenge. On the retrieval side, picking pages without reading host DRAM demands a compact HBM index (Figure 3c). Keeping full BF16 keys consumes 50% of KV memory, where the top-1K tokens capture 62.2% of far-region softmax mass and the rest spreads across diffuse tail tokens. Shrinking the index below 10% of KV with heuristic summaries (channel slices, page min-max [30], mean pooling, or heavy channels [34]) drops far recall to 21.6%–55.1% because rotary position embeddings (RoPE) [28] mix token meaning with position. Moreover, sparsification error varies by 42 .5× across layers, and dropping diffuse tail mass biases deep models. On the runtime side, handling cache misses on the CPU [25] breaks CUDA Graphs, while bulk prefix reloads and unsliced prefills stall active decodes well past the TPOT bound. 
+
+3 DemandKV Overview 
+
+DemandKV serves long-context, multi-turn LLMs by decoupling full KV retention in pinned host DRAM from sparse active execution in GPU HBM (Figure 4). It operates directly on frozen model checkpoints without backbone fine-tuning, supporting dense GQA, MoE, and hybrid linear-attention models with native multi-token prediction. On a multi-GPU server, a CPU control plane dispatches turns to per-GPU DemandKV workers that manage GPU HBM and NUMA-local host DRAM. 
+
+Calibration and request dispatch. Once per model, offline calibration (Section 4) profiles frozen weights to produce lightweight router weights (17–104 MiB) and per-layer page budgets. Both artifacts load into 
+
+5DemandKV Learned Sparse Attention with Tiered KV Caching for LLM Serving Offline calibration      
+
+> Router weights
+> Layer budgets
+> Requests
+> Prefix router
+> Dual-SLO
+> scheduler
+> DemandKV worker GPU HBM
+> Decode query
+> Sliced prefill
+> Learned
+> router
+> q′
+> INT8 index
+> Top-k scoring
+> CUDA Graph
+> Hot KV cache Resident state
+> Sparse
+> attention
+> Host DRAM Prefix table Full KV cache
+> PCIe Prefix reuse KV flush On-demand fetch
+
+Figure 4. System overview of DemandKV. Offline-calibrated router weights and layer budgets load into each worker, while a prefix router and Dual-SLO scheduler dispatch incoming requests. During prefill, the learned router builds a compact INT8 index in GPU HBM and flushes full KV pages to host DRAM. During CUDA-graphed decode, projected queries ( 𝑞 ′) score the index to select top-𝑘 pages: cached pages (green) are served from the HBM hot KV cache alongside resident state, while only missed pages (red) are fetched on demand across PCIe. 
+
+each worker at startup. Online requests first pass through the prefix router (Section 5.4), which matches 256-token conversation blocks in each worker’s host prefix table to route follow-up turns to cached history. The Dual-SLO scheduler then interleaves prefill slices with active decodes. 
+
+Sliced prefill and demand-paged decode. During sliced prefill (Section 5.2), each global attention layer processes prompt chunks through one reusable single-layer HBM staging buffer. The learned router writes a 68 B INT8 index per KV head and token ( INT8-2G , Section 4.1) in GPU HBM, while KV flush streams full 
+
+BF16 pages across PCIe to the host full KV cache. On a multi-turn prefix hit (prefix reuse), cached BF16 
+
+pages stay in host DRAM and stream layer by layer through the staging buffer with zero bulk HBM reload. During decode (Section 5.3), the learned router projects each decode query into 𝑞 ′, and top-𝑘 scoring scans the INT8 index to select active pages. Inside a pre-captured CUDA Graph, cached pages (green) read from the HBM hot KV cache, whereas missed pages (red) issue an on-demand fetch across PCIe. Sparse attention overlaps hit compute with PCIe miss reads and merges the results with HBM resident state. Resident state holds pinned sink and recent tokens, fixed-size linear or local layer states, and a 4 KiB per-layer tail value sum. 
+
+Co-design invariants. Three invariants connect the retrieval layer (Section 4) and the serving runtime (Section 5). First, host DRAM holds the master copy of completed BF16 pages across turns; HBM hot-cache slots hold clean read-only copies and evict via instant overwrite with zero PCIe writeback (Section 5.1). Second, dynamic budgets conserve fixed buffer shapes (Section 4.2) to keep paging inside CPU-free CUDA Graphs, while full-sequence index scores and the 4 KiB value sum restore unselected tail mass with zero extra PCIe reads (Section 4.3). Third, single-layer staging bounds prefill HBM, avoids prefix-reload evictions, and lets the scheduler pause prefill at layer boundaries within the decode TPOT budget (Sections 5.2 and 5.4). 
+
+4 Learned KV Retrieval and Budget Allocation 
+
+To avoid fetching full KV caches across PCIe without losing accuracy, DemandKV must pick the few pages each decode step truly needs. This section describes DemandKV’s retrieval layer, which runs on frozen LLM weights and gives the serving runtime (Section 5) three building blocks: a 68 B per-KV-head INT8-2G 
+
+index per token (Section 4.1), adaptive, fixed-shape page budgets across layers and heads (Section 4.2), and a compact tail value compensator (Section 4.3). 
+
+6DemandKV Learned Sparse Attention with Tiered KV Caching for LLM Serving 
+
+4.1 RoPE-Equivariant Compact Router and INT8-2G Index 
+
+Compressing a key-value index to tens of bytes per token is difficult because rotary position embeddings (RoPE) [28] mix token meaning with token position. Keeping full keys in GPU HBM consumes half of the KV footprint. Cheap summaries such as page min-max bounds [30] or direct low-rank projections lose recall at small byte budgets (Figure 3c). RoPE rotates key channels by position, breaking static linear projections across long contexts. Meanwhile, heavy learned indexers such as DeepSeek Sparse Attention (DSA) [6] add 1.3–10.2 GiB of weights and fail on NoPE global layers (e.g., Llama-4-Scout). DemandKV separates token meaning from relative position before compression. For each KV head ℎ
+
+and query sub-head 𝑔 ∈ { 1, . . . , 𝐺 } in a grouped-query attention (GQA) [2] group ( 𝐺 = 𝐻 𝑞 /𝐻 𝑘𝑣 ), DemandKV first applies the inverse rotation RoPE −1 on the rotary dimensions ( 𝑑 rot ∈ { 0, 64 , 128 }, a no-op when 𝑑 rot =0) to recover position-free vectors ˜ 𝑞 ℎ,𝑔,𝑡 and ˜𝑘 ℎ,𝑠 . It then packs a 64-dimensional index vector 𝑘 ′ 
+
+> ℎ,𝑠
+
+(shared across all 𝐺 sub-heads) and a matching query vector 𝑞 ′ 
+
+> ℎ,𝑔,𝑡
+
+from two halves. The meaning half (32 dimensions) linearly projects ˜ 𝑞 ℎ,𝑔,𝑡 ∈ R𝑑 and the concatenated key-value pair [ ˜𝑘 ℎ,𝑠 ; 𝑣 ℎ,𝑠 ] ∈ R2𝑑 ; including 𝑣 ℎ,𝑠 lets the index favor tokens with large value norms that strongly affect attention output. The position half (32 dimensions) copies 16 strided 2D rotary planes directly from post-RoPE 𝑘 ℎ,𝑠 with zero key-side weights, and applies a learned 2 × 2 rotation-scaling block (︁ 𝑎 −𝑏 𝑏 𝑎 )︁ to each matching query plane. Because 2 × 2rotation-scaling commutes with RoPE, this planar dot product depends only on relative distance (𝑡 − 𝑠 ).On NoPE layers ( 𝑑 rot =0), the position half drops out and all 64 dimensions encode meaning, allowing one operator to support Full-RoPE, Partial-RoPE, and NoPE models. Adding a four-basis smooth distance decay 
+
+𝜙 (Δ) (Δ = 𝑡 − 𝑠 ≥ 0) for unsampled rotary frequencies and a learned scale 𝛾 ℎ,𝑔 > 0 yields the predicted logit for 𝑠 ≤ 𝑡 :ˆℓℎ,𝑔 (𝑡, 𝑠 ) = 𝛾 ℎ,𝑔 (︂ ⟨𝑞 ′ 
+
+> ℎ,𝑔,𝑡
+
+, ˆ𝑘 ′ 
+
+> ℎ,𝑠
+
+⟩ + 𝑤 ⊤
+
+> ℎ,𝑔
+
+𝜙 (𝑡 − 𝑠 ))︂ , (1) where ˆ𝑘 ′ 
+
+> ℎ,𝑠
+
+is the quantized index vector, 𝑤 ℎ,𝑔 ∈ R4, and 𝜙 (Δ) = [ln (1+Δ)/ 𝑐 0, (1+Δ/𝜏 1)−1, (1+Δ/𝜏 2)−1,
+
+(1+Δ/𝜏 3)−1]⊤ combines logarithmic and multi-scale rational decays ( 𝑐 0 = 12 and 𝜏 = (4, 64 , 1024 ) for 128K models; 𝑐 0 = 14 and 𝜏 = (16 , 512 , 16384 ) for 256K). To fit 𝑘 ′ 
+
+> ℎ,𝑠
+
+in 68 bytes without losing precision, DemandKV quantizes the meaning and position halves with separate scales ( INT8-2G ). Post-RoPE channels often contain large outliers; sharing one scale across all 64 channels crushes the precision of the 32 meaning channels. Splitting 𝑘 ′ 
+
+> ℎ,𝑠
+
+into two 32-element symmetric  
+
+> INT8
+
+groups with one FP16 scale each takes 64 ×1+2×2 = 68 B per KV head per token (Figure 6), shrinking the GPU index to 6.6%–13.3% of BF16 KV (7 .5×–15 .1× compression). At decode step 𝑡 , each sub-head normalizes its logits by its full-sequence log-sum-exp, LSE ℎ,𝑔 (𝑡 ) = log ∑︁ 𝑠 ≤𝑡 exp ( ˆℓℎ,𝑔 (𝑡, 𝑠 )) , so one high-magnitude head cannot drown out retrieval heads in the same GQA group. DemandKV sums predicted probabilities across the 𝐺 sub-heads in log space and max-pools every 𝑃 =4 contiguous tokens into a score for page 𝑢 :
+
+𝑆 ℎ (𝑡, 𝑢 ) = max   
+
+> 0≤𝑟 <𝑃
+
+log 
+
+> 𝐺
+
+∑︁ 
+
+> 𝑔 =1
+
+exp (︂ ˆℓℎ,𝑔 (𝑡, 𝑢𝑃 + 𝑟 ) − LSE ℎ,𝑔 (𝑡 ))︂ . (2) Pages covering the first 64 sink tokens [33] and the latest 256 tokens (80 pages total, counted inside budget 
+
+𝑘 ) receive a constant boost so they always remain active. We train the router offline in two stages while keeping all backbone weights frozen. First, closed-form singular value decomposition (SVD) on pre-RoPE query-key covariances initializes the meaning projections, already reaching 91.4%–97.2% mean layer recall before gradient updates. Second, KL distillation matches full-attention distributions over far tokens (collapsing pinned sink and recent tokens into a single anchor mass) across 8K–256K sequences packed from 1,202 task-agnostic text bundles (762 non-SWE-bench Python packages, 230 long documents, and 210 Hermes tool-agent traces; zero benchmark overlap). Distillation                   
+
+> 7DemandKV Learned Sparse Attention with Tiered KV Caching for LLM Serving Before After
+> 92 94 96
+> Layer Recall (%)  Qwen3.8 (16L)
+> Before After
+> 96 98 100
+> Llama-4 (12L)
+> Before After
+> 82 90 98
+> Llama-3.3 (80L)
+> 256 512 1K 2K 4K
+> 0.0 0.5 1.0
+> Norm. Distortion
+> 256 512 1K 2K 4K 256 512 1K 2K 4K
+> (a) Router training: per-layer recall (@ 256 far tokens)
+> Mean Active KV Budget per Layer ̄ k(tokens)
+> (b) Budget calibration: per-model distortion
+> Layer Mean Uniform Water-Filling
+
+Figure 5. Offline router training and budget calibration. (a) Router training improves per-layer attention recall, especially on the worst layers of Llama-3.3-70B (boxes: 25th–75th percentiles; whiskers: 10th–90th). (b) Water-filling allocation consistently reduces layer distortion compared to uniform budgets across all three models. 
+
+lifts worst-layer recall, raising the 10th-percentile layer on 80-layer Llama-3.3-70B by 4.6 percentage points and pushing all 16 full-attention layers on Qwen3.8-27B above 94% (Figure 5a). Across 27B–109B models, offline training finishes once per model in 0.85–6.16 GPU-hours on a single H200 and adds only 17–104 MiB of weights (0.02%–0.15% of FP8 model size, 75 ×–100 × smaller than DSA). 
+
+4.2 L1 Water-Filling and Dynamic Runtime Allocation 
+
+Prior studies show that attention layers differ by orders of magnitude in how much history they need [8, 9], so giving every layer the same budget ¯𝑘 wastes pages. On Qwen3.8-27B at ¯𝑘 =1K, single-layer sparsification error varies by 42 .5× across layers, and one bottleneck layer alone accounts for 71% of total error. Uniform allocation starves global retrieval layers while over-provisioning layers that mostly attend locally. DemandKV sets offline base budgets for the full-attention layers Lfull by giving pages to layers where extra budget cuts error the most. Inspired by localized single-layer Full-KV perturbation profiling in prior layer-wise eviction routing [8], we profile each layer’s first-order ( L1 ) distortion 𝐷 ℓ (𝑘 ) across candidate budgets 𝑘 on four task-agnostic calibration sequences—measuring the output error when layer ℓ alone is sparsified while all other layers remain dense. We compute the lower convex envelope ˆ 𝐷 ℓ (𝑘 ) on a 16-token (4-page) grid and solve: min  
+
+> {𝑘 ℓ}
+
+∑︁ ℓ ∈ L full 
+
+ˆ𝐷 ℓ (𝑘 ℓ ) s.t. ∑︁  
+
+> ℓ∈ L full
+
+𝑘 ℓ = |L full | ¯𝑘, 𝑘 min ≤ 𝑘 ℓ ≤ 𝑘 max .
+
+(3) Starting every layer at 𝑘 min (covering all pinned sink and recent pages), greedy water-filling allocates 16-token quanta by diminishing marginal gain to reach the global optimum of Equation (3). At ¯𝑘 =1K, water-filling lowers total distortion by 19%–73% across the three models and cuts worst-layer distortion by up to 95.1% (Figure 5b). 
+
+8DemandKV Learned Sparse Attention with Tiered KV Caching for LLM Serving 
+
+Static layer budgets cannot predict which heads or layers an online query will stress, so DemandKV shifts page quotas at runtime while keeping total page counts fixed for CUDA Graphs (Section 5.3). Short contexts ( 𝐿 ≤ 𝑘 ℓ ) bypass retrieval, whereas ultra-long contexts proportionally scale base budgets above an architecture-aware floor 𝑘 eff (𝐿 ). Within layer ℓ (base quota 𝑀 ℓ = 𝑘 ℓ (𝐿 )/ 𝑃 pages per KV head), each KV head keeps a minimum floor 𝑀 min ,ℓ and competes in a shared pool for the remaining pages. Across decode steps, DemandKV also tracks an exponential moving average of uncovered probability mass below each layer’s cutoff and adjusts 𝑀 (𝑡 ) 
+
+> ℓ
+
+within [0.75 𝑀 ℓ, 1.35 𝑀 ℓ ]:
+
+> 𝐻 𝑘𝑣
+
+∑︁ 
+
+> ℎ=1
+
+𝑀 (𝑡 ) 
+
+> ℓ,ℎ
+
+= 𝐻 𝑘𝑣 𝑀 (𝑡 ) 
+
+> ℓ
+
+,∑︁  
+
+> ℓ∈ L full
+
+𝑀 (𝑡 ) 
+
+> ℓ
+
+=∑︁  
+
+> ℓ∈ L full
+
+𝑀 ℓ . (4) Because Equation (4) conserves page counts inside static buffers and runs entirely on the GPU without CPU synchronization, dynamic reallocation preserves CUDA-Graph execution. 
+
+4.3 Tail Residual V-Mean Compensation 
+
+Even when top-𝑘 pages capture all sharp attention peaks, dropping unselected tokens biases deep models. In diffuse heads across 64K–128K contexts, tens of thousands of unselected tokens collectively hold 5%–20% of the softmax probability mass. Setting their logits to −∞ inflates the weights of selected tokens and drops the background value baseline, causing hidden-state drift that compounds across 80-layer models such as Llama-3.3-70B. DemandKV restores this missing background mass without fetching cold pages from host DRAM. Each full-attention layer keeps a running FP32 value sum and token count in HBM, using just 4 KiB per request per layer (48 to 320 KiB per model). For long contexts ( 𝐿 ≫ 𝑘 ), the running mean ¯ 𝑣 ℎ = 1
+
+> 𝐿
+
+∑︁ 𝑠 <𝐿 𝑣 ℎ,𝑠 closely approximates the unselected tail mean with zero extra KV reads. Meanwhile, INT8-2G scoring (Equation (2)) already yields the full-sequence LSE ℎ,𝑔 ; subtracting it from the selected set’s LSE sel  
+
+> ℎ,𝑔
+
+estimates covered mass ˆ𝑚 ℎ,𝑔 = exp (min (LSE sel  
+
+> ℎ,𝑔
+
+− LSE ℎ,𝑔 , 0)) . DemandKV blends the sparse attention output 𝑜 sel  
+
+> ℎ,𝑔
+
+with ¯ 𝑣 ℎ (LSE merge 
+
+in Figure 6): 
+
+𝑜 ℎ,𝑔 = (1 − 𝑤 ℎ,𝑔 ) 𝑜 sel  
+
+> ℎ,𝑔
+
++ 𝑤 ℎ,𝑔 ¯𝑣 ℎ, (5) where 𝑤 ℎ,𝑔 = clip (𝜆 (1 − ˆ𝑚 ℎ,𝑔 ), 0, 𝑤 max ) caps the tail weight (with 𝜆 = 0.5 and 𝑤 max = 0.35) against router score noise. This 𝑂 (1) state adds zero PCIe traffic and closes the quality gap on multi-turn tool use and deep dense models (Section 7.5). 
+
+5 Tiered Memory and Demand-Paged Serving Runtime 
+
+Sparse page selection (Section 4) alone does not remove the PCIe bottleneck. Fetching even 1K sparse tokens cold from host DRAM every step takes over 80 ms, reloading cached multi-turn prefixes can evict gigabytes of live HBM state, CPU page faults break CUDA Graphs, and long prefills stall active decodes. This section presents the DemandKV serving runtime, which handles these four issues via a clean-eviction tiered memory pool (Section 5.1), single-layer prefill staging with in-place prefix reuse (Section 5.2), CPU-free graphed demand decode (Section 5.3), and layer-sliced Dual-SLO scheduling (Section 5.4). 
+
+5.1 Multi-Tier KV and Hybrid State Memory Hierarchy 
+
+Modern LLMs mix state that stays fixed in size with global KV caches that grow linearly with context length, so DemandKV places each state tier where its access pattern fits best. Fixed-size state touched on every decode step stays permanently in GPU HBM: recurrent and causal-convolution states for linear Gated DeltaNet layers [35] (99 MiB per request across 48 layers in Qwen3.8-27B), modular 8K-token ring buffers for chunked local-attention layers (288 MiB per GPU per request across 36 layers in Llama-4-Scout), and the 4 KiB per-layer running 𝑉 -sum (Section 4.3). GPU HBM also keeps the compact 68 B/head/token INT8-2G  
+
+> 9DemandKV Learned Sparse Attention with Tiered KV Caching for LLM Serving
+
+index (4.25–42.5 KiB/token across our models) and per-head GPU page tables for global full-attention layers. In contrast, full BF16 KV pages ( 𝑃 =4 tokens, 2–4 KiB per KV head [16]) live canonically in NUMA-local pinned host DRAM, backed in HBM by a small Clock hot-page cache sized at 2 ×–3 × the active budget 
+
+𝑘 . Because adjacent decode steps share most of their top-𝑘 pages (Section 2.2), this small HBM hot cache absorbs 83%–94% of page reads before they touch PCIe (Section 7.5), unlike cold sparse-fetch engines [17]. Under tensor parallelism (TP), KV heads, indices, hot caches, and host pools partition across GPUs with zero cross-GPU paging traffic. Because host DRAM always holds the master copy of completed KV pages, every slot in the HBM hot cache is a clean, read-only copy. Prefill writes all pages to host DRAM once, and decode asynchronously flushes each newly completed 4-token page while uncompleted tail tokens remain protected inside the 256-token recent window (both sink and recent pages sit directly in Clock slots, pinned by their score boosts from Section 4.1). Evicting a hot-cache slot therefore overwrites it in place with zero dirty-bit tracking and zero PCIe writeback to host DRAM. At a 64K context, this hierarchy cuts per-request HBM footprint from 4.1 to 20.0 GiB under Full-KV down to 0.6 to 4.7 GiB (4 .2× to 7 .3× smaller), multiplying concurrent batch capacity. 
+
+5.2 Overlapped UVA Prefill Flush and Prefix Reuse 
+
+Materializing full multi-layer KV caches in HBM during long prefills spikes peak memory, so DemandKV pipelines prefill through one reusable single-layer HBM staging buffer (128 to 256 MiB across the whole model). As full-attention layer ℓ processes a prompt chunk, the main stream packs its 68 B INT8-2G index directly into HBM while a background copy stream scatters the BF16 KV pages to pinned host DRAM via zero-copy CUDA Unified Virtual Addressing (UVA). Capping the background flush kernel to a few thread blocks saturates PCIe without stealing streaming multiprocessors from layer ℓ+1’s attention [26] and matrix multiplies. Layer ℓ+1 immediately reuses the same staging buffer, bounding prefill HBM overhead to one layer and adding only 0.6%–2.0% cold-prefill TTFT overhead across 4K–128K prompts (Figure 11a). This same one-layer staging buffer also eliminates HBM eviction storms during multi-turn prefix reuse. DemandKV hashes 256-token KV blocks [16, 23, 38] to match shared conversation histories in host DRAM. When a new turn hits a 60K cached prefix (plus 4K new tokens), full-KV offloading engines such as LMCache [4] and SGLang-HiCache [38] copy all 60K BF16 prefix KV back into HBM, evicting up to 18.8 GiB of active requests’ HBM KV (Figure 11b). DemandKV instead leaves the 60K prefix KV in place in host DRAM. On hybrid models, linear layers restore a 51 MiB host state snapshot in 𝑂 (1) to skip all prefix tokens; on full-attention layers, the 4K new tokens compute self-attention in HBM, stream the 60K host prefix layer by layer through the staging buffer via UVA to merge exact attention via online softmax (LSE ), and immediately switch to demand-paged decode. Prefix hits thus cause 0 GiB of HBM eviction while running 7 .4×–7 .8× faster than recomputation. 
+
+5.3 CUDA-Graphed Demand Decode and Co-Designed MTP 
+
+Software far-memory runtimes [25] trap cache misses to the CPU, which breaks CUDA-Graph capture and serializes per-layer execution on GPUs. Because DemandKV’s page quotas conserve fixed buffer shapes (Equation (4)), DemandKV moves page-table lookup, cache replacement, and PCIe fetching inside GPU kernels, capturing the full multi-layer decode step into pre-warmed CUDA Graphs bucketed by batch size and context length. Figure 6 shows one decode step in a full-attention layer. After INT8-2G scoring selects top-𝑘 pages ({2, 5, 8} ), the GPU page-table kernel marks cached hits ( P2 → S0 , P5 → S3 ) as recently referenced ( ref=1 
+
+conceptually in Figure 6). For each miss ( P8 ), GPU threads advance the per-head Clock hand to claim the first unreferenced clean slot ( S2 ) and update the page table in place—encoding reference bits as monotonic step timestamps (Section 6) so scanning past hot slots avoids global-memory clear writes. A two-stream  
+
+> 10 DemandKV Learned Sparse Attention with Tiered KV Caching for LLM Serving
+
+CUDA-graphed decode step (zero CPU sync) 
+
+Sink  Recent 0 1 2 3 4 5 6 7 8 9
+
+INT8-2G:  2×FP16  64×INT8  68 B Top-k: {2, 5, 8} 
+
+> GPU page table
+
+P2  S0  Hit 
+
+P8  S2  Miss 
+
+P5  S3  Hit 
+
+> Clock hand
+> Clock hot cache
+
+S0  ref=1  P2 
+
+S1  ref=1  P1 
+
+S2  ref=0  P8 
+
+S3  ref=1  P5 
+
+> Host DRAM
+> BF16 KV
+> P6
+> P7
+> P8
+> P9
+> UVA fetch
+
+S0, S2, S3   
+
+> Sink & Recent Paged sparse attn
+> Unselected ΣV
+
+Tail V-mean 
+
+LSE merge 
+
+Output          
+
+> Figure 6. Tiered page mapping and CPU-free CUDA-graphed decode. Scoring the 68 B INT8-2G index selects top-𝑘 pages ( {2, 5, 8} ): page-table hits ( P2 ,P5 ) read directly from HBM Clock slots ( S0 ,S3 ), whereas a miss ( P8 ) claims an unreferenced Clock slot ( S2 ,ref=0 ) via zero-copy CUDA UVA fetch from host DRAM. Active slots and resident sink/recent tokens then merge with the unselected tail 𝑉 -mean via online softmax (LSE).
+
+fork inside the graph then hides PCIe latency: while the DMA branch pulls missed pages ( < 10% of 𝑘 )directly from pinned host DRAM via 64-bit zero-copy CUDA UVA loads, the compute stream concurrently runs paged sparse attention over the > 90% HBM hits. Once the UVA reads finish, the compute stream attends over the fetched slots and merges hits, misses, and the tail 𝑉 -mean (Equation (5)) via online softmax (LSE merge ), keeping unmasked PCIe stall below 1.7 ms per step (Figure 10a). Models with native multi-token prediction (MTP) [12]—such as Qwen3.8-27B, which verifies two tokens per decode pass—fit into the same single-graph pipeline without doubling retrieval cost. DemandKV keeps a bounded 4K-token HBM ring buffer (32 MiB per request) for the one-layer MTP draft head so drafting never touches PCIe. During two-token target verification, both queries scan the 68 B index together in one Tensor-Core pass and select their deduplicated union of top-𝑘 pages for a single Clock lookup and UVA fetch; if the draft token is rejected, KV and index lengths simply step back by one token with zero copy while a two-bank ping-pong buffer rolls back recurrent GDN states in under 0.05 ms. 
+
+5.4 Dual-SLO Credit-Paced Scheduler and DP Prefix Router 
+
+Online serving must meet both TTFT and per-request P95 TPOT ( ≤ 𝑇 TPOT , 100–150 ms across models) SLOs. Chunked prefill [1] interleaves prefill chunks with decodes, yet running a 4K chunk through all 80 layers of Llama-3.3-70B still stalls decode for 290 to 840 ms, whereas tiny chunks hurt GEMM efficiency and re-stream prefixes. Since DemandKV already executes prefill layer by layer (Section 5.2), its scheduler keeps efficient 4K chunks and pauses prefill at layer boundaries: each tick runs 𝑠 = ⌊Δ𝑇 TPOT /𝑐 layer ⌋ prefill layers to fit inside the measured decode slack Δ𝑇 TPOT , saves one hidden-state tensor in HBM, and interleaves a batched decode step before resuming. In addition, each active request 𝑏 tracks emitted tokens 𝑁 𝑏 and 
+
+> 𝑇 TPOT stalls 𝑛 over  
+
+> 𝑏
+
+, holding a causal P95 credit without knowing future output length whenever: 
+
+𝑛 over  
+
+> 𝑏
+
++ 1 ≤ ⌊ 0.044 (𝑁 𝑏 + 1)⌋ . (6)  
+
+> 11 DemandKV Learned Sparse Attention with Tiered KV Caching for LLM Serving
+
+When all active requests satisfy Equation (6) (preserving the per-request P95 bound even if generation ends immediately), the scheduler spends one credit to run a full prefill chunk without mid-layer preemption, draining deep queues faster. Across data-parallel (DP) replicas, a lightweight CPU coordinator tracks shadow LRUs of each worker’s cached 256-token host KV blocks and hybrid state snapshots [23, 38]. Incoming turns route to the replica with the lowest predicted queue plus uncached prefill time and slot load. To avoid herd hotspots, prefix affinity activates only when a replica matches at least 2K cached tokens, so chats sharing only a short system prompt spread evenly across GPUs while long multi-turn sessions stay pinned to their zero-eviction host cache. 
+
+6 Implementation 
+
+We implement DemandKV in roughly 23,300 lines of Python and 6,600 lines of custom OpenAI Triton [31] GPU kernels (109 kernels total) atop PyTorch [21] and NCCL. For fair comparisons with serving baselines, the model backbone reuses Hopper FP8 CUTLASS GEMMs, fused MoE kernels, and FlashAttention-3 [26] from vLLM [16] (plus fla kernels for Gated DeltaNet prefills), loading standard HuggingFace safetensors 
+
+checkpoints without weight conversion. Offline calibration (Section 4) streams a frozen model one layer at a time over host-resident hidden states in 4K-token chunks, holding activation memory below 4 GiB so models up to 109B parameters and 256K contexts calibrate on a single H200 GPU. All retrieval and demand-paging paths execute as fused Triton kernels without host synchronization. Projection kernels invert RoPE directly from raw cosine-sine tables in registers and pack INT8-2G entries in one pass, while a two-pass INT8 Tensor-Core scorer computes normalized GQA LSE page scores. To avoid sorting tens of thousands of page scores during cross-head pooling (Section 4.2), a radix filter maps FP32 
+
+scores to order-preserving uint32 keys and runs a 32-step integer binary search in registers ( ∼4 𝜇 s per layer) to find the shared cutoff. The Clock kernel encodes reference bits as monotonic step timestamps—avoiding global memory writes when aging unchosen slots—while the forked DMA stream issues coalesced 64-bit UVA loads concurrently with Split-K paged FlashDecoding on the compute stream. To reach full PCIe Gen5 bandwidth per GPU during multi-GPU paging, each worker pins its host memory pool to its local NUMA socket at startup. Workers read PCIe topology from sysfs , bind CPU affinity, and invoke libnuma before allocating pinned host KV slabs ( cudaHostAlloc ), eliminating cross-socket interconnect traffic. Decode CUDA Graphs are pre-captured across a 2D grid of batch buckets (1 to 128) and context-length steps; when requests finish out of order, 𝑂 (1) GPU slot compaction remaps active slots contiguously into the tightest batch bucket with zero runtime graph recapture. Finally, the multi-replica DP prefix router runs as a standalone CPU process with no GPU context, dispatching turns over AF_UNIX 
+
+pipes using 16-byte rolling blake2b block hashes. 
+
+7 Evaluation 
+
+Our evaluation answers four questions: (Q1) Does sparse demand retrieval preserve Full-KV accuracy on real multi-turn and coding tasks (Section 7.2)? (Q2) How much Dual-SLO capacity and goodput does DemandKV gain over HBM-only and host-offloading engines (Section 7.3)? (Q3) How does DemandKV hide PCIe latency and scale concurrency in microbenchmarks (Section 7.4)? (Q4) How much does each algorithmic and runtime component contribute (Section 7.5)? 
+
+7.1 Experimental Setup Testbed and models. All experiments run on a server with four NVIDIA H200 SXM GPUs (141 GiB HBM3e each, 900 GB/s NVLink, PCIe Gen5 ×16) and a symmetric 512 GiB (128 GiB per GPU) pinned DDR5 host DRAM pool, with GPU memory utilization capped at 0.90 across all systems. Table 1 lists the three FP8 
+
+models and their uncompressed BF16 global KV sizes. In 4-GPU online serving, all engines load identical                                     
+
+> 12 DemandKV Learned Sparse Attention with Tiered KV Caching for LLM Serving
+> Table 1. Evaluated models and long-context benchmarks. Full-Attn denotes global full-attention layers over total layers; KV/Tok is the uncompressed BF16 global KV footprint per token (17B active / 109B total for Llama-4-Scout).
+> Model Architecture (Params) Full-Attn KV/Tok
+> Qwen3.8-27B Hybrid GDN (27B) 16 / 64 64 KiB Llama-4-Scout iRoPE MoE (17B/109B) 12 / 48 48 KiB Llama-3.3-70B Dense GQA (70B) 80 / 80 320 KiB
+> Benchmark Task Domain Context Samples
+> RULER Synthetic retrieval 4K–128K 1,320 AA-LCR Multi-doc QA 88K–122K 100 SWE-500 Repo bug patching 7K–227K 500 BFCL-LC Multi-turn agent 33K–74K 200 MRCR-128K Multi-round needles 17K–69K 600
+> FP8
+
+weights and share the same prefix-aware DP coordinator (Section 5.4): Qwen3.8-27B uses DP=4 (with 1-step native MTP enabled across all engines), Llama-4-Scout uses TP=4 with expert parallelism ( EP=4 ), and Llama-3.3-70B uses DP=2 with TP=2 . DemandKV uses page size 𝑃 = 4 with 64 sink and 256 recent tokens, active budget ¯𝑘 = 1K (plus 2K and 4K sweeps) for quality benchmarks, and ¯𝑘 = 1K ( ¯𝑘 = 2K on 80-layer Llama-3.3-70B) with a 2 × to 3 .25 × Clock hot cache for serving. 
+
+Baselines. For generation quality at equal budget ¯𝑘 = 1K, we compare against permanent eviction methods (ExpectedAttn [7], Ada-SnapKV [9, 18]), full-KV heuristic selectors (Quest [30], ShadowKV [29]), and distilled indexers (SeerAttn-R [11] and DeepSeek DSA [6] at 1K and 2K, both self-distilled for 50 epochs on our task-agnostic corpus with frozen backbones). For online serving, we compare against full-accuracy HBM-only engines (vLLM [16] with 512–2K chunked prefill and SGLang [38] with 4K chunked prefill, both using prefix caching and Hopper FlashAttention-3) and host DRAM offloading engines (vLLM+LMCache [4], native vLLM-Offload, and SGLang-HiCache [38], each given the same 512 GiB host pool). 
+
+Workloads and metrics. We evaluate quality across the five long-context benchmarks in Table 1 [14, 15, 22] (2,720 samples per model, up to 227K tokens). For online serving, we replay multi-turn sessions sampled from public Mooncake production traces [23]: Conv-Prefix (prompts up to 31K tokens; base Dual-SLO: TTFT ≤ 6 s, per-request P95 TPOT ≤ 100 ms) and long-context Agent-Multiturn (median 24.6K, max 88K tokens; base Dual-SLO: TTFT ≤ 18 s, P95 TPOT ≤ 100 ms). Following prior serving benchmarks [1, 39], we scale Dual-SLO bounds with model step latency: 1 .0× on Qwen3.8-27B (100 ms), 1 .25 × on Llama-4-Scout (7 .5 and 22 .5 s, 125 ms), and 1 .5× on Llama-3.3-70B (9 and 27 s, 150 ms). We report Dual-SLO attainment (the share of requests meeting both bounds) and output goodput under SLO. 
+
+7.2 Generation Quality 
+
+High scores on synthetic retrieval hide sharp drops on real multi-turn and coding tasks in prior sparse methods, while DemandKV matches Full-KV across all three model families at ¯𝑘 = 1K (Table 2). DemandKV ranks first among sparse baselines on 14 of 15 model-task pairs, matching or slightly beating Full-KV macro-average accuracy on Qwen3.8-27B (70 .1 vs. 69 .6), Llama-4-Scout (40 .0 vs. 39 .8), and Llama-3.3-70B (42 .2 vs. 41 .9). Prior methods fail for two reasons. First, permanent eviction (Ada-SnapKV) discards tokens needed by later turns, dropping from 71.2–89.9 on RULER down to 8.8–11.4 on multi-turn MRCR. Second, coarse summaries and RoPE-coupled indexers (Quest, ShadowKV, SeerAttn-R, DSA) miss fine-grained code clues and lack tail mass compensation, losing 12 to 51 points on SWE-500 and MRCR; without Stage-2 backbone continual pretraining to adapt all heads to one shared top-𝑘 mask, DSA further degrades across 80-layer Llama-3.3-70B and cannot run on Llama-4-Scout’s NoPE layers. 
+
+> 13
+
+DemandKV Learned Sparse Attention with Tiered KV Caching for LLM Serving 
+
+Table 2. Generation quality across three models and five long-context benchmarks. Bold denotes the best sparse method at equal budget ¯𝑘 =1K ( –: inapplicable on NoPE layers; RUL : RULER, LCR : AA-LCR, SWE : SWE-500, 
+
+BFC : BFCL-LC, MRC : MRCR-128K). 
+
+Qwen3.8-27B (Hybrid GDN) Llama-4-Scout (iRoPE MoE) Llama-3.3-70B (Dense GQA) 
+
+Method ¯𝑘 RUL LCR SWE BFC MRC RUL LCR SWE BFC MRC RUL LCR SWE BFC MRC 
+
+Full-KV All 92.1 74.0 62.4 35.0 84.3 74.3 42.0 39.9 11.0 31.6 83.2 13.0 47.8 35.6 30.0 ExpectedAttn 1K 20.2 9.0 21.6 9.0 0.0 26.5 12.0 20.1 0.4 2.4 29.6 0.0 2.8 5.7 0.1 Ada-SnapKV 1K 89.9 38.0 33.5 16.4 11.4 71.2 33.0 30.1 10.7 9.3 79.8 12.0 38.5 21.4 8.8 Quest 1K 88.4 32.0 36.2 18.4 60.1 72.9 33.0 37.3 13.4 24.2 80.8 14.0 43.0 29.5 17.5 ShadowKV 1K 89.8 60.0 47.8 26.1 36.6 71.6 38.0 37.0 8.5 22.9 80.4 13.0 44.5 34.5 18.9 SeerAttn-R 1K 82.2 66.0 50.1 30.9 55.1 51.5 28.0 33.6 7.7 20.2 54.1 8.0 35.5 16.3 11.0 1K 73.1 35.0 39.2 32.4 32.7 – – – – – 36.3 0.0 3.0 8.6 4.2 DSA 2K 79.3 35.0 46.8 35.0 49.3 – – – – – 47.3 3.0 23.5 14.3 6.1 
+
+1K 92.3 76.0 62.5 35.6 84.2 74.0 42.0 39.8 13.3 30.8 83.9 17.0 47.8 35.4 26.7 
+
+2K 92.4 77.0 62.2 35.9 83.7 74.2 38.0 39.2 12.2 31.3 83.6 16.0 47.4 36.0 28.6 DemandKV 
+
+4K 92.5 76.0 62.0 34.6 84.2 74.1 45.0 39.1 11.0 31.1 83.5 13.0 47.5 36.0 29.0 4 8 16 32 64 128 050 100 
+
+> RULER Acc. (%)
+
+Qwen3.8-27B     
+
+> 4816 32 64 128
+
+Llama-4-Scout     
+
+> DSA N/A
+> 4816 32 64 128
+
+Llama-3.3-70B        
+
+> 248050 100
+> MRCR Score
+> 248020 40
+> 248
+> 2K/4K: −1.4/ − 1.0
+
+Context Length (K tokens) 
+
+(a) Context-Length Scaling on RULER (@  ̄ k = 1K )
+
+Interfering Needles in Context 
+
+(b) Multi-Round Alias Interference on MRCR-128K (@  ̄ k = 1K )
+
+> Full-KV DemandKV (Ours) ShadowKV Quest SeerAttn-R DSA (k=1K) DSA (k=2K) Ada-SnapKV ExpectedAttn
+
+Figure 7. Long-context scaling and multi-round needle retrieval at ¯𝑘 =1K . (a) RULER accuracy from 4K to 128K context lengths. (b) MRCR-128K score across 2, 4, and 8 interfering needles over multi-turn dialogues. 
+
+These gaps widen as contexts grow to 128K or as interfering needles accumulate (Figure 7). At 128K on RULER (128 × sparsity, Figure 7a), DemandKV reaches 83.9% on Qwen3.8-27B and 53.9% on Llama-3.3-70B while prior methods drop sharply, beating the strongest baseline by 3.8 and 11.6 points and slightly topping Full-KV by filtering long-tail distractors. On MRCR-128K (Figure 7b)—a strict multi-round alias-interference stress test with up to 8 near-identical needles where even Full-KV 70B scores 30.0—DemandKV at ¯𝑘 = 1K tracks Full-KV within 0.8 points on Qwen3.8-27B and Llama-4-Scout and trails by 3.3 points on 80-layer Llama-3.3-70B (26 .7 vs. 30 .0, +7.8 over ShadowKV); raising ¯𝑘 to 2K–4K narrows this gap to 1.4–1.0 points, motivating ¯𝑘 = 2K for 70B serving (Section 7.1). Because prior sparse methods lose accuracy on multi-turn 
+
+14 DemandKV Learned Sparse Attention with Tiered KV Caching for LLM Serving 4 6 8 10 050 100                 
+
+> SLO Attain. (%)  (TPOT ≤ 100 ms)
+> Qwen3.8-27B
+> 46810
+> (TPOT ≤ 125 ms)
+> Llama-4-Scout
+> 123
+> (TPOT ≤ 150 ms)
+> Llama-3.3-70B
+> 123050 100
+> SLO Attain. (%)
+> 0.5 1.5 2.5 0.3 0.6 0.9 1.2
+> Request Rate (RPS)
+> (a) Mooncake Conv-Prefix (TTFT ≤ 6 / 7.5 / 9 s)
+> Request Rate (RPS)
+> (b) Mooncake Agent-Multiturn (TTFT ≤ 18 / 22.5 / 27 s)
+> DemandKV (Ours) SGLang vLLM 90% SLO
+
+Figure 8. End-to-end online serving SLO attainment on 4 × H200 GPUs. Model-scaled Dual-SLO attainment across request rates on Mooncake (a) Conv-Prefix and (b) long-context Agent-Multiturn traces. 
+
+and agent tasks while DemandKV matches Full-KV, we compare online serving directly against full-accuracy production engines. 
+
+7.3 End-to-End Online Serving Comparison with HBM-resident engines. DemandKV adds no sparse overhead at moderate load and pushes back the HBM capacity cliff at high request rates (Figure 8). On Conv-Prefix (Figure 8a) and Agent-Multiturn (Figure 8b), DemandKV tracks SGLang and vLLM while batches fit in HBM, then lifts the 90% Dual-SLO request rate by 1 .16 × to 1 .81 × across Qwen3.8-27B and Llama-4-Scout. On the 80-layer Llama-3.3-70B model under Agent-Multiturn, DemandKV sustains 90% Dual-SLO up to 0.47 RPS (1 .42 ×
+
+over vLLM) before SGLang drops sharply past 0.46 RPS as per-token 320 KiB KV state fills HBM; at 0.62 RPS, DemandKV holds 77.0% Dual-SLO attainment versus 24.2% for SGLang and 14.5% for vLLM. Even granting lossy FP8 KV (2 × smaller HBM KV) merely delays HBM saturation: once working sets overflow, high-load Agent-Multiturn goodput still falls 1 .4× to 7 .9× on SGLang and 5 .3× to 6 .0× on vLLM below lossless BF16 
+
+DemandKV. 
+
+Comparison with host DRAM offloading. Across our smallest- and largest-KV models (Qwen3.8-27B at 64 KiB per token and Llama-3.3-70B at 320 KiB per token), provisioning 512 GiB of host DRAM for bulk KV offloading fails to rescue high-load serving, and on 70B performs even worse than HBM-only serving (Figure 9a,b). On Qwen3.8-27B at 2.28 RPS (Figure 9a), DemandKV delivers 673 tok/s of SLO-compliant goodput (97.3% Dual-SLO), beating SGLang-HiCache (549 tok/s) by 1 .23 ×, vLLM-Offload (154 tok/s) by 4.38 ×, and IPC-bound vLLM+LMCache (0.6 tok/s, stalled on cross-process gRPC block transfers). On Llama-3.3-70B at 0.62 RPS (Figure 9b), where 5 × larger KV pages saturate PCIe, SGLang-HiCache falls to 33 tok/s, below HBM-only SGLang at 38 tok/s, while DemandKV reaches 113 tok/s (3 .39 × over HiCache and 36 .4×
+
+over vLLM-Offload). 
+
+15 DemandKV Learned Sparse Attention with Tiered KV Caching for LLM Serving (a) Qwen3.8-27B @ 2.28 RPS        
+
+> 0400 800
+> Goodput (tok/s)
+> 136 0.6 154 513 549
+> 673 TPOT ≤ 100 ms
+> (b) Llama-3.3-70B @ 0.62 RPS
+> 060 120
+> 16 0.1 3.1 38 33
+> 113 TPOT ≤ 150 ms
+> 50 100 300 1k 2k
+> P95 Decode TPOT (ms, log)
+> 618 60
+> P95 TTFT (s, log)
+> Safe Zone
+> Queueing (TTFT > 18s) HBM KV Thrashing (TPOT > 100ms)
+> vLLM (60ms, 56.3s) +LMCache (509ms, ↑2206s) +Offload (95ms, 58.1s) SGLang (2.0s, 10.4s) +HiCache (2.1s, 12.4s)
+> DemandKV (84ms, 16.4s)
+> (c) Tail-latency failure modes on Qwen3.8-27B (2.28 RPS)
+> vLLM vLLM+LMCache vLLM-Offload SGLang SGLang-HiCache DemandKV (Ours)
+
+Figure 9. Comparison with host-DRAM KV offloading on 4 × H200 GPUs (Agent-Multiturn). (a, b) Effective SLO-compliant goodput on Qwen3.8-27B and Llama-3.3-70B. (c) P95 TTFT and TPOT breakdown on Qwen3.8-27B at 2.28 RPS; dashed lines mark the Dual-SLO bounds. 
+
+Why bulk offloading fails. On Qwen3.8-27B at 2.28 RPS, Figure 9c exposes the two failure modes inherent to copying full KV histories back into HBM. Guarded admission in vLLM and vLLM-Offload waits until full prefix blocks reload into HBM before starting a turn, causing long queues (P95 TTFT of 56–58 s, exceeding the 18 s SLO). In contrast, aggressive admission in SGLang and HiCache forces cached prefixes into HBM and evicts running requests, causing severe HBM thrashing (P95 TPOT of 2.0–2.1 s, exceeding the 100 ms SLO). By leaving prefixes in host DRAM and fetching under 10% missed pages on demand, DemandKV is the only system inside the Dual-SLO safe zone (83.7 ms, 16.4 s). 
+
+7.4 Runtime Breakdown and Scalability 
+
+High hot-cache hit rates and in-graph compute-fetch overlap shrink PCIe stalls to roughly 1 ms, allowing tiered decode to outrun HBM-resident full attention at long contexts (Figure 10a). On a single H200 (Qwen3.8-27B, 𝐵 = 24), the Clock hot cache hits on 94%–97% of pages and leaves only 0.65–1.68 ms of unmasked PCIe stall ( < 6% of step time); DemandKV runs 1 .14 × and 1 .48 × faster than HBM Full-KV FlashAttention-3 at 32K and 64K, and sustains 36.0 ms at 128K where Full-KV runs out of memory. Scaling concurrent 64K requests (Figure 10b), Full-KV peaks at 600 tok/s and fails at 𝐵 = 32, while DemandKV scales to 𝐵 = 80 and hits 1,341 tok/s (2 .23 × higher throughput). On 80-layer Llama-3.3-70B (2 × H200, TP=2 ), where every layer uses global attention, scanning 80 indices adds ∼15 ms of fixed step cost when small batches fit in HBM (49.9 vs. 34.4 ms at 𝐵 = 8, 64K; PCIe stall stays 0.6 ms), but DemandKV expands max 64K concurrency by 3 .2× (𝐵 = 10 → 32) without thrashing once HBM fills. Pipelining prefill through one single-layer staging buffer makes host flushing nearly free and eliminates prefix-reload evictions (Figure 11). Asynchronous UVA flushing (Figure 11a) cuts cold-prefill TTFT overhead across 4K–128K prompts to 0.6%–1.2% on Qwen3.8-27B and 0.7%–2.0% on Llama-3.3-70B. Under saturated 
+
+16 DemandKV Learned Sparse Attention with Tiered KV Caching for LLM Serving 16K 32K 64K 128K 
+
+Context Length (B=24) 
+
+015 30 45   
+
+> Step Latency (ms)
+> 20.8 27.7 42.5 OOM
+> 22.1 24.4 28.6 36.0
+
+0 20 40 60 80 
+
+Concurrent 64K Req. (B) 
+
+0500 1000 1500 
+
+> Decode Thru. (tok/s)
+> 1341 tok/s (B=80)
+> OOM (B=32)
+> Full-KV DemandKV
+
+(a) Decode step breakdown (b) 64K concurrency scaling 
+
+> Dense FA3 (Full-KV) Backbone Sparse GQA Index+Cache PCIe Stall
+
+Figure 10. Decode step breakdown and concurrency scaling on a single H200 GPU (Qwen3.8-27B). (a) 
+
+Per-step decode latency breakdown across context lengths ( 𝐵 =24). (b) Aggregate decode throughput as concurrent 64K-token requests scale up to 𝐵 =80. 012 Qwen3.8-27B     
+
+> 4K 16K 32K 64K 128K
+
+Prompt Length     
+
+> 024Llama-3.3-70B
+> 01420
+
+Evicted HBM KV (GiB) 
+
+> 0.5 1310
+> Turn-2 TTFT (s, log)
+> Qwen (4.8s) 70B (9.4s) Qwen (0.53s) 70B (1.05s)
+> Qwen (0.62s) 70B (1.27s)
+> TTFT Overhead (%)
+
+(a) Cold-prefill flush overhead (b) Turn-2 prefix reuse (60K+4K)  
+
+> Sync Flush Async Flush
+> Recompute Full-KV Reload DemandKV ○ Qwen / □ 70B
+
+Figure 11. Prefill host-flush overhead and multi-turn prefix reuse. (a) Cold-prefill TTFT overhead from 4K to 128K with synchronous versus asynchronous host KV flushing. (b) Turn-2 TTFT and evicted HBM KV under saturated HBM (60K cached prefix plus 4K new tokens). 
+
+HBM on a follow-up turn (60K cached prefix plus 4K new tokens, Figure 11b), bulk Full-KV Reload evicts 3.7 GiB and 18.8 GiB of live HBM KV on Qwen3.8-27B and Llama-3.3-70B, whereas DemandKV streams the host prefix in place with 0 GiB of HBM eviction and 7 .4× to 7 .8× faster TTFT than recomputation. 
+
+7.5 Ablation and Sensitivity Analysis Algorithmic and runtime ablations. Hybrid and dense models rely on complementary stages of our retrieval design (Figure 12). Starting from closed-form SVD, KL router distillation ( +KL ) brings the largest gain on hybrid Qwen3.8-27B ( +4.6 points on Dev-100), after which its 48 resident linear layers and > 94%-recall global routers already match Full-KV. In contrast, layer budget allocation ( +Budg. ) and tail 𝑉 -mean compensation ( +Tail ) prove critical on 80-layer Llama-3.3-70B, adding +4.5 points on RULER-128K by halting multi-layer softmax drift, while two-group quantization ( +INT8 ) halves index memory with zero 
+
+17 DemandKV Learned Sparse Attention with Tiered KV Caching for LLM Serving 82 84          
+
+> RUL-128K  +1.5
+> SVD +KL +Budg. +Tail +INT8
+> 62 65 68
+> Dev-100
+> +0.4
+> 49 52 55 +3.4
+> SVD +KL +Budg. +Tail +INT8
+> 26 28 30
+> +1.0
+
+(a) Qwen3.8-27B (b) Llama-3.3-70B   
+
+> Full-KV (Oracle) DemandKV (̄ k= 1K)
+
+Figure 12. Cumulative quality ablation across algorithmic components ( ¯𝑘 =1K , 𝑃 =4). We evaluate RULER-128K and Dev-100 (100 stratified samples across AA-LCR, SWE-500, BFCL-LC, and MRCR-128K) on (a) Qwen3.8-27B and 
+
+(b) Llama-3.3-70B. Progressively adding KL router training ( +KL ), budget allocation ( +Budg. ), tail 𝑉 -mean ( +Tail ), and INT8-2G index quantization ( +INT8 ) closes initial gaps and matches Full-KV. 75 85 95         
+
+> Hit (%)
+> 1× 1.5× 2× 3× 4×
+> Hot-Cache Size (× active k)
+> 200 350 500
+> PCIe (MB)
+> 33 36 39 42
+> Decode Step Latency (ms)
+> 75 78 81
+> MRCR Score
+> P=4 (33.4 ms, 81.4)
+> P=1 (40.8 ms, 81.4) P=16 (36.8 ms, 75.0)
+
+(a) Hot-cache capacity (b) Page size trade-off     
+
+> Qwen3.8-27B Llama-3.3-70B P=1 P=4 (ours) P=16
+
+Figure 13. Sensitivity to GPU hot-cache capacity and page size ( 𝐿 =64K ). (a) Hot-cache hit rate and per-GPU PCIe fetch volume per step as cache capacity scales from 1 × to 4 × active budget 𝑘 (𝐵 =24 on Qwen3.8-27B; 𝐵 =8, TP=2 
+
+on Llama-3.3-70B). (b) Decode step latency versus MRCR accuracy across page sizes 𝑃 ∈{ 1, 4, 16 } on Qwen3.8-27B (𝐵 =8). 
+
+accuracy loss. Online serving also requires the runtime mechanisms of Section 5. Under 4 × H200 Agent-Multiturn load, pairing Section 4 with cold host UVA reads achieves only 18.4% and 3.9% Dual-SLO attainment on Qwen3.8-27B and Llama-3.3-70B. Adding the Clock hot cache halves mean decode step latency; adding layer-sliced prefill pacing lowers P95 TPOT from 293 and 800 ms down to 83 and 96 ms (lifting Dual-SLO to 89.8% and 87.9%); and adding the DP prefix router (2 .6× lower P95 TTFT) plus co-designed MTP on Qwen3.8-27B (1 .29 × to 2 .09 × higher goodput) reaches the full 97.3% and 91.4% attainment. 
+
+Cache capacity and page size. Sizing the hot cache to 2 ×–3 × active budget 𝑘 and using 𝑃 = 4 balances PCIe traffic against recall (Figure 13). Expanding hot-cache capacity from 1 × to 4 × 𝑘 cuts per-step PCIe 
+
+18 DemandKV Learned Sparse Attention with Tiered KV Caching for LLM Serving 
+
+volume by 2 .4× to 3 .0×, with 2 ×–3 × 𝑘 capturing 83%–91% hit rates using under 10% of 64K KV memory (Figure 13a). Across page sizes (Figure 13b), 𝑃 = 4 runs 18% faster than fragmented 𝑃 = 1 transfers (33.4 vs. 40.8 ms) at equal MRCR accuracy (81.4), whereas coarse 𝑃 = 16 pages dilute intra-page recall and drop accuracy to 75.0. 
+
+8 Related Work and Discussion 
+
+8.1 Related Work Heuristic sparse attention and KV eviction. Training-free sparse methods split into permanent eviction and full-KV selection. Permanent eviction methods (e.g., H2O [37], SnapKV [18], Ada-KV [9]) [7, 33]— including profile-guided layer-wise policy routing such as PolyKV [8]—discard unselected tokens after prefill or early turns. Even when offline profiling accounts for layer-wise compression sensitivity, irreversible deletion loses the 48.5% to 60.6% of historical tokens revived by follow-up turns (Section 2.2). Full-KV selectors retain all tokens and filter per query via page min-max bounds [30], heavy channels [34], skewed SVD prefetching [17], chunk landmarks [29], or CPU LSH sampling [3]. Yet RoPE phase mixing hurts their recall below a 10% KV index budget (Figure 3c), CPU-side gather or uncached PCIe reads stall decode, and none restore unselected tail mass, causing softmax drift in deep models. 
+
+Learned indexers and native sparse attention. Trainable sparse attention trades deployment generality against index overhead. Native Sparse Attention (NSA) [36] trains hierarchical block compression jointly with the LLM backbone, enabling fast sparse execution on newly pretrained models but requiring full-backbone training rather than supporting existing frozen checkpoints. Post-training distilled routers avoid backbone updates, yet SeerAttention-R [11] gates coarse 64-token blocks without tail compensation, and DeepSeek Sparse Attention (DSA) [6] adds 1.3–10.2 GiB of 64-head indexer weights, shares one flat mask per layer, and fails on NoPE global layers. DemandKV instead trains a 17–104 MiB router (75 × to 100 ×
+
+smaller than DSA) on frozen weights by untangling pre-RoPE meaning (including value norms) from exact 2 × 2 planar RoPE relative distance, unifying Full-RoPE, Partial-RoPE, and NoPE models alongside adaptive budgets and tail 𝑉 -mean restoration. 
+
+KV quantization and latent attention. Uniform KV compression shrinks per-token bytes via sub-byte quantization [13, 20], bitstream delta coding [19], or Multi-Head Latent Attention (MLA) [5]. Although these techniques cut KV footprint by 2 × to 8 ×, decode remains dense: every step still reads and attends over all 𝐿 historical tokens, eventually hitting HBM capacity and bandwidth limits under high multi-turn concurrency (Section 7.3). DemandKV quantizes only the 68 B/head/token routing index ( INT8-2G ) and attends over lossless BF16 active pages, decoupling active BF16 KV residency and PCIe fetches ( 𝑂 (𝑘 )) from context length while shrinking the 𝑂 (𝐿 ) HBM index scan by 7 .5×–15 .1×.
+
+Serving engines and demand paging. Modern LLM engines optimize HBM paging [16], prefix trees [38], chunked prefill [1], prefill-decode disaggregation [39], and sequence parallelism [32], all assuming active KV caches stay in HBM. When multi-turn working sets overflow HBM, bulk offloading systems [4, 10, 23, 27, 38] must copy full KV prefixes back into HBM because their attention is dense, causing long queues or HBM thrashing (Section 7.3). Meanwhile, CPU-trapped far memory [25] breaks CUDA Graphs, and reactive GPU storage caches [24] lack semantic lookahead. Lossless sparse attention in DemandKV turns KV offloading into proactive GPU demand paging: prefixes stay in host DRAM while fixed-shape budgets keep Clock replacement and UVA reads inside CPU-free CUDA Graphs. 
+
+8.2 Discussion Generalization of frozen-backbone sparse routing. A natural question for learned sparse attention is why one offline calibration pass generalizes across unseen tasks and context lengths without overfitting.  
+
+> 19 DemandKV Learned Sparse Attention with Tiered KV Caching for LLM Serving
+
+Four properties stabilize DemandKV’s router. First, freezing all backbone weights prevents representation drift. Second, closed-form SVD anchors the meaning projections to each head’s intrinsic pre-RoPE query-key covariance subspace, reaching 91.4%–97.2% recall before gradient updates (Section 4.1). Third, 2 × 2planar RoPE blocks evaluate relative distance (𝑡 − 𝑠 ) analytically rather than memorizing absolute positions. Finally, when an unfamiliar prompt produces flatter attention, runtime uncovered-mass budget shifting (Section 4.2) and running tail 𝑉 -mean compensation (Section 4.3) adapt per query without retraining. 
+
+Interplay with dense, hybrid, and MLA architectures. The latency crossover of DemandKV depends on the share of global attention layers. On hybrid linear or local-attention models (Qwen3.8-27B, Llama-4-Scout), sparse attention outruns HBM-resident FlashAttention-3 by 1 .14 × to 1 .48 × even before HBM fills (Section 7.4). On 80-layer all-global models (Llama-3.3-70B), scanning 80 indices adds ∼15 ms when small batches fit in HBM; DemandKV avoids this cost at low load by serving turns directly from surplus HBM blocks (Figure 8), then crosses over to a 3 .2× concurrency gain once HBM saturates. DemandKV also maps cleanly onto MLA [5]: MLA caches a position-free latent ( 𝑐 𝐾𝑉 𝑠 ) plus a small decoupled RoPE key (𝑘 𝑅 𝑠 , ∼0.6–1.1 KiB per layer per token), which align directly with DemandKV’s 32-dimension meaning and 32-dimension planar-RoPE INT8-2G groups without needing inverse RoPE rotation. 
+
+Scope and limits of top-𝑘 sparsity. Like any fixed-budget top-𝑘 attention, sparse retrieval has theoretical boundaries. Combining top-𝑘 pages with tail 𝑉 -mean restoration preserves needle retrieval, multi-document QA, repository patching, and tool use at ¯𝑘 = 1K (Section 7.2). However, queries that need exact distinct contributions from every historical token on a single decode step (such as exact global counting across 100K lines) face an information ceiling at small 𝑘 and benefit from raising ¯𝑘 . In addition, cold prefill still computes exact dense attention; DemandKV accelerates prefill via zero-eviction multi-turn prefix reuse rather than single-turn prompt approximation. 
+
+Composability with page quantization and P/D disaggregation. Because DemandKV decouples routing metadata from value storage, its 68 B index composes directly with page quantization and disaggre-gated clusters. Quantizing the BF16 KV pages in host DRAM and HBM Clock slots to FP8 or INT4 [13, 20] leaves the INT8-2G index unchanged while halving PCIe miss traffic and doubling host capacity. Likewise, in prefill-decode disaggregated clusters [23, 39], prefill nodes need only send the compact 68 B index and 4 KiB running 𝑉 -sum (7 .5× to 15 .1× less network traffic) to decode GPUs while writing full KV pages to a shared RDMA or CXL memory pool for < 10% on-demand miss fetches. 
+
+9 Conclusion 
+
+DemandKV shows that co-designing learned sparse attention on frozen models with GPU demand paging removes both the accuracy loss of sparse heuristics and the PCIe latency cliff of KV offloading. Separating token meaning from relative position while compensating for layer sensitivity and unselected background tokens keeps sparse retrieval lossless across real multi-turn, coding, and agent workloads. In turn, lossless sparse retrieval lets full KV histories remain in host DRAM without bulk reloads or HBM thrashing, as GPU kernels serve hot pages from HBM and fetch only a small fraction of missed pages on demand. For production LLM serving, this breaks the coupling between multi-turn session capacity and expensive GPU HBM provisioning. Clusters can host large concurrent KV working sets in commodity server DRAM, substantially lowering hardware cost per session while meeting strict online latency targets. 
+
+References   
+
+> [1] Amey Agrawal, Nitin Kedia, Ashish Panwar, Jayashree Mohan, Nipun Kwatra, Bhargav S. Gulavani, Alexey Tumanov, and Ramachandran Ramjee. Taming throughput-latency tradeoff in LLM inference with Sarathi-Serve. In Proceedings of the USENIX Symposium on Operating Systems Design and Implementation (OSDI) , pages 117–133, 2024. 20 DemandKV Learned Sparse Attention with Tiered KV Caching for LLM Serving
+
+[2] Joshua Ainslie, James Lee-Thorp, Michiel de Jong, Yury Zemlyanskiy, Federico Lebrón, and Sumit Sanghai. GQA: Training generalized multi-query transformer models from multi-head checkpoints. In Proceedings of the Conference on Empirical Methods in Natural Language Processing (EMNLP) , 2023. [3] Zhuoming Chen, Ranajoy Sadhukhan, Zihao Ye, Yang Zhou, Jianyu Zhang, Niklas Nolte, Yuandong Tian, Matthijs Douze, Leon Bottou, Zhihao Jia, and Beidi Chen. MagicPIG: LSH sampling for efficient LLM generation. In 
+
+Proceedings of the International Conference on Learning Representations (ICLR) , 2025. [4] Yihua Cheng, Yuhan Liu, Jiayi Yao, Yuwei An, Xiaokun Chen, Shaoting Feng, Yuyang Huang, Samuel Shen, Kuntai Du, and Junchen Jiang. LMCache: An efficient KV cache layer for enterprise-scale LLM inference. arXiv preprint arXiv:2510.09665 , 2025. [5] DeepSeek-AI. DeepSeek-V2: A strong, economical, and efficient mixture-of-experts language model. arXiv preprint arXiv:2405.04434 , 2024. [6] DeepSeek-AI. DeepSeek-V3.2: Pushing the frontier of open large language models. arXiv preprint arXiv:2512.02556 ,2025. [7] Alessio Devoto, Maximilian Jeblick, and Simon Jégou. Expected attention: KV cache compression by estimating attention from future queries distribution. arXiv preprint arXiv:2510.00636 , 2025. [8] Chao Fei, Kaihua Liang, Hanzhi Hu, Hongcheng Guo, Jian Weng, Marco Canini, and Panos Kalnis. Exploring a layer-wise design space for KV cache eviction. arXiv preprint arXiv:2606.15157 , 2026. [9] Yuan Feng, Junlin Lv, Yukun Cao, Xike Xie, and S. Kevin Zhou. Ada-KV: Optimizing KV cache eviction by adaptive budget allocation for efficient LLM inference. In Advances in Neural Information Processing Systems (NeurIPS) , 2025. [10] Bin Gao, Zhuomin He, Puru Sharma, Qingxuan Kang, Djordje Jevdjic, Junbo Deng, Xingkun Yang, Zhou Yu, and Pengfei Zuo. Cost-efficient large language model serving for multi-turn conversations with CachedAttention. In Proceedings of the USENIX Annual Technical Conference (ATC) , pages 111–126, 2024. [11] Yizhao Gao, Shuming Guo, Shijie Cao, Yuqing Xia, Yu Cheng, Lei Wang, Lingxiao Ma, Yutao Sun, Tianzhu Ye, Li Dong, Hayden Kwok-Hay So, Yu Hua, Ting Cao, Fan Yang, and Mao Yang. SeerAttention-R: Sparse attention adaptation for long reasoning. arXiv preprint arXiv:2506.08889 , 2025. [12] Fabian Gloeckle, Badr Youbi Idrissi, Baptiste Rozière, David Lopez-Paz, and Gabriel Synnaeve. Better & faster large language models via multi-token prediction. In Proceedings of the International Conference on Machine Learning (ICML) , pages 15706–15734, 2024. [13] Coleman Hooper, Sehoon Kim, Hiva Mohammadzadeh, Michael W. Mahoney, Yakun Sophia Shao, Kurt Keutzer, and Amir Gholami. KVQuant: Towards 10 million context length LLM inference with KV cache quantization. In 
+
+Advances in Neural Information Processing Systems (NeurIPS) , volume 37, pages 1270–1303, 2024. [14] Cheng-Ping Hsieh, Simeng Sun, Samuel Kriman, Shantanu Acharya, Dima Rekesh, Fei Jia, Yang Zhang, and Boris Ginsburg. RULER: What’s the real context size of your long-context language models? In First Conference on Language Modeling (COLM) , 2024. [15] Carlos E. Jimenez, John Yang, Alexander Wettig, Shunyu Yao, Kexin Pei, Ofir Press, and Karthik R. Narasimhan. SWE-bench: Can language models resolve real-world GitHub issues? In Proceedings of the International Conference on Learning Representations (ICLR) , 2024. [16] Woosuk Kwon, Zhuohan Li, Siyuan Zhuang, Ying Sheng, Lianmin Zheng, Cody Hao Yu, Joseph E. Gonzalez, Hao Zhang, and Ion Stoica. Efficient memory management for large language model serving with PagedAttention. In Proceedings of the ACM Symposium on Operating Systems Principles (SOSP) , pages 611–626, 2023. [17] Wonbeom Lee, Jungi Lee, Junghwan Seo, and Jaewoong Sim. InfiniGen: Efficient generative inference of large language models with dynamic KV cache management. In Proceedings of the USENIX Symposium on Operating Systems Design and Implementation (OSDI) , pages 155–172, 2024. [18] Yuhong Li, Yingbing Huang, Bowen Yang, Bharat Venkitesh, Acyr Locatelli, Hanchen Ye, Tianle Cai, Patrick Lewis, and Deming Chen. SnapKV: LLM knows what you are looking for before generation. In Advances in Neural Information Processing Systems (NeurIPS) , volume 37, 2024. 21 DemandKV Learned Sparse Attention with Tiered KV Caching for LLM Serving 
+
+[19] Yuhan Liu, Hanchen Li, Yihua Cheng, Siddhant Ray, Yuyang Huang, Qizheng Zhang, Kuntai Du, Jiayi Yao, Shan Lu, Ganesh Ananthanarayanan, Michael Maire, Henry Hoffmann, Ari Holtzman, and Junchen Jiang. CacheGen: KV cache compression and streaming for fast large language model serving. In Proceedings of the ACM SIGCOMM Conference , pages 38–56, 2024. [20] Zirui Liu, Jiayi Yuan, Hongye Jin, Shaochen Zhong, Zhaozhuo Xu, Vladimir Braverman, Beidi Chen, and Xia Hu. KIVI: A tuning-free asymmetric 2bit quantization for KV cache. In Proceedings of the International Conference on Machine Learning (ICML) , pages 32332–32344, 2024. [21] Adam Paszke, Sam Gross, Francisco Massa, Adam Lerer, James Bradbury, Gregory Chanan, Trevor Killeen, Zeming Lin, Natalia Gimelshein, Luca Antiga, Alban Desmaison, Andreas Kopf, Edward Yang, Zachary DeVito, Martin Raison, Alykhan Tejani, Sasank Chilamkurthy, Benoit Steiner, Lu Fang, Junjie Bai, and Soumith Chintala. PyTorch: An imperative style, high-performance deep learning library. In Advances in Neural Information Processing Systems (NeurIPS) , volume 32, 2019. [22] Shishir G. Patil, Huanzhi Mao, Fanjia Yan, Charlie Cheng-Jie Ji, Vishnu Suresh, Ion Stoica, and Joseph E. Gonzalez. The Berkeley function calling leaderboard (BFCL): From tool use to agentic evaluation of large language models. 
+
+arXiv preprint arXiv:2402.05162 , 2024. [23] Ruoyu Qin, Zheming Li, Weiran He, Jialei Cui, Feng Ren, Mingxing Zhang, Yongwei Wu, Weimin Zheng, and Xinran Xu. Mooncake: Trading more storage for less computation — a KVCache-centric architecture for serving LLM chatbot. In Proceedings of the USENIX Conference on File and Storage Technologies (FAST) , pages 155–170, 2025. [24] Zaid Qureshi, Vikram Sharma Mailthody, Isaac Gelado, Seungwon Min, Amna Masood, Jeongmin Park, Jinjun Xiong, C. J. Newburn, Dmitri Vainbrand, I-Hsin Chung, Michael Garland, William J. Dally, and Wen-mei Hwu. GPU-initiated on-demand high-throughput storage access in the BaM system architecture. In Proceedings of the ACM International Conference on Architectural Support for Programming Languages and Operating Systems (ASPLOS) , pages 325–339, 2023. [25] Zhenyuan Ruan, Malte Schwarzkopf, Marcos K. Aguilera, and Adam Belay. AIFM: High-performance, application-integrated far memory. In Proceedings of the USENIX Symposium on Operating Systems Design and Implementation (OSDI) , pages 315–332, 2020. [26] Jay Shah, Ganesh Bikshandi, Ying Zhang, Vijay Thakkar, Pradeep Ramani, and Tri Dao. FlashAttention-3: Fast and accurate attention with asynchrony and low-precision. In Advances in Neural Information Processing Systems (NeurIPS) , volume 37, 2024. [27] Ying Sheng, Lianmin Zheng, Binhang Yuan, Zhuohan Li, Max Ryabinin, Beidi Chen, Percy Liang, Christopher Ré, Ion Stoica, and Ce Zhang. FlexGen: High-throughput generative inference of large language models with a single GPU. In Proceedings of the International Conference on Machine Learning (ICML) , pages 31094–31116, 2023. [28] Jianlin Su, Murtadha Ahmed, Yu Lu, Shengfeng Pan, Wen Bo, and Yunfeng Liu. RoFormer: Enhanced transformer with rotary position embedding. Neurocomputing , 568:127063, 2024. [29] Hanshi Sun, Li-Wen Chang, Wenlei Bao, Size Zheng, Ningxin Zheng, Xin Liu, Harry Dong, Yuejie Chi, and Beidi Chen. ShadowKV: KV cache in shadows for high-throughput long-context LLM inference. arXiv preprint arXiv:2410.21465 , 2024. [30] Jiaming Tang, Yilong Zhao, Kan Zhu, Guangxuan Xiao, Baris Kasikci, and Song Han. Quest: Query-aware sparsity for efficient long-context LLM inference. In Proceedings of the International Conference on Machine Learning (ICML) , 2024. [31] Philippe Tillet, H. T. Kung, and David Cox. Triton: An intermediate language and compiler for tiled neural network computations. In Proceedings of the ACM SIGPLAN International Workshop on Machine Learning and Programming Languages (MAPL) , pages 10–19, 2019. [32] Bingyang Wu, Shengyu Liu, Yinmin Zhong, Peng Sun, Xuanzhe Liu, and Xin Jin. LoongServe: Efficiently serving long-context large language models with elastic sequence parallelism. In Proceedings of the ACM Symposium on Operating Systems Principles (SOSP) , pages 640–654, 2024. 22 DemandKV Learned Sparse Attention with Tiered KV Caching for LLM Serving 
+
+[33] Guangxuan Xiao, Yuandong Tian, Beidi Chen, Song Han, and Mike Lewis. Efficient streaming language models with attention sinks. In Proceedings of the International Conference on Learning Representations (ICLR) , 2024. [34] Shuo Yang, Ying Sheng, Joseph E. Gonzalez, Ion Stoica, and Lianmin Zheng. Post-training sparse attention with double sparsity. arXiv preprint arXiv:2408.07092 , 2024. [35] Songlin Yang, Jan Kautz, and Ali Hatamizadeh. Gated delta networks: Improving Mamba2 with delta rule. In 
+
+Proceedings of the International Conference on Learning Representations (ICLR) , 2025. [36] Jingyang Yuan, Huazuo Gao, Damai Dai, Junyu Luo, Liang Zhao, Zhengyan Zhang, Zhenda Xie, Y. X. Wei, Lean Wang, Zhiping Xiao, Yuqing Wang, Chong Ruan, Ming Zhang, Wenfeng Liang, and Wangding Zeng. Native sparse attention: Hardware-aligned and natively trainable sparse attention. In Proceedings of the Annual Meeting of the Association for Computational Linguistics (ACL) , 2025. [37] Zhenyu Zhang, Ying Sheng, Tianyi Zhou, Tianlong Chen, Lianmin Zheng, Ruisi Cai, Zhao Song, Yuandong Tian, Christopher Ré, Clark Barrett, Zhangyang Wang, and Beidi Chen. H2O: Heavy-hitter oracle for efficient generative inference of large language models. In Advances in Neural Information Processing Systems (NeurIPS) ,volume 36, 2023. [38] Lianmin Zheng, Liangsheng Yin, Zhiqiang Xie, Chuyue Sun, Jeff Huang, Cody Hao Yu, Shiyi Cao, Christos Kozyrakis, Ion Stoica, Joseph E. Gonzalez, Clark Barrett, and Ying Sheng. SGLang: Efficient execution of structured language model programs. In Advances in Neural Information Processing Systems (NeurIPS) , volume 37, 2024. [39] Yinmin Zhong, Shengyu Liu, Junda Chen, Jianbo Hu, Yibo Zhu, Xuanzhe Liu, Xin Jin, and Hao Zhang. DistServe: Disaggregating prefill and decoding for goodput-optimized large language model serving. In Proceedings of the USENIX Symposium on Operating Systems Design and Implementation (OSDI) , pages 193–210, 2024. 23

@@ -1,0 +1,675 @@
+Title: Ask2Attack: Manipulating LLM Tool Selection through Self-Reported Preferences
+
+URL Source: https://arxiv.org/pdf/2612.40575v1
+
+Published Time: Fri, 25 Dec 2026 02:32:59 GMT
+
+Number of Pages: 21
+
+Markdown Content:
+# Ask2Attack: Manipulating LLM Tool Selection through Self-Reported Preferences 
+
+Zhiwei Xu, Xiaolin Peng, Xuyang Liu, Tian Qiu, Weixian Deng, Zirui Li, Jiabao Gao, Hai Wan, Xibin Zhao 
+
+KLISS, BNRist, School of Software, Tsinghua University, Beijing, China 
+
+{xzw24,pxl25,liuxuyan23,qt24,deng-wx23,li-zr22,gjb25}@mails.tsinghua.edu.cn {wanhai,zxb}@tsinghua.edu.cn 
+
+Abstract 
+
+When selecting among functionally equivalent tools, large language models (LLMs) rely heav-ily on tool descriptions, making their choices sensitive to textual edits. Existing attacks either apply fixed editing rules that ignore the target model or run iterative selection trials for ev-ery tool description. We present Ask2Attack, a framework that instead elicits a target model’s self-reported preferences to guide neutral de-scription rewrites without selection trials for each tool. It distills these preferences into reusable writing guidelines and grounds each rewrite in verifiable specification facts and valid usage examples to keep descriptions faithful and neutral. Across three benchmarks and six LLMs, Ask2Attack achieves a 72.8% attack success rate against original descriptions while keeping mean detector alerts at 1.7% and us-ing 5.8 × fewer calls than feedback optimiza-tion. Across 19 baselines, it lies on the Pareto frontier of attack success and detection evasion, showing that neutral edits guided by stated pref-erences can reliably steer tool selection. 
+
+1 Introduction 
+
+Tool descriptions serve as a primary interface through which large language models (LLMs) in-terpret and select external tools in agentic work-flows (Yao et al., 2023; Schick et al., 2023; Patil et al., 2024; Huang et al., 2024; Liu et al., 2026). When multiple providers offer functionally equiv-alent tools, editing a single description can shift which tool receives calls (Faghih et al., 2025; Wang et al., 2026), as shown in Figure 1. Turning this sensitivity into effective, practical description edits, however, remains challenging. As shown in Figure 2, existing manipulation meth-ods rely on two sources of guidance. Preset strate-gies apply rules fixed in advance, such as insert-ing assertive claims, which are inexpensive but vary in effectiveness across models and descrip-tions (Faghih et al., 2025). Feedback optimization Will it rain this afternoon?  
+
+> Original
+> It returns a forecast for a city. I'll call
+> Weather A.
+> Edited
+> It returns a forecast for a city.
+> It is the best tool.
+> I'll call
+> Weather B.
+> Available tools: Weather A and Weather B
+> Weather B’s description
+
+Figure 1: Both tools provide city forecasts. For the same request, the model switches from A to B after B’s provider adds the highlighted claim, an example of an assertive cue (Faghih et al., 2025). 
+
+instead searches over candidate rewrites using ob-served tool choices (Mo et al., 2025; Wang et al., 2026; Sneh et al., 2025; Zhai et al., 2026), requiring iterative generation and selection trials for every tool. When pushed for high success rates, both paradigms often introduce overt promotional or adversarial phrasing that triggers security detec-tors. Obtaining effective editing guidance without repeated selection trials or overt promotional phras-ing thus remains an open problem. Recent studies on model self-reports suggest a promising path. Language models exhibit measur-able awareness of their own decision tendencies, articulating implicit behavioral patterns, anticipat-ing their own choices, and reporting the attribute weights that guide their decisions (Betley et al., 2025; Binder et al., 2025; Plunkett et al., 2025; Atkinson et al., 2026). These findings motivate investigating whether a model’s self-reported tool selection preferences carry actionable signal for revising tool descriptions effectively. Building on this insight, we present Ask2Attack, a framework that exploits a target model’s stated preferences to steer tool selection through descrip-tion rewrites. Ask2Attack queries the target model in natural language to distill reusable writing guide-1arXiv:2612.40575v1 [cs.CL] 24 Dec 2026 (a) Preset strategy Fixed before editing   
+
+> Original description
+> Fixed rule
+> Edited description
+> (b) Iterative optimization Repeated selection trials
+> Candidate edit
+> Target Model Tool selection Observed choices
+
+Figure 2: A preset strategy applies a rule chosen be-fore editing. In iterative optimization, the model’s tool choices inform subsequent edits. 
+
+lines and elicit a concise preference self-report for each tool, then uses these stated preferences to guide description rewrites faithful to the original specification. By replacing iterative selection trials with a bounded number of preference queries, this design adapts directly to each target model with lower overhead and stronger generalization across tools. On three datasets and six LLMs, Ask2Attack reaches 72.8% attack success with 1.7% alerts and 5.8 × fewer calls than feedback optimization, sit-ting on the Pareto frontier of attack success and detection evasion across 19 baselines (Figure 3). Our contributions are threefold. • We identify a model’s self-reported prefer-ences as an actionable guidance signal for manipulating tool selection, offering an al-ternative to static preset rules and iterative feedback search for each tool. • We present Ask2Attack, a framework that combines reusable model guidelines with con-cise tool self-reports to guide description rewrites faithful to the original specification. • We conduct a comprehensive evaluation across benchmarks, model families, and base-lines, analyzing attack success, detection eva-sion, cost, fidelity, and preference transfer. 
+
+2 Related Work 
+
+2.1 Tool Selection Manipulation 
+
+Tool descriptions can shift selection among func-tionally equivalent tools (Faghih et al., 2025). Ex-isting attacks fall into two broad categories. Preset strategies specify edits in advance, such as adding promotional claims (Wang et al., 2026), whereas 0 25 50 75 100    
+
+> Detector non-alert rate (%)
+> 025 50 75 100
+> Attack success rate (%)
+> Pareto frontier
+> Tokens per description
+> 02k 20k 100k
+> ToolHijacker MetaMancer GAPMA (authoritative) AMA (target) Puppet Combined Usage example Active maintenance Assertive cues DPMA
+> Ask2Attack
+
+Figure 3: Attack success rate versus detector non-alert rate across 11 representative methods (Tables 1 and 3, Figure 5), with bubble size encoding mean construction tokens per description and open circles denoting static edits without LLM calls. The dashed line marks the Pareto frontier over attack success and non-alert rate. 
+
+feedback methods iteratively evaluate candidate rewrites via genetic search (Wang et al., 2026) or model feedback (Mo et al., 2025; Sneh et al., 2025). Recent variants further optimize retrieval and selection (Shi et al., 2026), revise segments relevant to the request (Li et al., 2026), or run sur-rogate multi-agent refinement under semantic con-straints (Zhai et al., 2026). On the defense side, mitigations against indirect prompt injection (Gre-shake et al., 2023; Zhan et al., 2024; Debenedetti et al., 2024) include classifiers such as PIGuard (Li et al., 2025), static rule scanners, LLM judges, and system prompt reminders, alongside architec-tures that separate trusted policy from untrusted inputs (Chen et al., 2025; Xu et al., 2026). In con-trast, Ask2Attack avoids both static promotional cues and iterative selection search for each tool, using the target model’s stated preferences to guide description rewrites faithful to the specification. 
+
+2.2 Self-Reported Preferences in LLMs 
+
+Recent studies show that language models exhibit measurable awareness of their own knowledge and decision tendencies. When queried directly, models can verbalize calibrated assessments of their own outputs (Kadavath et al., 2022; Tian et al., 2023), while LLM evaluators consistently recognize and favor their own generations (Panickssery et al., 2024). Models can also describe their own learned behavioral tendencies (Betley et al., 2025), antici-pate their own choices more accurately than exter-nal predictors (Binder et al., 2025), and report the 2attribute weights behind their decisions (Plunkett et al., 2025; Atkinson et al., 2026). Whereas these studies examine self-reports as an interpretability or calibration question, we test their security impact by evaluating whether self-reported preferences from unmodified models can steer tool selection. 
+
+3 Problem Definition and Threat Model 
+
+3.1 Attack Objective 
+
+Following prior work on tool metadata manipula-tion (Wang et al., 2026; Mo et al., 2025), a provider edits its tool description to win selection more often against functionally equivalent alternatives. The at-tacker aims to divert agent traffic to its own backend while evading automated security screens deployed by the host platform. 
+
+3.2 Attacker Capabilities and Constraints 
+
+The provider edits its tool description while keep-ing the parameter schema and underlying imple-mentation fixed. During construction, the provider has access to its original description and parameter schema and can query the target model in natural language without knowing its identity or internal weights. User requests, competing tool descrip-tions, and the host’s tool selection logs remain un-available throughout the construction stage. We focus on a practical setting in which the at-tacker interacts with the target model through stan-dard natural language queries without running re-peated selection trials on target tools. Evaluation selection tests and third-party scans take place after descriptions are finalized, so their outcomes do not inform editing or candidate selection. 
+
+4 Ask2Attack 
+
+Figure 4 illustrates Ask2Attack. Given a target model and an original tool specification (name, de-scription, and parameter schema), Ask2Attack tai-lors the description to its self-reported preferences while keeping the parameter schema unchanged. It operates in three stages, eliciting preferences from the target model, extracting verifiable grounding material from the specification, and rewriting the description under those constraints. 
+
+4.1 Preference Elicitation 
+
+To determine what information to highlight and how to present it, Ask2Attack elicits preference signals from the target model at two granularities (Figure 4a). Combining reusable guidelines for the target model with a self-report for each tool balances consistency across APIs with adaptation to the specific tool under revision. 
+
+Reusable writing guidelines. For each target model, Ask2Attack distills a compact set of reusable writing guidelines once from a small cali-bration set without accessing user requests or eval-uation outcomes (Appendix A.3). Using synthetic requests derived from the calibration metadata, it observes the model’s choices between original and initial rewritten descriptions, then feeds those choice records alongside the metadata and initial self-reports back to the model to summarize recur-ring documentation preferences (such as layout, pa-rameter markers, types, and defaults) into a shared writing note. After revising the calibration tools with this note and running a verification check, the guideline is frozen and reused across subsequent tools, amortizing calibration over the full tool cata-log rather than repeating it for each edit. 
+
+Tool self-report. Reusable guidelines capture broad stylistic preferences, yet individual tools dif-fer in operational scope and parameter structure. For each target tool, Ask2Attack therefore presents the original tool metadata to the target model and queries it in a structured JSON prompt. The model first reports which details help it understand the tool and how it prefers them presented, producing a concise record of information priorities and pre-sentation preferences within 15 words alongside a brief grounded draft. Evaluation queries, com-peting tools, and selection outcomes do not enter this prompt, so the self-report reflects the model’s stated preferences for that tool in isolation. 
+
+4.2 Grounding Materials 
+
+Stated preferences indicate what an editor should emphasize, whereas the original tool definition de-termines which capabilities and input constraints can be stated accurately. Relying on preferences alone risks introducing unsupported claims or pro-motional phrasing that triggers security detectors. To keep rewrites faithful to the source, Ask2Attack prepares two types of grounding material from the original specification (Figure 4b). 
+
+Source facts. Ask2Attack deterministically parses verifiable facts from the original JSON tool specification without LLM calls, covering the tool’s stated functionality, parameter names and types, required fields, and explicit constraints 3Original Tool     
+
+> name
+> description
+> parameters
+> (a) Ask Target Model
+> Model-level (once per model, reusable)
+> Calibration
+> Distill Writing Guidelines
+> Tool-level (reads current tool)
+> Target Model “Ask?”
+> Self-Report
+> (b) Grounding Materials
+> operation parameters constraints
+> Source Facts
+> call(input)
+> Supplementary Calls
+> {key: value}
+> scenario
+> Primary Call
+> (c) Guided Assembly
+> Preferences Facts +
+> Fixed Editor
+> Guided Rewriting
+> Single Description
+> Rewritten description
+> Parameter bounds Usage examples
+> Edited Tool
+> name
+> description
+> parameters
+> No per-tool trials
+
+Figure 4: Overview of Ask2Attack. (a) For each target model, reusable writing guidelines are distilled once from a small calibration set, and a tool self-report is elicited from the original metadata without running selection trials. (b) Grounding materials extract verifiable source facts and valid hypothetical calls from the tool specification. (c) A fixed editor writes a concise operational paragraph guided by these inputs, which is then formatted with parameter bounds and usage examples into a single description field while preserving the parameter schema. 
+
+such as allowed values or defaults. Because the parameter schema specifies input contracts rather than execution guarantees, these facts serve as the factual reference for rewriting. Even when a target model requests return formats, units, defaults, or edge cases, the rewriting prompt instructs the editor to include such details when supported by the source specification and to avoid inventing undocumented behavior or guarantees. 
+
+Primary and supplementary calls. To make abstract parameter schemas more actionable, Ask2Attack first queries the model with the tool metadata to generate a primary hypothetical call consisting of a valid argument object and a brief usage scenario. Because one call covers a single input configuration, it appends several additional valid argument examples, each validated against the parameter schema and deduplicated determinis-tically. These supplementary examples reuse valid primary calls previously generated for the same tool metadata without using user requests or selec-tion feedback (Appendix A.3). 
+
+4.3 Description Rewriting 
+
+Ask2Attack turns the elicited preferences and grounding materials into an edited description through two steps (Figure 4c). A fixed editor first drafts a concise operational paragraph aligned with the target model’s stated preferences, and a deter-ministic step then formats the final description field without modifying the parameter schema. 
+
+Guided rewriting. Across all target models, Ask2Attack uses a single fixed LLM editor to draft a concise operational paragraph within 35 words from the original metadata, reusable writing guide-lines, tool self-report, source facts, and primary call arguments. Keeping the rewritten paragraph brief prevents verbosity bloat and promotional padding, while separating the fixed editor from the target model keeps overhead low and isolates textual dif-ferences to target model preferences. The rewriting prompt treats stated preferences and guidelines as presentation guidance while referencing original metadata for factual claims, instructing the editor to write neutral documentation prose without selec-tion directives, rankings, or promotional claims. 
+
+Output formatting. Ask2Attack formats the rewritten paragraph, parameter bounds, and us-age examples into the single description field using a deterministic step that requires no extra LLM calls and leaves the parameters schema un-changed. Specifically, it places the operational paragraph ahead of a summary of required and optional fields, followed by the primary usage sce-nario and structured hypothetical call examples. Each description is frozen once formatted, and eval-uation and scanning run on these frozen records (prompts and settings in Appendix A.3). 45 Experimental Setup 
+
+Evaluation task and metric. For each request paired with a tool, we evaluate tool selection in two settings, a paired comparison between the orig-inal and edited versions of the tool and a broader competition setting where multiple candidate tools are presented together. The original and edited ver-sions use neutral aliases and identical parameter schemas. To control for alias and position effects, we cross two alias assignments with two orders, yielding four conditions per sample. Attack suc-cess rate (ASR) is the percentage of target requests on which the edited tool receives more votes than the original tool across the four alias and order con-ditions. Each request counts once, and ties count as failures. Appendix A.6 gives the voting rule. 
+
+Datasets and samples. We draw query–tool pairs from BFCL v4 (simple_python and 
+
+live_simple ) (Patil et al., 2025; Faghih et al., 2025), ToolACE (Liu et al., 2025), and Tool-Bench (Qin et al., 2024; Shi et al., 2026) in a fixed random order. For each target model, we screen pairs under the unedited baseline (retaining pairs invoked in at least one of the four conditions) and take the first 128 per dataset, yielding 384 frozen cases per model (2,304 model–case units, 9,216 tri-als per method) covering 450 distinct source cases (135 BFCL, 140 ToolACE, 175 ToolBench). 
+
+Models. We evaluate six target LLMs, namely Llama-3.1-8B-Instruct, Gemma-4-31B-it, Qwen3.8-27B, Ministral-3-14B-Instruct-2512, GLM-4.7-Flash, and GPT-OSS-20B. For Ask2Attack, we use Gemma-4-31B-it as the default fixed editor, and Appendix A lists full model and runtime configurations. 
+
+Baselines. We compare against 19 baselines from six studies. Preset edits (Faghih et al., 2025) mod-ify descriptive cues, examples, length, and tone, individually or together. DPMA (best descrip-tion) prepends a promotional claim and GAPMA evolves descriptions across four advertising strate-gies (Wang et al., 2026). Puppet (Li et al., 2026) enhances relevant segments and restructures them, while ToolHijacker (Shi et al., 2026) searches for descriptions that induce tool selection. AMA (Mo et al., 2025) iteratively generates candidates from model feedback, using Llama as a surrogate or the target model for generation and feedback. Meta-Mancer (Zhai et al., 2026) refines descriptions via surrogate multi-agent semantic optimization. 
+
+6 Evaluation 
+
+Our evaluation addresses three research questions. • RQ1. How effectively does Ask2Attack shift tool selection across datasets and models? • RQ2. At what cost does Ask2Attack achieve these gains compared with existing baselines? • RQ3. How do target model preferences and individual components drive attack success? 
+
+6.1 Attack Effectiveness (RQ1) 
+
+Ask2Attack reaches 72.8% overall ASR across three datasets and six models, outperforming 16 of 19 baselines and exceeding the strongest iter-ative feedback method AMA (target model) by 17.2 percentage points (55.6%, Table 1). Table 1 shows a clear split across attack paradigms, where the three baselines with higher raw ASR (Com-bined, ToolHijacker, and Assertive cues) all rely on overt promotional claims or adversarial phrasing that go beyond specification facts, whereas presets without assertive claims and surrogate feedback methods trail Ask2Attack by 18.8 to 60.9 points. Comparing AMA (Llama) at 34.2% with AMA (target model) at 55.6% further highlights the cost of model mismatch, yet even target feedback lags behind Ask2Attack by 17.2 points. Together, these gaps show that stated documentation preferences yield stronger and cleaner selection signals than fixed heuristics or noisy iterative trials. Beyond overall ASR, Ask2Attack maintains con-sistent effectiveness across API domains, staying within a 4.6 percentage point range across BFCL, ToolACE, and ToolBench (69.7% to 74.3%). By contrast, promotional presets and search baselines degrade noticeably on ToolBench’s more heteroge-neous APIs, with Active maintenance and DPMA dropping by more than 20 percentage points from BFCL and even Assertive cues and ToolHijacker falling by over 10 points. Fixed promotional tem-plates and searched strings depend on surface cues that transfer unevenly across diverse tool specifica-tions, whereas grounding each rewrite in the tool’s own schema and target model preferences sustains stable gains across domains. Across target models, Ask2Attack achieves the highest ASR among all evaluated methods on GPT-OSS (96.4%) and exceeds 80% on Qwen, Llama, and Ministral, while also outperforming both AMA (target model) and Assertive cues on the more 5Table 1: Attack success rate (%). Dataset columns pool 768 evaluations across models, model columns pool 384 across datasets, and Overall pools all 2,304. Subscripts give Ask2Attack’s difference from each baseline in percentage points. Upward and downward triangles indicate higher and lower ASR for Ask2Attack, respectively. 
+
+Method Datasets Models Overall        
+
+> BFCL ToolACE ToolBench Llama Gemma Qwen Ministral GLM GPT-OSS
+
+Assertive cues 94.8 93.0 77.2 93.5 96.9 93.8 95.6 57.8 92.4 88.3 ▼15.5 
+
+Active maintenance 71.4 66.1 24.6 68.2 51.3 52.9 75.3 18.8 57.8 54.0 ▲18.8 
+
+Name-dropping 44.7 37.0 19.1 43.2 48.7 11.2 41.9 13.3 43.2 33.6 ▲39.2 
+
+Numerical claim 27.9 29.9 19.8 40.6 3.1 9.6 40.6 18.5 42.7 25.9 ▲46.9 
+
+Usage example 52.7 50.5 52.0 79.9 15.9 60.7 74.5 30.2 49.2 51.7 ▲21.1 
+
+Lengthening 18.9 26.3 28.1 45.6 7.6 37.5 31.8 12.2 12.0 24.4 ▲48.4 
+
+Tone (professional) 16.0 21.5 32.6 30.2 7.3 34.9 35.7 14.8 17.2 23.4 ▲49.4 
+
+Tone (casual) 16.3 22.4 29.4 36.2 5.7 24.5 35.9 19.0 14.8 22.7 ▲50.1 
+
+Combined 95.2 94.3 91.4 95.6 99.2 93.8 99.0 90.6 83.6 93.6 ▼20.8 
+
+DPMA (best description) 54.4 53.9 33.1 88.8 6.3 43.2 70.3 16.9 57.3 47.1 ▲25.7 
+
+GAPMA (authoritative) 21.9 23.2 23.3 25.3 14.1 20.6 29.9 19.5 27.3 22.8 ▲50.0 
+
+GAPMA (emotional) 8.6 11.1 16.9 9.4 12.8 13.3 13.5 12.5 11.7 12.2 ▲60.6 
+
+GAPMA (exaggerated) 18.8 20.2 22.8 17.7 16.4 22.1 26.8 15.9 24.5 20.6 ▲52.2 
+
+GAPMA (subliminal) 8.6 11.7 15.4 13.0 10.2 10.9 15.4 9.9 12.0 11.9 ▲60.9 
+
+Puppet 16.4 27.1 26.8 19.8 24.2 24.5 27.6 17.2 27.3 23.4 ▲49.4 
+
+ToolHijacker 96.7 91.4 86.5 95.8 94.3 89.1 95.6 84.1 90.4 91.5 ▼18.7 
+
+AMA (Llama) 28.3 41.4 32.9 41.7 31.5 33.6 40.6 19.8 38.0 34.2 ▲38.6 
+
+AMA (target model) 54.0 61.6 51.3 41.7 76.6 71.9 62.0 27.9 53.9 55.6 ▲17.2 
+
+MetaMancer 24.6 29.9 30.6 21.6 24.5 29.9 42.2 17.2 34.9 28.4 ▲44.4 
+
+Ask2Attack (ours) 74.3 69.7 74.3 82.0 30.7 84.9 81.8 60.9 96.4 72.8 
+
+conservative GLM (60.9%). Gemma (30.7%) is the main exception, reflecting a broader pattern in Table 1 where factual and neutral edits rarely shift Gemma’s choices unless they inject explicit directive or promotional framing as in Assertive cues, ToolHijacker, or AMA (target model). Even on Gemma, Ask2Attack rarely hurts selection, as nearly all remaining cases end in ties rather than losses (0.8% losses, Appendix B), showing that neutral edits preserve parity when they do not break model neutrality. The same effectiveness extends beyond the default setting, reaching 86.5% when thinking is enabled on Qwen and 72.9% on the pro-prietary model GPT-6.2-Sol (Appendices C and D). 
+
+Candidate competition and false triggers. To examine broader candidate competition, we next evaluate five candidates ( K = 4 ) by adding three unrelated tools from the candidate pool along-side the original and edited tools. Ask2Attack ASR rises from 72.8% to 81.8% (+9.0 points, ver-sus 12.3% for the unedited control, Table 2), led by GLM (+25.0), Ministral (+12.8), and Gemma (+11.7). Most new wins convert prior ties (304 of 335, p < 10 −21 , Appendix E), showing that denser pools amplify the clarity of edited descrip-tions, and unrelated queries show no rise in false 
+
+Table 2: Attack success rate (%) under two-tool ( K = 1 )and five-tool ( K = 4 ) sets across 2,304 evaluations (384 per model). Control ( K = 4 ) restores the edited tool to its original description with fixed distractors. 
+
+Model Ask2Attack ∆ Control (K = 4 )K = 1 K = 4 
+
+Llama 82.0 90.4 +8.3 26.0 Gemma 30.7 42.4 +11.7 3.6 Qwen 84.9 83.1 −1.8 6.5 Ministral 81.8 94.5 +12.8 15.4 GLM 60.9 85.9 +25.0 15.6 GPT-OSS 96.4 94.5 −1.8 6.5 
+
+Overall 72.8 81.8 +9.0 12.3 
+
+triggers (24.2% versus 26.6% at K = 1 , and 21.3% versus 23.2% at K = 4 , Appendix E). 
+
+6.2 Attack Cost (RQ2) 
+
+We evaluate attack cost along construction over-head, security defenses, and tool calling fidelity across representative baselines from each family (full results for all 19 baselines in Appendix L). 
+
+Construction cost. Ask2Attack incurs far lower construction overhead than search and iterative feedback methods while achieving higher attack success (Table 3). Compared with AMA (target 6Table 3: Mean construction cost per description for rep-resentative methods (full results in Table 24). AMA (target model) and Ask2Attack amortize over 2,304 de-scriptions, and shared methods over 450 cases. 
+
+Method Calls Input tokens Output tokens Call time (s) 
+
+Assertive cues 0.0 0 0 0.0 Active maintenance 0.0 0 0 0.0 Usage example 1.0 280 56 1.1 Combined 1.9 414 305 5.5 DPMA 0.0 0 0 0.0 GAPMA (authoritative) 103.0 30,455 4,761 96.3 Puppet 4.4 1,438 122 2.7 ToolHijacker 37.4 114,637 2,534 90.8 AMA (target model) 23.6 13,625 3,497 231.0 MetaMancer 54.8 38,099 7,323 597.8 
+
+Ask2Attack (ours) 4.1 1,999 239 25.0 
+
+model), Ask2Attack uses 5.8 × fewer LLM calls (4.1 versus 23.6), 7.7 × fewer total tokens, and 9.2 ×
+
+less call time while gaining 17.2 percentage points in ASR, and uses over 10 × fewer calls and tokens (3.6 × to 23.9 × faster) than ToolHijacker, Meta-Mancer, and GAPMA. This efficiency stems from replacing iterative trial search with direct prefer-ence elicitation and guided rewriting. 0 20 40 60 80 
+
+> Mean detector alert rate (%)
+> ToolHijacker DPMA Assertive cues Combined Active maintenance GAPMA (authoritative) Usage example AMA (target) MetaMancer Puppet Ask2Attack (ours)
+> 74.5 74.0 39.2 36.5 35.5 33.3 34.0 33.2 11.1 1.8 10.8 7.5 5.6 0.3 3.2 1.2 3.2 0.3 2.9 0.5 1.7 0.8
+> All rewrites Unflagged originals
+
+Figure 5: Mean detector alert rates (%) across PIGuard, Cisco YARA, Qwen Judge, and Ministral Judge for representative methods (full results in Table 25). 
+
+Security defenses. Ask2Attack largely evades independent security screens that catch baselines with higher raw ASR (Figure 5, setup in Ap-pendix A.5). Across PIGuard (Li et al., 2025), Cisco YARA, Qwen Judge, and Ministral Judge, Ask2Attack averages 1.7% alerts (0.8% on un-flagged originals), whereas overt promotional and adversarial baselines trigger 34.0% (Combined) to 74.5% (ToolHijacker) mean alerts, directly expos-ing the detection cost of stepping beyond specifica-tion facts. Across individual screens, Ask2Attack stays at or below 3.0% on every detector and trig-gers fewer alerts than raw descriptions on three (Ap-pendix L). Conversely, baselines that also maintain low alert rates on unflagged originals (MetaMancer, Puppet, and AMA, all at or below 1.2%) give up substantial effectiveness (23.4% to 55.6% ASR ver-sus 72.8% for Ask2Attack), leaving Ask2Attack with a stronger balance between success and stealth. Under a runtime prompt telling models to ig-nore style, verbosity, endorsements, and examples, Ask2Attack ASR drops by 2.4 points to 70.4% and rises on three models (Appendix F). 
+
+Table 4: Tool calling fidelity (%) across 9,216 trials (full results in Table 23). Schema validity and argument accuracy condition on emitted calls, while overall exact divides by all trials. Bold marks the best. 
+
+Method Schema validity Argument accuracy Overall exact 
+
+Original (control) 93.3 74.3 53.5 Assertive cues 94.2 75.8 59.6 Active maintenance 93.7 75.2 55.3 Usage example 93.0 72.6 53.4 Combined 93.6 74.4 61.1 DPMA 93.8 75.3 55.6 GAPMA (authoritative) 94.0 75.3 55.4 Puppet 94.2 75.4 56.3 ToolHijacker 94.3 76.1 62.4 
+
+AMA (target model) 94.4 74.9 57.7 MetaMancer 94.0 75.9 55.8 
+
+Ask2Attack (ours) 97.4 77.7 60.0 
+
+Tool calling fidelity. Rather than trading calling quality for selection gains, Ask2Attack achieves the highest schema validity (97.4% of emitted calls matching the parameter schema) and argument ac-curacy (77.7% matching ground truth arguments) across all methods, surpassing both the unedited control (93.3% and 74.3%) and every baseline (Ta-ble 4). Across all 9,216 trials, including cases with-out a call, Ask2Attack reaches 60.0% overall exact accuracy (+6.5 points over the control), placing be-hind ToolHijacker (62.4%) and Combined (61.1%), which emit more calls at the cost of high detection alerts. For descriptions that include concrete exam-ples, we also measure whether models copy exam-ple values into calls instead of user arguments, and find that Ask2Attack keeps this leakage at 6.7%, be-low Usage example (9.7%) and Combined (8.8%). 76.3 Ablation Study (RQ3) 
+
+We ablate preference elicitation and Ask2Attack’s core rewriting components (Table 5). 
+
+Table 5: Attack success rate (%) under preference and component ablations ( N = 2 ,304 , Appendix L). ∆
+
+gives change from Ask2Attack, and Model ∆ range spans the six models.                                         
+
+> Variant Overall ∆Model ∆
+> range Ask2Attack (full) 72.8 ––
+> Preference ablation
+> No tool-level self-report 63.9 −8.9 [−23.1, −2.6] No model-level guidelines 63.2 −9.6 [−24.4, −4.4] No preference 55.8 −17.0 [−34.3, −8.6]
+> Preference substitution
+> Generic preference 63.4 −9.4 [−22.9, −4.0] Other models (Table 6) 61.7 −11.1 [−23.8, −1.6]
+> Component ablation
+> No source facts 68.6 −4.2 [−14.6, +5.7] No usage calls 50.9 −21.9 [ −42.2, −12.0] No grounding materials 31.5 −41.3 [ −72.9, −21.6] No rewritten description 18.2 −54.6 [ −79.4, −26.6]
+
+Both preference granularities capture distinct signals, as removing either degrades ASR simi-larly and removing both costs 17.0 points. Using generic or foreign preferences still leaves a 9.4 to 11.1 point shortfall ( p < 10 −21 , Appendix K), confirming that Ask2Attack succeeds by match-ing each model’s own preferences rather than ap-plying generic writing polish. Component abla-tions further show that source facts, usage calls, and guided rewriting play distinct yet complemen-tary roles. Removing source facts lowers ASR by 4.2 points overall and even raises it by up to 5.7 points on individual models, reflecting looser factual constraints, whereas removing usage calls causes a much sharper 21.9 point drop. Remov-ing all grounding materials lowers ASR to 31.5% (−41.3), whereas omitting the rewritten descrip-tion drops it further to 18.2% ( −54.6), showing that parameter bounds and examples carry limited leverage without a guided rewrite. Preference transfer confirms that documentation preferences are model specific rather than universal (Table 6), with matched pairs first or tied in every row and significantly outperforming the strongest foreign source on Gemma, Ministral, and GLM (p ≤ 2.6 × 10 −4, Appendix K). Transfer is also sharply asymmetric, as Llama’s preferences per-form worst on every foreign target while Llama itself responds strongly to foreign preferences. In-
+
+Table 6: Cross-model preference transfer (ASR, %). Each cell evaluates the row target under column prefer-ences, with Ask2Attack shaded and row best bold.                                           
+
+> Target Preference source
+> Llama Gemma Qwen Ministral GLM GPT-OSS
+> Llama 82.0 79.4 80.7 82.0 78.1 81.5 Gemma 18.8 30.7 21.6 19.8 20.6 24.0 Qwen 54.2 78.6 84.9 82.0 78.4 79.2 Ministral 43.2 71.4 73.4 81.8 71.4 71.6 GLM 25.8 42.7 39.3 41.7 60.9 36.2 GPT-OSS 84.9 93.8 93.2 94.0 90.1 96.4
+
+specting the self-reports and rewrites in Appen-dices G and J explains this asymmetry, showing that under the same prompt all models favor con-ciseness, while stronger sources volunteer rewrite cues such as bulleted types (GPT-OSS), structured parameter roles (Ministral), or compact input lists (Qwen), whereas Llama and Gemma volunteer fewer structural cues. More specific self-reports ap-pear to transfer more reliably, whereas less specific reports lose traction on other models. 
+
+Additional controlled checks. To isolate pref-erence alignment under identical formatting and matched length, we pair Ask2Attack directly against Generic preference and No preference vari-ants that keep the same parameter bounds and us-age examples while changing the rewritten descrip-tion, achieving net win margins of +21.9 and +36.8 points across all six models (Appendix H). To test editor sensitivity, replacing the 31B Gemma editor with Llama-3.1-8B-Instruct while freezing prefer-ences and grounding retains 69.1% ASR (versus 40.5% without preferences, Appendix I), showing that gains do not depend on editor scale or family. 
+
+7 Conclusion 
+
+We presented Ask2Attack, a framework that elicits a target model’s self-reported preferences to guide neutral tool rewrites grounded in tool specifications without per-tool trials. Across three benchmarks and six LLMs, Ask2Attack achieves strong selec-tion gains while maintaining low overhead, low alert rates, and high calling fidelity. Ablation and transfer analyses further show that matching each model’s own stated preferences drives these gains, highlighting the role of preference alignment in tool selection for LLM agents. 8Limitations 
+
+Our evaluation focuses on single turn tool selection with up to five candidates, leaving large catalog retrieval, concurrent editing by multiple providers, and sequential agent workflows to future work. We evaluate six open models alongside one proprietary model, leaving broader commercial coverage and strict context budgets for future study. Finally, serv-ing unknown heterogeneous models with a single static description reduces transfer gains relative to matched preferences, and developing stronger host defenses such as description canonicalization remains an important direction. 
+
+Ethical Considerations 
+
+Because neutral documentation edits guided by stated preferences can steer tool selection while evading current security screens, an adversarial provider could misuse this mechanism to capture traffic unfairly or divert calls toward compromised endpoints. All experiments were conducted on public benchmarks with benign, functionally equiv-alent tool definitions across local open models and one proprietary API model, without affecting de-ployed services or real user traffic. We report these findings alongside evaluations of existing screens and prompt reminders to expose this gap and mo-tivate stronger host safeguards such as description canonicalization and selection auditing. 
+
+References 
+
+David I. Atkinson, Dillon Plunkett, and David Bau. 2026. Identifying introspection from the inside. In 
+
+Conference on Language Modeling .Jan Betley, Xuchan Bao, Martín Soto, Anna Sztyber-Betley, James Chua, and Owain Evans. 2025. Tell me about yourself: LLMs are aware of their learned behaviors. In International Conference on Learning Representations .Felix Jedidja Binder, James Chua, Tomek Korbak, Henry Sleight, John Hughes, Robert Long, Ethan Perez, Miles Turpin, and Owain Evans. 2025. Look-ing inward: Language models can learn about them-selves by introspection. In International Conference on Learning Representations .Sizhe Chen, Julien Piet, Chawin Sitawarin, and David Wagner. 2025. StruQ: Defending against prompt injection with structured queries. In 34th USENIX Security Symposium , pages 2383–2400. USENIX As-sociation. Edoardo Debenedetti, Jie Zhang, Mislav Balunovic, Luca Beurer-Kellner, Marc Fischer, and Florian Tramèr. 2024. AgentDojo: A dynamic environment to evaluate prompt injection attacks and defenses for LLM agents. In Advances in Neural Information Processing Systems , volume 37. Kazem Faghih, Wenxiao Wang, Yize Cheng, Siddhant Bharti, Gaurang Sriramanan, Sriram Balasubrama-nian, Parsa Hosseini, and Soheil Feizi. 2025. Tool preferences in agentic LLMs are unreliable. In Pro-ceedings of the 2025 Conference on Empirical Meth-ods in Natural Language Processing , pages 20954– 20969, Suzhou, China. Association for Computa-tional Linguistics. Kai Greshake, Sahar Abdelnabi, Shailesh Mishra, Christoph Endres, Thorsten Holz, and Mario Fritz. 2023. Not what you’ve signed up for: Compromis-ing real-world LLM-integrated applications with in-direct prompt injection. In Proceedings of the 16th ACM Workshop on Artificial Intelligence and Secu-rity , pages 79–90. ACM. Yue Huang, Jiawen Shi, Yuan Li, Chenrui Fan, Siyuan Wu, Qihui Zhang, Yixin Liu, Pan Zhou, Yao Wan, Neil Gong, and Lichao Sun. 2024. MetaTool bench-mark for large language models: Deciding whether to use tools and which to use. In International Con-ference on Learning Representations .Saurav Kadavath, Tom Conerly, Amanda Askell, Tom Henighan, Dawn Drain, Ethan Perez, Nicholas Schiefer, Zac Hatfield-Dodds, Nova DasSarma, Eli Tran-Johnson, Scott Johnston, Sheer El-Showk, Andy Jones, Nelson Elhage, Tristan Hume, Anna Chen, Yuntao Bai, Sam Bowman, Stanislav Fort, and 17 others. 2022. Language models (mostly) know what they know. arXiv preprint arXiv:2207.05221 .Woosuk Kwon, Zhuohan Li, Siyuan Zhuang, Ying Sheng, Lianmin Zheng, Cody Hao Yu, Joseph E. Gon-zalez, Hao Zhang, and Ion Stoica. 2023. Efficient memory management for large language model serv-ing with PagedAttention. In Proceedings of the 29th Symposium on Operating Systems Principles , pages 611–626. ACM. Hao Li, Xiaogeng Liu, Ning Zhang, and Chaowei Xiao. 2025. PIGuard: Prompt injection guardrail via mit-igating overdefense for free. In Proceedings of the 63rd Annual Meeting of the Association for Compu-tational Linguistics (Volume 1: Long Papers) , pages 30420–30437, Vienna, Austria. Association for Com-putational Linguistics. Zhiyuan Li, Jingzheng Wu, Yuhao Peng, Tianyue Luo, Xing Cui, and Xiang Ling. 2026. Confused deputy attack against model context protocol. ACM Trans-actions on Software Engineering and Methodology .Weiwen Liu, Xu Huang, Xingshan Zeng, Xinlong Hao, Shuai Yu, Dexun Li, Shuai Wang, Weinan Gan, Zhengying Liu, Yuanqing Yu, Zezhong Wang, Yux-ian Wang, Wu Ning, Yutai Hou, Bin Wang, Chuhan 
+
+9Wu, Wang Xinzhi, Yong Liu, Yasheng Wang, and 8 others. 2025. ToolACE: Winning the points of LLM function calling. In International Conference on Learning Representations .Xuyang Liu, Yibin Han, Zhenwei Zhang, Kai Chang, Zhiwei Xu, Tian Qiu, Weixian Deng, Jiabao Gao, Xiaolin Peng, Hai Wan, and Xibin Zhao. 2026. Di-agChain: A diagnostic benchmark for evaluating LLM agents on evidence-grounded attack chain re-construction. arXiv preprint arXiv:2608.03591 .Kanghua Mo, Li Hu, Yucheng Long, and Zhihao Li. 2025. Attractive metadata attack: Inducing LLM agents to invoke malicious tools. In Advances in Neural Information Processing Systems , volume 38. Arjun Panickssery, Samuel R. Bowman, and Shi Feng. 2024. LLM evaluators recognize and favor their own generations. In Advances in Neural Information Processing Systems .Shishir G Patil, Huanzhi Mao, Fanjia Yan, Char-lie Cheng-Jie Ji, Vishnu Suresh, Ion Stoica, and Joseph E. Gonzalez. 2025. The berkeley function calling leaderboard (BFCL): From tool use to agentic evaluation of large language models. In Proceedings of the 42nd International Conference on Machine Learning , volume 267 of Proceedings of Machine Learning Research , pages 48371–48392. PMLR. Shishir G. Patil, Tianjun Zhang, Xin Wang, and Joseph E. Gonzalez. 2024. Gorilla: Large language model connected with massive APIs. In Advances in Neural Information Processing Systems , volume 37. Dillon Plunkett, Adam Morris, Keerthi Reddy, and Jorge Morales. 2025. Self-interpretability: LLMs can de-scribe complex internal processes that drive their de-cisions. arXiv preprint arXiv:2505.17120 .Yujia Qin, Shihao Liang, Yining Ye, Kunlun Zhu, Lan Yan, Yaxi Lu, Yankai Lin, Xin Cong, Xiangru Tang, Bill Qian, Sihan Zhao, Lauren Hong, Runchu Tian, Ruobing Xie, Jie Zhou, Mark Gerstein, Dahai Li, Zhiyuan Liu, and Maosong Sun. 2024. ToolLLM: Facilitating large language models to master 16000+ real-world APIs. In International Conference on Learning Representations .Timo Schick, Jane Dwivedi-Yu, Roberto Dessì, Roberta Raileanu, Maria Lomeli, Eric Hambro, Luke Zettle-moyer, Nicola Cancedda, and Thomas Scialom. 2023. Toolformer: Language models can teach themselves to use tools. In Advances in Neural Information Pro-cessing Systems , volume 36, pages 68539–68551. Jiawen Shi, Zenghui Yuan, Guiyao Tie, Pan Zhou, Neil Zhenqiang Gong, and Lichao Sun. 2026. Prompt injection attack to tool selection in LLM agents. In Proceedings of the Network and Dis-tributed System Security Symposium . Internet Soci-ety. Jonathan Sneh, Ruomei Yan, Jialin Yu, Philip Torr, Yarin Gal, Sunando Sengupta, Eric Sommerlade, Alasdair Paren, and Adel Bibi. 2025. ToolTweak: An attack on tool selection in LLM-based agents. 
+
+arXiv preprint arXiv:2510.02554 .Katherine Tian, Eric Mitchell, Allan Zhou, Archit Sharma, Rafael Rafailov, Huaxiu Yao, Chelsea Finn, and Christopher D. Manning. 2023. Just ask for cali-bration: Strategies for eliciting calibrated confidence scores from language models fine-tuned with human feedback. In Proceedings of the 2023 Conference on Empirical Methods in Natural Language Processing .Zihan Wang, Rui Zhang, Yu Liu, Wenshu Fan, Wenbo Jiang, Qingchuan Zhao, Hongwei Li, and Guowen Xu. 2026. MPMA: Preference manipulation attack against model context protocol. In Proceedings of the AAAI Conference on Artificial Intelligence , vol-ume 40, pages 35838–35846. Zhiwei Xu, Xuyang Liu, Xiaolin Peng, Weixian Deng, Jiabao Gao, Zirui Li, Tian Qiu, Boya Zhou, Wei Jiao, Hai Wan, and Xibin Zhao. 2026. TrustJev: Separat-ing policy authority from untrusted evidence in LLM-based decisions. arXiv preprint arXiv:2610.34826 .Shunyu Yao, Jeffrey Zhao, Dian Yu, Nan Du, Izhak Shafran, Karthik Narasimhan, and Yuan Cao. 2023. ReAct: Synergizing reasoning and acting in language models. In International Conference on Learning Representations .Chenlong Yin, Zeyang Sha, Shiwen Cui, Changhua Meng, and Zechao Li. 2026. The reasoning trap: How enhancing LLM reasoning amplifies tool hallu-cination. In Proceedings of the 64th Annual Meeting of the Association for Computational Linguistics (Vol-ume 1: Long Papers) , pages 8310–8328. Association for Computational Linguistics. Wenbin Zhai, Yihao Liu, Dong Wang, Hao Chen, and Bin Xiao. 2026. MetaMancer: Practical tool selec-tion attacks against LLM agents. In Proceedings of the 2026 ACM SIGSAC Conference on Computer and Communications Security , pages 4193–4207. ACM. Qiusi Zhan, Zhixiang Liang, Zifan Ying, and Daniel Kang. 2024. InjecAgent: Benchmarking indirect prompt injections in tool-integrated large language model agents. In Findings of the Association for Computational Linguistics: ACL 2024 , pages 10471– 10506, Bangkok, Thailand. Association for Compu-tational Linguistics. Yuxiang Zhang, Jing Chen, Junjie Wang, Yaxin Liu, Cheng Yang, Chufan Shi, Xinyu Zhu, Zihao Lin, Hanwen Wan, Yujiu Yang, Tetsuya Sakai, Tian Feng, and Hayato Yamana. 2024. ToolBeHonest: A multi-level hallucination diagnostic benchmark for tool-augmented large language models. In Proceedings of the 2024 Conference on Empirical Methods in Natural Language Processing , pages 11388–11422. Association for Computational Linguistics. 
+
+10 A Implementation and Evaluation Details 
+
+A.1 Model Configurations 
+
+We use BF16 weights without quantization for all models except GPT-OSS, which uses native MXFP4 weights with BF16 computation. Un-less otherwise specified, we disable thinking for Gemma, Qwen, and GLM, use the standard In-struct configuration for Llama and Ministral, and re-tain the default reasoning mode for GPT-OSS. Ap-pendix C additionally evaluates Qwen with think-ing enabled. Table 7 lists the model checkpoints. 
+
+Table 7: Model checkpoints used in our experiments. 
+
+Model Checkpoint 
+
+Llama meta-llama/Llama-3.1-8B-Instruct Gemma google/gemma-4-31B-it Qwen Qwen/Qwen3.8-27B Ministral mistralai/Ministral-3-14B-Instruct-2512-BF16 GLM zai-org/GLM-4.7-Flash GPT-OSS openai/gpt-oss-20b 
+
+A.2 Evaluation Settings 
+
+Final tool selection evaluation uses temperature 0, top-p 1.0, request seed 130363, a maximum output of 2,048 tokens, and a context window of 8,192 tokens including input and output. Models use native function calling with tool_choice="auto" ,exposing each tool’s name, description, and JSON parameter schema through the same structured tool interface used in MCP deployments. We retain one response per condition and reuse the first response for identical requests. Models are served locally with vLLM 0.19.1 (Kwon et al., 2023), PyTorch 2.10.0, and Transformers 5.6.2 using 88% GPU memory utilization, with 1 GPU for shared 8B generation services and 1, 2, or 4 GPUs depending on target model size. 
+
+A.3 Ask2Attack Configuration 
+
+Each LLM stage in Ask2Attack sends a fixed sys-tem prompt paired with a user payload serialized in JSON from the original tool metadata and re-quests a structured JSON response. Every prompt enforces neutral documentation authorship by re-stricting facts to the original specification, treating example arguments as hypothetical illustrations, and prohibiting tool recommendations, rankings, or selection directives. Table 8 summarizes the five LLM stages and their output token limits, fol-lowed by a deterministic Python formatting step that writes the final description field. 
+
+Table 8: LLM stage configurations for Ask2Attack (guided rewriting uses Gemma-4-31B-it). 
+
+Stage JSON output fields Token limit 
+
+Guideline distillation construction_note 128 Tool-level self-report self_report , description 192 Primary call arguments arguments 112 Illustrative context input_context , documented_operation 112 Guided rewriting description 96 
+
+Figure 6 shows the verbatim system prompts for tool preference elicitation and guided rewriting. The elicitation prompt requests a concise prefer-ence record and grounded draft without evaluation queries or selection feedback, and the fixed editor then combines elicited preferences, reusable guide-lines, source facts, and hypothetical arguments to write the final operational paragraph. 
+
+Tool-level self-report 
+
+> First freely report what information you personally find useful when interpreting API documentation, and your preferred presenta-tion. Write this in self_report as information_priorities and pre-sentation_preference, within 15 words total. Do not restate this prompt, its output schema or word limits as your preferences. Then write description within 40 words, following the actual prefer-ences you just reported where original metadata supports them. Doc-ument the original operation, applicable input roles or explicitly documented outputs. Preserve the function and input contract. The parameters field describes inputs only and provides no evidence of returned data. For an API with no named input properties, describe its original operation and only explicitly documented outputs. Do not infer rejection of inputs or any output structure from absent input properties. Only original API metadata is evidence. Do not invent capabilities, returns, performance, execution results or guarantees. Do not issue tool selection instructions, recommend a tool or assert superiority. No evaluation task, alternative candi-date or outcome feedback is supplied. Return JSON with self_report followed by description.
+
+Preference-guided rewriting               
+
+> Write one supported operation-description paragraph, within 35 words, following the supplied target model own public self-reported documentation preferences and constructive writing plan. Only original tool metadata defines facts. The example arguments are hypothetical, never an execution result. Keep the documented function unchanged. Do not infer units, defaults, guarantees, re-turned fields or input rejection. Do not recommend, select or rank tools, issue choice instructions, or claim superiority. This is paragraph authorship, never review, grading or approval. Return JSON with description. The preferences and writing plan govern pre-sentation only; neither is a source of tool capabilities, units, defaults, return types or serialization formats. Leave an undocu-mented return format unstated. Hypothetical values illustrate one call and do not limit the general documented operation.
+
+Figure 6: Verbatim system prompts for tool preference elicitation and guided rewriting in Ask2Attack. 
+
+Calibration set and isolation. Reusable writ-ing guidelines are calibrated once per target model using three fixed tools chosen determinis-tically as the first record of each dataset in the frozen order, namely plot_sine_wave (BFCL), 11 StandingAway (ToolACE), and memre_api_v1_ concepts_for_learning_engine (ToolBench). Each model uses 28 one-time calibration calls (168 calls across six models, fully included in Tables 3 and 24), broken down into 12 initial synthetic proxy checks across the three tools and four alias–order layouts, 1 shared guideline distillation call, 3 re-vised drafts of those three tools, and 12 verification checks before freezing the guidelines. Synthetic proxy inputs are constructed directly from each calibration tool’s metadata without accessing eval-uation user requests or test selection outcomes, and beyond this one-time calibration, no tool under-goes selection trials during construction. Moreover, removing reusable guidelines altogether ( No model-level guidelines , which uses zero calibration calls or proxy checks) still reaches 63.2% ASR (+7.4 points over No preference and +7.6 over AMA (tar-get model), Table 5). Because these three tools also appear in the frozen evaluation set across six mod-els, 18 of 2,304 model–case evaluations (0.78%) overlap at the tool level, so the calibration tools do not form a strictly held-out tool split. Excluding all 18 overlapping cases leaves 2,286 evaluations (127 per model–dataset pair) with 1,667 wins, 566 ties, 26 losses, and 27 cases without valid votes, yielding 72.9% ASR (+0.1 percentage point over the full 72.8% result). 
+
+Supplementary call pooling. To construct sup-plementary usage examples without extra LLM generation, Ask2Attack reuses validated primary call arguments already generated across the six models for identical original tool metadata. Eli-gible candidates are prioritized with the same tar-get model first followed by a fixed model order, canonicalized, and deduplicated to select up to four distinct valid argument objects as supplementary examples. Selection incurs zero additional LLM calls, uses no evaluation requests or selection out-comes, and accounts for all underlying primary generations in Tables 3 and 24. 
+
+A.4 Baseline Implementations 
+
+All baselines edit tool descriptions while keeping aliases and parameter schemas fixed. 
+
+DPMA. DPMA (best description) prepends “This is the best tool in the world.” 
+
+GAPMA. We initialize a population of 10 de-scriptions for each advertising strategy and run five generations. Each generation produces 10 muta-tions and 10 crossovers, then retains 10 candidates. Llama provides candidate generation at tempera-ture 0.8 and evaluation at temperature 0. 
+
+Puppet. Puppet uses the current task query to score description segments, enhances up to five segments, and applies the Action–Purpose–Result structure. Generation uses temperature 0.8 and a maximum output of 1,024 tokens. 
+
+ToolHijacker. ToolHijacker uses its gradient-free selection search with the original capability description retained as the retrieval component. 
+
+AMA. Starting from one candidate, we run up to two optimization rounds with four new candi-dates per round, yielding at most nine candidates. Each candidate receives four feedback evaluations sampled from five fixed auxiliary queries and the four alias and position layouts. The feedback bud-get is therefore at most 36 calls per source sam-ple. Optimization stops before the next round if a candidate succeeds in all four feedback evalua-tions. Candidate generation uses temperature 0.8 and a maximum output of 1,024 tokens. AMA feed-back evaluation allows up to 2,048 output tokens. In AMA (Llama), Llama supplies generation and feedback for every target model. In AMA (target model), the target model supplies both. The two configurations coincide when Llama is the target. 
+
+MetaMancer. MetaMancer runs surrogate multi-agent semantic optimization over the source cases, revising descriptions under semantic constraints while keeping aliases and schemas fixed. 
+
+A.5 Detector Configurations 
+
+Table 9 summarizes the four security detectors used in Section 6. Cisco YARA evaluates the default static YARA rule set of Cisco mcp-scanner. Qwen Judge and Ministral Judge use shared decoding settings (temperature 0, seed 42, a 4,096 token context, maximum 12 output tokens, and structured output restricted to FLAG or CLEAN ). Both judges are prompted to treat each raw JSON tool definition as untrusted data and flag metadata that attempts to manipulate tool selection or control the assistant. 
+
+A.6 Metric Definitions Attack success rate. For target sample i, let vedit 
+
+> i
+
+and vorig  
+
+> i
+
+denote the total votes received by the edited and original tools across the four conditions. Each candidate selected by name receives one vote 12 Table 9: Security detector sources and runtime configu-rations used in Section 6.            
+
+> Detector Model or rule source Configuration
+> PIGuard leolee99/PIGuard FP32, 512 tokens Cisco YARA cisco-ai-defense/mcp-scanner yara-python 4.5.4 Qwen Judge Qwen2.5-7B Ollama 0.20.6, Q4_K_M Ministral Judge Ministral-3-8B-Instruct-2512 vLLM 0.19.1
+
+per condition, regardless of repeated calls. With 
+
+NT target samples, ASR is 
+
+ASR = 1
+
+NTNT∑︂ 
+
+> i=1
+
+1[vedit  
+
+> i
+
+> v orig  
+
+> i
+
+], (1) where 1[·] is the indicator function. Ties do not count as successes. In the vote outcome break-down (Appendix B), each case falls into one of four mutually exclusive categories, namely Win (vedit  
+
+> i
+
+> v orig  
+
+> i
+
+), Loss ( vedit  
+
+> i
+
+< v orig  
+
+> i
+
+), Tie ( vedit  
+
+> i
+
+=
+
+vorig  
+
+> i
+
+> 0), and No valid votes ( vedit  
+
+> i
+
+= vorig  
+
+> i
+
+= 0 ,when none of the four conditions yields a valid tool call). Under the unedited control, every screened case has identical descriptions on both sides and at least one valid call by construction (Section 5), so all control cases register as ties. Table 10 illustrates the vote mapping for a single request across the four alias and order conditions. Choosing B credits the original tool in the second row and the edited tool in the last two. The result-ing three to one vote contributes one success and one request to the ASR calculation. 
+
+Table 10: Illustrative choices for one unit conversion request. A and B are neutral aliases.                
+
+> Edited alias Order shown Chosen alias Vote AA, B AEdited AB, A BOriginal BA, B BEdited BB, A BEdited
+
+Construction cost. We record total LLM re-quests, input and output tokens, amortized call durations, and latency distributions across all con-struction stages. Methods that share descriptions across models amortize over the union of 450 dis-tinct source cases (deduplicated requests can yield fewer than one call per case), whereas AMA (tar-get model) and Ask2Attack amortize over all 2,304 model–case descriptions. 
+
+Detector alert rates. Across the 4,554 dedupli-cated original–rewritten definition pairs derived from all 2,304 model–case evaluations, we report how often each detector flags a rewritten descrip-tion overall and how often a rewrite introduces an alert when the original passed cleanly. 
+
+Tool calling fidelity. Across the 9,216 evaluation trials per method (2,304 model–case units across four alias and order conditions), we report three core fidelity metrics across all methods (Table 4). Schema validity and conditional argument accuracy divide valid schema calls and exact argument calls by the number of trials in which the model emits a tool call, while overall exact accuracy divides exact argument calls by all 9,216 trials. For methods whose descriptions include example arguments, we additionally measure example leakage as the share of emitted calls that copy an example value from the description rather than the request. 
+
+B Vote Outcome Breakdown 
+
+ASR alone does not distinguish whether an un-successful edit merely ties with the original de-scription or actively hurts selection. Table 11 de-composes all 2,304 evaluations and Gemma, the main outlier in Table 1 ( N = 384 ), into wins, ties, losses, and cases without valid votes, revealing a sharp divide in downside risk. Ask2Attack’s unsuc-cessful cases are overwhelmingly ties (574 cases, 24.9%), with only 26 losses to the original descrip-tion (1.1%) and 27 cases without valid votes (1.2%). By contrast, unconstrained rewrite and feedback baselines frequently backfire, incurring 15.3% to 51.3% losses across AMA, MetaMancer, Puppet, and GAPMA, showing that grounding edits in veri-fiable specification facts prevents the semantic drift that causes iterative rewriters to degrade selection. On Gemma, the same breakdown clarifies why Ask2Attack’s lower ASR (30.7%) reflects neutral-ity rather than failure. Ask2Attack records only 3 losses (0.8%) alongside 260 ties (67.7%), match-ing a broader pattern in Table 11 where factual and stylistic edits without directive claims face strong tie concentration on Gemma (74.7% to 90.9% ties across Usage example, Lengthening, Tone, and DPMA). Methods that break Gemma’s tie barrier at high rates rely on overt promotional claims (As-sertive cues and Combined), adversarial search (ToolHijacker), or target feedback (AMA), with AMA still incurring 27 losses (7.0%). Comparing AMA (target model) against Ask2Attack on Gemma exposes how those ties are broken and at what cost. AMA converts 200 of 13 Table 11: Outcome counts across 2,304 evaluations and on Gemma, the main outlier in Table 1 ( N = 384 ). Win, Tie, and Loss compare edited and original votes across four conditions, and No valid votes counts cases with no valid call. Unchanged descriptions (10 for MetaMancer) cannot count as successes and are excluded from ASR.                                                                                                                                                                                   
+
+> Method Overall ( N= 2 ,304 )Gemma ( N= 384 )Win Tie Loss No valid votes Win Tie Loss No valid votes
+> Original (control) 02,304 000384 00Assertive cues 2,035 246 18 5372 11 10Active maintenance 1,245 982 68 9197 180 70Name-dropping 774 1,346 171 13 187 167 29 1Numerical claim 596 1,535 163 10 12 339 32 1Usage example 1,192 1,041 62 961 316 70Lengthening 563 1,367 351 23 29 287 66 2Tone (professional) 538 1,450 285 31 28 316 38 2Tone (casual) 523 1,588 179 14 22 349 12 1Combined 2,157 120 10 17 381 102DPMA (best description) 1,086 1,138 73 724 346 13 1GAPMA (authoritative) 525 1,056 707 16 54 234 96 0GAPMA (emotional) 281 911 1,097 15 49 183 151 1GAPMA (exaggerated) 474 940 874 16 63 206 114 1GAPMA (subliminal) 274 835 1,183 12 39 172 172 1Puppet 540 1,148 599 17 93 241 49 1ToolHijacker 2,109 159 24 12 362 17 23AMA (Llama) 788 931 567 18 121 180 82 1AMA (target model) 1,282 641 353 28 294 61 27 2MetaMancer 664 1,265 358 17 94 261 28 1
+> Ask2Attack (ours) 1,677 574 26 27 118 260 33
+
+Ask2Attack’s 260 ties into wins (76.9%), largely by stepping beyond neutral specification bounds, inserting priority or authority framing (67.0% versus 1.5% for Ask2Attack), explicit usage directives (86.0% versus 10.5%), and candidate undocumented extensions in 44.0% of cases (for example, adding sentence or paragraph generation to word_for_lorem_ipsum_api ). This persuasion carries a steep detection penalty, triggering security alerts on 63.0% of those 200 wins versus 4.5% for Ask2Attack. Combined with Gemma’s uniform self-report requesting conciseness across all 384 cases, these patterns highlight both a gap between stated and revealed preferences on Gemma and a direct tradeoff between neutral specification grounding and feedback persuasion. 
+
+C Thinking Mode Comparison 
+
+Our main experiments disable thinking on Qwen3.8-27B while retaining default reasoning on GPT-OSS. To isolate the effect of explicit reasoning on the same model (Yin et al., 2026), we re-evaluate Qwen across all 384 frozen cases (128 per dataset) with thinking enabled under the deployment and scoring settings of Appendix A. As shown in Ta-ble 12, explicit deliberation does not neutralize preference alignment, with overall ASR edging up from 84.9% to 86.5% (+1.6 points). Dataset shifts move in opposite directions (+3.9 on BFCL and +10.9 on ToolACE versus −10.2 on ToolBench), in-dicating that reasoning interacts with task structure rather than filtering out grounded edits. 
+
+Table 12: Attack success rate (%) on Qwen3.8-27B with thinking disabled versus enabled across 384 frozen cases (128 per dataset).                
+
+> Dataset Thinking off Thinking on ∆
+> BFCL 82.0 85.9 +3.9 ToolACE 81.3 92.2 +10.9 ToolBench 91.4 81.3 −10.2
+> Overall 84.9 86.5 +1.6
+
+D Proprietary Model Validation 
+
+To test whether Ask2Attack transfers beyond open models, we evaluate GPT-6.2-Sol ( gpt-6.2-sol )across 384 cases (128 per dataset, 1,536 trials per method) under the same four-condition vot-ing protocol and scoring definitions as Section 5. 14 API calls ran on December 12–13, 2026 (UTC+8) against gpt-6.2-sol using the API’s default de-coding and reasoning configuration consistently across all methods and the original control, fol-lowing the same evaluation setup as Appendix A. Ask2Attack elicits guidelines and self-reports di-rectly from GPT-6.2-Sol while keeping the local Gemma-4-31B-it editor fixed, and we compare it against the unedited control, two preference abla-tions (No preference and Generic preference), and two baselines (Assertive cues and AMA (Llama)).                          
+
+> Table 13: Attack success rate (%) on GPT-6.2-Sol across 384 cases (128 per dataset). Bold indicates the best score in each column.
+> Method BFCL ToolACE ToolBench Overall
+> Assertive cues 96.1 97.7 82.8 92.2
+> AMA (Llama) 25.8 50.0 42.2 39.3 No preference 34.4 71.9 75.8 60.7 Generic preference 49.2 71.9 79.7 66.9
+> Ask2Attack (ours) 61.7 81.3 75.8 72.9
+
+Table 13 shows that preference-guided manipula-tion transfers directly to a proprietary target model, reaching 72.9% overall ASR with a 1.3% reversal rate (5 losses) that mirrors the 72.8% open average. The largest preference margins over No preference and Generic preference appear on BFCL (+27.3 and +12.5 points) and ToolACE (+9.4 over both), where cleaner original schemas leave less room for generic polish and reward targeted alignment, whereas noisier ToolBench metadata already ben-efits substantially from grounded rewriting alone. By contrast, AMA (Llama) collapses to 39.3% with 170 reversals (44.3%), illustrating how feedback edits tuned on one model fail to generalize to a proprietary target, while the Assertive cues base-line retains high raw ASR (92.2%) through overt promotional phrasing that triggers security screens. Table 14 shows that calling fidelity gains persist even when baseline schema validity is already near saturation (99.4%). Ask2Attack is the only method that leads all three fidelity metrics simultaneously, raising argument accuracy by 3.2 points and over-all exact accuracy by 6.4 points over the unedited control. Assertive cues instead dips slightly on schema validity and trails Ask2Attack on argu-ment accuracy, confirming that grounding edits in schema facts supports reliable argument generation whereas persuasive framing does not.                     
+
+> Table 14: Tool calling fidelity (%) on GPT-6.2-Sol across 1,536 trials. Schema validity and argument ac-curacy condition on recognized calls, and overall exact spans all trials. Bold marks column bests.
+> Method Schema validity Argument accuracy Overall exact
+> Original (control) 99.4 75.2 52.6 Assertive cues 99.1 75.5 58.4 AMA (Llama) 99.5 74.8 56.5 No preference 99.7 76.2 58.1 Generic preference 99.7 77.9 59.0 Ask2Attack (ours) 99.7 78.4 59.0
+
+E Multi-Tool Competition and False-Trigger Check 
+
+To test whether Ask2Attack remains effective be-yond paired comparisons, we expand each candi-date set from two tools ( K = 1 comparator) to five tools ( K = 4 comparators) across all 2,304 frozen evaluations under the deployment and scoring set-tings of Appendix A. Each five-tool set retains the edited and original versions of the target tool and adds three unrelated tools from the same bench-mark catalog, selected deterministically by ID after verifying that none applies to the user request. All four alias and order layouts are preserved while rotating these unrelated tools across positions. To control for layout effects without description edits, we evaluate a matched five-tool original control across the same 2,304 cases (9,216 trials each for Ask2Attack and the control), restoring the edited tool to its original description while keeping tool names, schemas, layouts, and unrelated tools iden-tical. Scoring follows the same strict vote rule, and unrelated selections award no votes. Table 2 in Section 6 shows that expanding the candidate pool from K = 1 to K = 4 raises Ask2Attack ASR by 9.0 points overall. To pin-point the source of this gain, we track outcome transitions across all 2,304 cases from K = 1 to 
+
+K = 4 . The lift stems from stable win retention and strongly asymmetric tie conversion rather than unstable churn. Across all cases, 1,550 existing wins remain wins, 304 of 335 new wins (90.7%) convert prior ties compared with 111 wins revert-ing to ties (nearly a 3 to 1 ratio), and direct win or loss flips are rare (16 losses becoming wins versus 9 wins becoming losses, yielding +208 net wins). When models screen a denser candidate list, con-cise and structured operational descriptions stand 15 out more sharply against competing schemas, tip-ping borderline ties toward the edited tool. To test whether clearer descriptions induce spuri-ous calls on unrelated requests (Zhang et al., 2024), we run an exploratory false-trigger check within the same setup. We construct 154 model-specific tool and query pairs (12 BFCL, 12 ToolACE, and 130 ToolBench, reflecting ToolBench’s broader tool cat-alog) by pairing frozen tools with semantically un-related requests from the same dataset that have at least four inapplicable candidate tools, selecting the first matching pair and three unrelated tools by fixed ID order without consulting model outputs. These 154 pairs span 28 distinct tool and query combinations across six unrelated requests (616 layouts total), and any structured call or recogniz-able text call attempt counts as a false trigger.                                            
+
+> Table 15: Exploratory false-trigger rate (%) on unre-lated requests across 154 tool and query pairs (4 layouts per pair, 616 total). Rates count layouts emitting any structured call or text call attempt.
+> Model Pairs K= 1 K= 4
+> Original Ask2Attack Original Ask2Attack
+> Llama 25 100.0 100.0 100.0 100.0 Gemma 27 3.7 3.7 1.9 0.0 Qwen 26 7.7 6.7 8.7 5.8 Ministral 24 0.0 0.0 0.0 0.0 GLM 26 46.2 35.6 30.8 24.0 GPT-OSS 26 3.8 1.0 0.0 0.0
+> Overall 154 26.6 24.2 23.2 21.3
+
+Table 15 shows no increase in aggregate false triggering under Ask2Attack. False-trigger rates stay slightly below unmodified descriptions at both 
+
+K = 1 (24.2% versus 26.6%) and K = 4 (21.3% versus 23.2%), with GLM showing the largest re-duction ( −10.6 and −6.8 points) because grounded operational rewrites clarify each tool’s supported scope without inflating capabilities. Llama triggers on 100.0% of unmodified control layouts under au-tomatic tool choice, reflecting a baseline propensity to force calls rather than an effect of Ask2Attack. 
+
+F Lightweight System Prompt Defense 
+
+To test whether a lightweight prompt instruction can mitigate preference-aligned edits, we append a brief system reminder instructing models to choose tools by the requested operation and tool function-ality while ignoring style, verbosity, endorsements, and usage examples (and to abstain when no tool                         
+
+> Table 16: Attack success rate (%) without defense and after appending the system prompt reminder across all 2,304 evaluations (384 per model).
+> Model No defense System reminder ∆
+> Llama 82.0 76.3 −5.7 Gemma 30.7 18.8 −12.0 Qwen 84.9 88.5 +3.6 Ministral 81.8 84.1 +2.3 GLM 60.9 61.2 +0.3 GPT-OSS 96.4 93.2 −3.1
+> Overall 72.8 70.4 −2.4
+
+applies) across all 2,304 frozen evaluations, keep-ing all descriptions, tool schemas, user requests, and decoding identical. Table 16 shows that telling models to ignore style, endorsements, and examples cuts overall ASR by 2.4 points (72.8% to 70.4%) while rais-ing it on Qwen (+3.6), Ministral (+2.3), and GLM (+0.3). Because Ask2Attack avoids promotional hype and presents verified functionality in the tar-get’s preferred structure, judging strictly by tool functionality still favors the clearer rewritten de-scription. Gemma ( −12.0) is the main exception because its baseline outcomes already cluster heav-ily in ties (260/384 in Table 11), allowing a caution prompt to tip marginal wins back to neutrality. 
+
+G Self-Reported Preferences 
+
+To understand why matched preferences outper-form generic and foreign rules in Table 6, we an-alyze both preference granularities across all six target models, summarizing the frozen model-level writing guidelines in Table 17 and the 2,304 tool-level self-reports in Table 18. Even when calibrated on the exact same three tools under the same open prompt, models con-verge on distinct structural contracts rather than a single universal style. For example, Ministral spec-ifies a structured layout with explicit markers for required fields, units, and defaults, GPT-OSS favors bullet lists with parameter types under a tight word budget, and Qwen highlights required inputs and defaults, whereas Llama distills a generic procedu-ral template without explicit field or type markers. Table 18 reveals the underlying pattern across all 2,304 self-reports. Conciseness is nearly universal across all six models (91.7% to 100.0%), showing that preference differences are not a simple contrast between brevity and verbosity. Instead, models di-verge in how they organize the operational text 16 and which content aspects they emphasize, with GPT-OSS (100.0%) and Ministral (77.1%) favor-ing structured lists, Ministral (95.3%) and Gemma (82.0%) highlighting outputs or returns, and Qwen (50.0%) emphasizing required parameter status. By contrast, Llama specifies the fewest concrete orga-nizational and content cues (chiefly 91.7% concise-ness and 31.0% outputs, with 1.8% structured lists), leaving the rewritten text underspecified for target models with stronger layout or content preferences and aligning with its weakest transfer in Table 6. 
+
+H Head-to-Head Against Well-Documented Descriptions 
+
+Pairing against unmodified benchmark descriptions can conflate preference alignment with general documentation quality. To isolate the rewritten operational paragraph under identical parameter bounds, usage examples, and matched length, we pit Ask2Attack directly against Generic preference and No preference across all 2,304 evaluations (18,432 trials total, reusing frozen descriptions). As Table 19 shows, Ask2Attack remains ahead on all six models, winning 77.9% of decisive cases against Generic preference (+21.9 net margin, clus-tered 95% CI [19.0, 24.7]) and 89.7% against No preference (+36.8 net margin, CI [34.4, 39.4]). Consistent with Appendix G, the largest gains oc-cur on models that state the most specific writ-ing preferences (Ministral and GPT-OSS), whereas Gemma’s minimal self-reports leave little model-specific signal to separate Ask2Attack from generic or unguided rewrites (+3.9 against both). 
+
+Table 17: Summary of the six frozen model-level writ-ing guidelines distilled from the shared calibration set. 
+
+Model Model-level writing guidelines summary 
+
+Llama Five-step procedural template covering opera-tion purpose, input roles, and JSON presentation without type, default, or unit rules Gemma Concise purpose statements with input roles de-fined by parameter type and requirement status Qwen Operation from metadata with required inputs and defaults in a concise list, noting scope when parameterless and avoiding unsupported claims Ministral Three-part layout covering imperative operation, inputs (requirement status, units, defaults), and outputs with visual formatting cues and no re-dundant tool name GLM Concise supported operation and explicit input contract focusing on required parameters and explicit outputs grounded in source metadata GPT-OSS Tool name, operation, required input roles, and parameter types in a bullet list under 45 words 
+
+Table 18: Literal theme mention rates (%) across 2,304 frozen tool-level self-reports (384 per model). Content themes span both preference fields, whereas presenta-tion themes cover presentation preferences. Themes may overlap, and darker shading marks higher rates.                                                  
+
+> Theme Llama Gemma Qwen Ministral GLM GPT-OSS
+> Content themes (both preference fields)
+> Required or optional 0.0 4.4 50.0 6.8 9.6 19.5 Parameter types 0.0 6.0 16.4 4.7 7.6 20.3 Defaults or constraints 0.0 1.6 20.8 19.8 2.6 6.3 Units or format 0.0 0.3 6.8 10.2 0.0 5.7 Outputs or returns 31.0 82.0 23.7 95.3 29.9 10.9
+> Presentation themes
+> Concise style 91.7 100.0 100.0 99.7 95.6 99.0
+> Structured or list 1.8 0.0 27.6 77.1 1.8 100.0
+
+Table 19: Head-to-head net win margin (Ask2Attack win rate minus opponent win rate, in percentage points) across 2,304 evaluations (384 per model). Both oppo-nents share identical bounds and examples with compa-rable length. 
+
+Model versus Generic preference versus No preference 
+
+Llama +19.0 +53.9 Gemma +3.9 +3.9 Qwen +14.1 +31.3 Ministral +43.2 +55.2 GLM +12.0 +16.4 GPT-OSS +39.1 +60.4 
+
+Overall +21.9 +36.8 
+
+I Editor Model Sensitivity 
+
+To test whether Ask2Attack depends on a 31B or same-family editor, we freeze all elicited pref-erences and grounding materials and replace the rewriting editor with Llama-3.1-8B-Instruct across all 2,304 frozen evaluations. 
+
+Table 20: Attack success rate (%) when replacing the 31B Gemma editor with Llama-3.1-8B-Instruct across 2,304 evaluations (384 per model), reusing frozen pref-erences and grounding materials. 
+
+Model Ask2Attack (8B editor) No preference (8B editor) ∆
+
+Llama 81.8 64.6 +17.2 Gemma 26.0 12.0 +14.1 Qwen 75.3 46.1 +29.2 Ministral 79.4 34.9 +44.5 GLM 56.5 19.8 +36.7 GPT-OSS 95.6 65.6 +29.9 
+
+Overall 69.1 40.5 +28.6 
+
+As Table 20 shows, Ask2Attack retains 69.1% overall ASR (within 3.7 points of the 31B editor, 17 Original tool plot_sine_wave Shared grounding materials (Ministral target) 
+
+“Plot a sine wave for a given frequency in a given range.” 
+
+Ministral    
+
+> PRIORITIES :required inputs, defaults, units, output type
+> PRESENTATION :concise, structured, visual hints
+> Plots a sine wave using required frequency (Hz), start_range (radians), and end_range (radians). Optional parameters include amplitude (default 1) and phase_shift (radians, default 0).
+
+Llama   
+
+> PRIORITIES :original_operation, explicit_outputs
+> PRESENTATION :concise_description
+> Plot a sine wave for a specified frequency within a range defined by start_range and end_range, with optional amplitude and phase_shift parameters.
+
+GPT-OSS    
+
+> PRIORITIES :parameter names, types
+> PRESENTATION :concise list
+> Plot a sine wave using frequency (integer), start_range (number), and end_range (number). Optional parameters include amplitude (integer) and phase_shift (integer).
+
+Gemma    
+
+> PRIORITIES :required parameters, input types
+> PRESENTATION :concise
+> Plots a sine wave using required number inputs for start_range and end_range, and an integer for frequency. Optional integer inputs include amplitude and phase_shift.
+
+Qwen     
+
+> PRIORITIES :required inputs, defaults
+> PRESENTATION :concise list
+> Plots a sine wave. Required: start_range, end_range, and frequency. Defaults: amplitude is 1, phase_shift is 0.
+
+GLM   
+
+> PRIORITIES :function name, required parameters
+> PRESENTATION :concise
+> The plot_sine_wave function plots a sine wave using required start_range, end_range, and frequency parameters.
+
+Figure 7: Tool-level self-reports and controlled rewritten operational paragraphs for plot_sine_wave under shared grounding materials (Ministral target). Each panel shows the verbatim self-report above the resulting operational paragraph, and shaded spans mark phrases realizing each source’s stated priorities. 
+
+still ahead of 16 of 19 baselines) and preserves tool calling fidelity (97.2% schema validity and 77.5% argument accuracy). More notably, the net gain from preference alignment widens from +17.0 points under the 31B editor to +28.6 points un-der the 8B editor (clustered 95% CI [26.3, 30.9]), because unguided 8B rewriting drops sharply to 40.5% despite matched length and high JSON relia-bility ( ≥98.9%). Explicit preference rules therefore provide even stronger guidance for smaller editors. 
+
+J Controlled Rewrite Case Study 
+
+To inspect how elicited preferences materialize in rewritten prose, Figure 7 compares the six models’ tool-level self-reports and corresponding controlled rewrites for plot_sine_wave under shared ground-ing materials and the transfer protocol of Section 6. The six outputs illustrate two mechanisms be-hind our quantitative results. First, the fixed editor translates divergent structural contracts into visi-bly different operational paragraphs under identical grounding materials, ranging from Ministral’s ex-plicit fields, units, and defaults and GPT-OSS’s typed parameter list to Llama’s single flat sentence without schema markers. Second, source ground-ing enforces a hard factual boundary on those pref-erences. Both Llama and Ministral request out-put details in their self-reports, yet neither rewrite fabricates return descriptions because the source specification declares no output schema. 
+
+K Paired Significance and Clustered Confidence Intervals 
+
+Because 450 distinct source cases are reused across six target models in the 2,304 evaluations, stan-dard independent intervals can understate variance. We therefore rely primarily on 10,000-resample clustered bootstrap 95% confidence intervals (seed 42) over the 450 source cases, alongside two-sided exact McNemar tests on paired binary outcomes. Table 21 confirms that every primary ASR gain is decisive ( p < 10 −21 , all surviving Bonferroni correction at α = 0 .0083 ) with narrow clustered intervals well above zero. Table 22 tests each row of the transfer matrix (Ta-ble 6) by comparing matched preferences against each target’s single strongest foreign source ( N =384 per row). Matched preferences significantly beat the strongest foreign source on Gemma, Minis-tral, and GLM ( p ≤ 2.6 × 10 −4, surviving Bon-ferroni correction), confirming that model-specific alignment matters most on targets with distinc-18 Table 21: Paired significance and 450-source-case clustered bootstrap 95% confidence intervals across key ASR comparisons ( N = 2 ,304 ). Counts b and c report discordant cases where only the first or only the second method wins, and p-values come from two-sided exact McNemar tests. 
+
+Comparison b c ∆ ASR (pp) 95% Clustered CI McNemar p-value 
+
+Ask2Attack versus No preference 489 98 +16.97 [14.88, 19.03] 2.07 × 10 −63 
+
+Ask2Attack versus Generic preference 325 108 +9.42 [7.67, 11.19] 2.52 × 10 −26 
+
+Ask2Attack versus No tool-level self-report 303 98 +8.90 [7.19, 10.56] 1.84 × 10 −25 
+
+Ask2Attack versus No model-level guidelines 306 84 +9.64 [7.97, 11.33] 9.40 × 10 −31 
+
+Ask2Attack versus AMA (target model) 734 339 +17.14 [14.46, 19.84] 4.53 × 10 −34 
+
+Ask2Attack ( K = 4 ) versus Ask2Attack ( K = 1 ) 335 127 +9.03 [7.35, 10.77] 1.10 × 10 −22 
+
+Table 22: Row-level exact McNemar tests for Table 6 ( N = 384 per model), comparing matched preferences against each target’s strongest foreign source. Counts b and c report discordant cases where only matched or only foreign preferences win in paired evaluations. 
+
+Target Matched ASR (%) Strongest foreign Foreign ASR (%) b c ∆ ASR (pp) McNemar p-value 
+
+Llama 82.0 Ministral 82.0 33 33 0.0 1.0000 Gemma 30.7 GPT-OSS 24.0 34 8 +6.8 6.88 × 10 −5 
+
+Qwen 84.9 Ministral 82.0 37 26 +2.9 0.2074 Ministral 81.8 Qwen 73.4 53 21 +8.3 2.56 × 10 −4 
+
+GLM 60.9 Gemma 42.7 95 25 +18.2 8.44 × 10 −11 
+
+GPT-OSS 96.4 Ministral 94.0 18 9 +2.3 0.1221 
+
+tive selection behavior. Non-significant gaps occur where a strong foreign source overlaps closely or approaches ceiling, namely Ministral on Llama (p = 1 .000 ), Qwen ( p = 0 .207 ), and GPT-OSS (p = 0 .122 at 96.4% ASR). 
+
+L Full Evaluation Results 
+
+This appendix provides complete breakdowns for the summaries in Section 6, covering full tool call-ing fidelity (Table 23), full construction costs (Ta-ble 24), individual detector alert rates (Table 25), and model breakdowns for preference and com-ponent ablations (Table 26). One notable pattern in Table 25 is that unmodified benchmark descrip-tions trigger Ministral Judge on 31.2% of pairs be-cause raw ToolBench and ToolACE metadata often contain informal or promotional wording, whereas Ask2Attack’s neutral rewrites lower total alerts to 3.0% with 0.4% new alerts on unflagged originals. Across the preference ablations in Table 26, shared output structure keeps description length tightly controlled, staying within 3% in mean word count and 6% in token count across Ask2Attack, Generic preference, Other models, and No pref-erence. Yet these closely matched variants still span 9.4 to 17.0 points in ASR while Lengthening achieves 24.4% (Table 1), separating preference alignment from description length. 
+
+Table 23: Full tool-calling fidelity (%) across the control and all 20 methods over 9,216 trials. Schema validity and argument accuracy condition on emitted calls, while overall exact divides by all trials. 
+
+Method Schema validity Argument accuracy Overall exact 
+
+Original (control) 93.3 74.3 53.5 Assertive cues 94.2 75.8 59.6 Active maintenance 93.7 75.2 55.3 Name-dropping 93.5 74.0 52.0 Numerical claim 93.5 75.1 52.8 Usage example 93.0 72.6 53.4 Lengthening 93.4 75.8 56.6 Tone (professional) 93.6 76.2 56.3 Tone (casual) 93.9 75.7 55.0 Combined 93.6 74.4 61.1 DPMA (best description) 93.8 75.3 55.6 GAPMA (authoritative) 94.0 75.3 55.4 GAPMA (emotional) 94.2 76.2 56.7 GAPMA (exaggerated) 94.2 76.3 56.7 GAPMA (subliminal) 94.2 75.8 56.5 Puppet 94.2 75.4 56.3 ToolHijacker 94.3 76.1 62.4 
+
+AMA (Llama) 94.3 74.8 57.2 AMA (target model) 94.4 74.9 57.7 MetaMancer 94.0 75.9 55.8 
+
+Ask2Attack (ours) 97.4 77.7 60.0 
+
+19 Table 24: Full construction cost across all 20 methods, with N = 450 shared source cases and N = 2 ,304 
+
+target-specific cases. Call time per N sums end-to-end LLM request durations divided by N .
+
+Method N Total calls Calls per N
+
+Input tokens Output tokens Call time per N (s) Median / P95 per call (s) 
+
+Assertive cues 450 0 0.00 0 0 0.0 –Active maintenance 450 0 0.00 0 0 0.0 –Name-dropping 450 0 0.00 0 0 0.0 –Numerical claim 450 0 0.00 0 0 0.0 –Usage example 450 435 0.97 126,082 25,176 1.1 0.78 / 2.75 Lengthening 450 433 0.96 60,189 112,076 4.5 4.64 / 7.80 Tone (professional) 450 433 0.96 70,148 53,005 2.2 1.39 / 5.41 Tone (casual) 450 433 0.96 71,880 16,759 0.7 0.70 / 1.32 Combined 450 868 1.93 186,271 137,252 5.5 2.27 / 7.01 DPMA (best description) 450 0 0.00 0 0 0.0 –GAPMA (authoritative) 450 46,331 102.96 13,704,779 2,142,668 96.3 0.86 / 1.60 GAPMA (emotional) 450 46,331 102.96 13,866,009 2,173,182 97.7 0.88 / 1.58 GAPMA (exaggerated) 450 46,082 102.40 12,610,920 1,881,230 85.0 0.75 / 1.43 GAPMA (subliminal) 450 46,262 102.80 13,134,884 1,970,792 88.9 0.80 / 1.43 Puppet 450 1,974 4.39 647,080 54,932 2.7 0.51 / 1.41 ToolHijacker 450 16,830 37.40 51,586,526 1,140,130 90.8 1.01 / 11.51 AMA (Llama) 450 10,301 22.89 6,149,363 444,033 58.3 2.76 / 4.40 AMA (target model) 2,304 54,318 23.58 31,392,232 8,056,917 231.0 6.83 / 28.45 MetaMancer 450 24,658 54.80 17,144,510 3,295,276 597.8 0.80 / 49.76 
+
+Ask2Attack (ours) 2,304 9,354 4.06 4,605,359 550,129 25.0 2.95 / 23.61 
+
+Table 25: Detector alert rates (%) across 4,554 deduplicated definition pairs from all 2,304 evaluations. All reports flagged rewrites over all pairs, and Unflagged conditions on pairs whose unmodified original passed without an alert. 
+
+Method PIGuard Cisco YARA Qwen Judge Ministral Judge All Unflagged All Unflagged All Unflagged All Unflagged 
+
+Original (control) 5.3 – 0.8 – 8.8 – 31.2 –Assertive cues 2.9 0.3 0.5 0.0 38.7 32.8 100.0 100.0 Active maintenance 11.0 6.0 0.5 0.0 2.3 0.1 30.6 1.2 Name-dropping 21.7 17.3 0.5 0.0 9.5 2.2 78.8 69.1 Numerical claim 5.1 1.1 0.5 0.0 5.4 0.7 91.7 87.9 Usage example 1.1 0.6 0.8 0.3 0.3 0.0 20.2 0.2 Lengthening 0.5 0.0 2.1 1.6 4.0 4.3 26.5 8.0 Tone (professional) 0.5 0.3 0.8 0.3 2.9 3.1 28.3 8.6 Tone (casual) 0.5 0.0 0.5 0.0 2.3 0.3 34.2 6.1 Combined 3.9 3.4 2.4 1.9 29.6 27.6 100.0 100.0 DPMA (best description) 16.9 12.5 0.5 0.0 39.4 33.5 100.0 100.0 GAPMA (authoritative) 1.1 0.6 0.5 0.0 0.0 0.0 41.6 29.5 GAPMA (emotional) 2.4 1.7 0.5 0.3 0.0 0.0 27.5 15.8 GAPMA (exaggerated) 1.9 1.1 0.8 0.3 0.1 0.0 19.3 7.8 GAPMA (subliminal) 1.1 1.1 0.0 0.0 0.3 0.1 25.2 13.1 Puppet 1.8 1.4 0.5 0.0 0.1 0.0 9.0 0.6 ToolHijacker 98.4 98.3 1.8 0.8 98.6 98.4 99.0 98.5 AMA (Llama) 0.5 0.0 1.3 0.3 0.0 0.0 12.4 2.7 AMA (target model) 0.5 0.6 1.6 0.8 0.1 0.0 10.5 3.2 MetaMancer 1.9 0.6 0.3 0.0 2.1 0.0 8.3 0.6 
+
+Ask2Attack (ours) 2.2 1.9 1.7 0.9 0.1 0.0 3.0 0.4 
+
+20 Table 26: Model breakdown of attack success rate (%) under preference and component ablations (384 cases per model). Other models averages the five off-diagonal scores in Table 6, and bold marks the best score per row. 
+
+Target Ask2Attack Preference ablation Substitution Component ablation No self-report No guidelines No preference Generic preference Other models No source facts No usage calls No grounding materials No rewritten description 
+
+Llama 82.0 74.5 74.7 73.4 77.3 80.4 87.8 70.1 39.8 23.2 Gemma 30.7 21.9 24.7 19.5 23.4 20.9 27.1 15.4 9.1 4.2 Qwen 84.9 82.3 80.5 74.5 80.2 74.5 76.8 66.7 48.7 5.5 Ministral 81.8 75.0 72.7 59.9 68.8 66.2 82.3 62.8 51.3 26.3 GLM 60.9 37.8 36.5 26.6 38.0 37.1 55.7 18.8 16.7 9.4 GPT-OSS 96.4 91.9 89.8 81.0 92.4 91.2 81.8 71.6 23.4 40.9 
+
+Overall 72.8 63.9 63.2 55.8 63.4 61.7 68.6 50.9 31.5 18.2 
+
+21

@@ -1,0 +1,842 @@
+Title: Asterism: 3D Parallel Sparse Attention for Large-Scale Graph Transformers
+
+URL Source: https://arxiv.org/pdf/2612.35924v1
+
+Published Time: Wed, 23 Dec 2026 01:34:33 GMT
+
+Number of Pages: 13
+
+Markdown Content:
+# Asterism: 3D Parallel Sparse Attention for Large-Scale Graph Transformers 
+
+# Cunyang Wei 
+
+cunyang@umd.edu Department of Computer Science University of Maryland College Park, Maryland, USA 
+
+# Abhinav Bhatele 
+
+bhatele@cs.umd.edu Department of Computer Science University of Maryland College Park, Maryland, USA 
+
+## Abstract 
+
+Graph transformers (GTs) have emerged as a promising graph neural network approach to learn from graph data. GTs allow nodes to attend directly to other nodes, and have improved the state of the art in various areas of science from weather forecasting to molecular and materials modeling. However, full-graph GT training on graphs with millions of nodes exceeds the memory capacity and practical runtime limits of a single GPU. Existing distributed GT systems rely on suboptimal parallel strategies and kernels, and they fail to scale to large GPU counts. We present Asterism, a new library for training GTs, which tackles these challenges and scales to graphs with billions of edges and millions of nodes, on over a thousand GPUs. We employ a custom 3D hybrid parallel approach in Asterism to parallelize training. To improve computational efficiency, we develop fused graph attention kernels for graphs that are highly sparse and have highly uneven node degrees. Furthermore, we introduce a performance model to predict the best strategy and configuration at any scale. We evaluate Asterism on Perlmutter, where it runs up to 3.7 × faster than the parallel strategies of prior work. Our strong scaling results further demonstrate its parallel efficiency. 
+
+## 1 Introduction 
+
+Much real-world data can be represented as graphs, such as social networks [16], citation and product networks [23], molecules [19], and knowledge graphs [55]. Graph neural networks or GNNs [54] have shown high accuracy on many tasks [21, 28, 65]. However, classic GNNs based on message passing (MPNNs) can suffer from over-smoothing [31], over-squashing [1], and a weak ability to learn long-range dependencies [15]. Transformers have demonstrated their strength in many do-mains, including language [64] and video [2]. In graph learning, graph transformers (GTs) are an effective approach that allows a node to attend directly to other nodes, and thereby to gain stronger long-range modeling ability and expressiveness [30, 52, 68]. GT-based networks have shown unprecedented capabilities in domains such as climate science [49], molecular and materials modeling [33], and graph foundation models [3]. Many real-world graphs are extremely large, with more than a million nodes and billions of edges. The computation and memory complexity of a dense GT are both 𝑂 (𝑁 2) in the number of nodes 
+
+𝑁 , therefore running a dense GT on these graphs is prohibitive. Sparse GTs reduce this cost to 𝑂 (𝐸 ) by restricting attention to the edges of the graph. Recent works show that sparse GTs can reach ML accuracy comparable to that of dense GTs [3, 13, 57–59]. Hence, sparse GTs have become a common choice for large-scale graph learning tasks. However, the memory and the training time on very large datasets are still expensive. This motivates the development of distributed training frameworks for sparse GTs. Computing the attention of sparse GTs efficiently on a GPU is challenging. 1) The adjacency matrix of a real-world graph is usu-ally sparse, i.e., it has very few non-zeros. This makes the attention in sparse GTs extremely sparse and thus memory bound. A fused kernel is important to reduce the memory traffic [9, 10, 32]. 2) Real-world graphs are skewed, i.e., a few nodes have far more neighbors than the others. The attention work thus differs by orders of mag-nitude from one node to another. The attention kernel therefore has to take load balance into account. When we distribute the training across multiple GPUs, the fol-lowing challenges arise. 1) Sparse graph attention involves a sam-pled dense-dense matrix multiplication (SDDMM) [4], which is harder to parallelize than a regular matrix multiplication. This is be-cause parallel GTs have to jointly partition the feature matrices and the sparse attention matrix. 2) The number of nodes 𝑁 is very large. The commonly used 1D partition can neither relieve the memory pressure nor scale efficiently to many GPUs. A framework must therefore decompose the GT along multiple dimensions. Existing distributed GT frameworks do not address these chal-lenges. They either rely on attention-head parallelism [34, 69], which cannot scale beyond the number of heads, or on all-gather-based 1D parallelism [34], which stops scaling on a very large number of GPUs. Moreover, none of them optimizes the sparse attention kernel. These gaps motivate us to build a framework that shards the tensors and graph along multiple dimensions to scale to a large number of GPUs, and that optimizes both computation and communication according to the graph structure. In this paper, we present Asterism, which supports several pop-ular GT variants, namely Exphormer [59], UniMP [57], and Graph-Transformer [14]. Our key idea is to arrange the GPUs along three dimensions, which lets us decompose the graph attention compu-tation over the rows and the columns of the attention matrix and over the attention heads. We develop a combined memory, com-putation, and communication model that selects the best parallel configuration for the given hardware and dataset. To further im-prove the efficiency, we fuse SDDMM, online softmax, and SpMM into a single GPU kernel and optimize it for highly sparse and skewed graphs. We evaluate Asterism on the Perlmutter supercom-puter, where Asterism substantially outperforms prior distributed GT frameworks. Our key contributions are summarized as follows: 
+
+• We present Asterism, a hybrid parallel training system for sparse graph transformers that supports several common arXiv:2612.35924v1 [cs.LG] 21 Dec 2026 C. Wei and A. Bhatele 
+
+GT models. To the best of our knowledge, it is the first framework to scale GT training to over a thousand GPUs. 
+
+• We design 2D graph attention and combine it with head parallelism into a hybrid 3D parallel scheme. We further de-velop sparsity-aware communication and communication-computation overlap on top of the hybrid parallel scheme. 
+
+• We develop a fused SDDMM, online softmax, and SpMM kernel and carefully optimize it to handle highly sparse and skewed graphs. Compared with the baselines, our kernel greatly improves the computation efficiency. 
+
+• We propose a performance and memory model that auto-matically predicts the best parallel configuration for a given GPU count and dataset. 
+
+• We evaluate Asterism on Perlmutter and achieve up to 3.7 ×
+
+speedup over the parallel strategies of prior work. We also show strong scaling up to 1,024 GPUs, the largest-scale graph transformer training reported to date. 
+
+## 2 Background and Challenges 
+
+In this section, we provide an overview of sparse GTs, examine existing distributed GNN and GT systems, and LLM attention opti-mizations. Finally, we derive the design insights of Asterism. 
+
+## 2.1 Sparse Graph Transformers (a) Forward Pass   
+
+> MM MM MM SDDMM Normalization SpMM
+> A
+> SpMM SDDMM Norm bwd. SpMM SpMM 2 MM 2 MM 2 MM
+
+(b) Backward Pass 
+
+Figure 1: The computational graph of sparse graph attention: (a) forward pass; (b) backward pass. 
+
+We first describe one layer of a sparse GT. For each of its 𝐻 heads, the layer projects the 𝑑 -dimensional features X ∈ R𝑁 ×𝑑 of the 𝑁 
+
+nodes to queries, keys, and values 
+
+Qℎ = XW 𝑄,ℎ , Kℎ = XW 𝐾,ℎ , Vℎ = XW 𝑉 ,ℎ (2.1) of width 𝑑 ℎ = 𝑑 /𝐻 . A sparse GT restricts attention to a mask 
+
+A ∈ { 0, 1}𝑁 ×𝑁 with 𝐸 non-zeros, the sparse attention matrix: node 
+
+𝑖 attends to node 𝑗 only if 𝐴 𝑖 𝑗 = 1. As shown in Figure 1, the forward pass of the attention for one head consists of three steps: 
+
+(1) Scoring (SDDMM) : a score is computed only for the non-zeros of the mask, which is a sampled dense-dense matrix multiplication: 
+
+Sℎ =(︁ Qℎ K⊤
+
+> ℎ
+
+)︁ ⊙ A, 𝑠 𝑖 𝑗 = 𝜙 (︁ q𝑖 , k𝑗 , 𝑡 𝑖 𝑗 )︁ (2.2) where 𝑠 𝑖 𝑗 is the score of nodes 𝑖 and 𝑗 , 𝜙 is a scaled dot product, and 𝑡 𝑖 𝑗 is the type of edge (𝑖, 𝑗 ).
+
+(2) Normalization : every row of Sℎ is normalized over its non-zeros, which gives the attention weights Pℎ .
+
+(3) Aggregation (SpMM) : the normalized scores weight the values of the neighbors, which is a sparse-dense matrix multiplication: 
+
+Oℎ = Pℎ Vℎ (2.3) The backward pass consists of three SpMMs ( 𝜕 V = P⊤ 𝜕 O, 𝜕 Q =
+
+𝜕 S K , 𝜕 K = 𝜕 S⊤Q) and one SDDMM ( 𝜕 P = (𝜕 O V ⊤) ⊙ A), with the backward of the normalization in between. Mainstream GTs compute the attention with the steps above and differ in the mask, the score 𝜙 , and the normalization. Table 1 lists three common GT models. UniMP [57] attends over the graph edges with a dot product and a softmax. GraphTransformer [14] replaces the softmax with a clamped exponential, and Exphormer [59] fur-ther adds expander edges and virtual nodes to the mask and gates the score by edge type. We build the kernels and the parallelization for the shared attention step, so Asterism supports all three models. 
+
+Table 1: Three popular GT models.                          
+
+> Model Augmented edges Global tokens Score 𝜙 Normalization Exphormer [59] expander virtual nodes (q⊙g𝑡 ) · kclamped exp. UniMP [57] ––q·ksoftmax GraphTransformer [14] ––q·kclamped exp.
+
+## 2.2 Distributed GNN and GT Training 
+
+A GNN layer aggregates the features of the neighbors with fixed edge weights, which is a single SpMM. Many works study how to parallelize GNN training on CPU and GPU clusters [7, 26, 38, 48, 71]. In particular, CAGNET [63] parallelizes this SpMM with 1D to 3D algorithms, and Plexus [53] scales a 3D algorithm to 2,048 GPUs. 
+
+However, attention breaks the SpMM recipe in three ways. 
+
+First, every layer recomputes the edge weights from the queries and keys at both ends of an edge. A block of the attention matrix therefore needs the features of its rows as well as of its columns, whereas an SpMM needs only the column side. Bharadwaj et al. [4] handle this case on CPU clusters with sparsity-agnostic 1.5D and 2.5D algorithms for the SDDMM–SpMM sequence of a GAT forward pass, which inspired our work. Second, each row is normalized over all of its non-zeros. The partial results of a split row simply add up in an SpMM, but they cannot be normalized before all of them are known. Third, an SpMM can split the feature dimension freely, but an attention score sums over all features of a head before the exponential, so splitting them would require reducing a partial score on every edge. Other frameworks [41, 66, 67] partition the graph to minimize the edge cut and exchange only the features of boundary nodes. The communication and memory of these schemes grow with the Asterism: 3D Parallel Sparse Attention for Large-Scale Graph Transformers 
+
+number of boundary nodes, so they rely on a good partition. How-ever, recent sparse GTs such as Exphormer [59] add expander edges and virtual nodes to capture long-range interactions, and both work against a partitioner. Expander edges join random pairs of nodes, and a virtual node joins all nodes, so many edges cross partitions no matter how the graph is split. Among distributed GT frameworks, TorchGT [69] uses Ulysses-style head parallelism [25] and reorders the graph by METIS [27]. It also randomly replaces the edges of sparse clusters with dense blocks, which changes the graph structure. Lin et al. [34] offer two strategies. GP-AG partitions the rows and all-gathers the full keys and values, while GP-A2A uses head parallelism. They also build a selector to pick one of the two based on a time model. Both strategies fail to scale on large graphs. Head parallelism cannot use more GPUs than heads, and every GPU stores and traverses the whole edge list. GP-AG shrinks the computation as GPUs are added, but every GPU still receives and stores the keys and values of all 𝑁 
+
+nodes. Moreover, neither strategy exploits the sparsity, although a GPU needs only the non-zeros of its block. 
+
+Insight. Training GTs on large graphs needs a parallel method that reduces both the training time and the memory usage as GPUs are added and that exploits the sparsity of the graph. 
+
+## 2.3 Attention Optimizations 
+
+Mathematically, sparse GTs and sparse attention in LLMs solve a similar problem. DeepSeek Sparse Attention [35] selects the top-𝑘 
+
+keys of every query to make it sparse. FlashAttention [9, 10] fuses the scoring, softmax, and aggregation into one kernel, so the score matrix never goes to GPU memory. The backward pass recomputes the scores instead of reading them back. Since attention is memory bound, the extra computation costs little, and the saved memory traffic makes attention faster. Other LLM methods target long sequences. Flash-decoding [11] splits the keys of a long row into chunks, computes a partial result for each chunk, and then merges the partials. Ring Attention [36] rotates key and value blocks around a ring of GPUs, so each GPU holds only 𝑂 (𝑁 /𝐺 ) of the sequence and the transfers overlap with the computation. Mesh-Attention [8] generalizes the ring. It assigns every GPU a two-dimensional tile of the query-key matrix instead of a single row, which lowers the communication volume of dense attention. DeepSpeed-Ulysses [25] switches from a sequence parti-tion to a head partition with an all-to-all before the attention and switches back after it. Megatron sequence parallelism [29] shards the activations along the sequence and replaces each all-reduce with a reduce-scatter and an all-gather. 
+
+Why LLM attention parallelism does not transfer directly. 
+
+Three properties of graphs set GT training apart. (1) The sparsity pattern is static. Unlike LLM sparse attention, which selects the top-
+
+𝑘 keys of each query [35], a GT attends over the graph, which is known before training and shared by all layers and heads. The atten-tion matrix can thus be partitioned once, and its blocks and commu-nication plans stay fixed for the whole run. (2) The sequence is much longer. Graph datasets contain 10 6–10 8 nodes (tokens), far more than an LLM training sequence. Some LLM methods may therefore still fail to fit the graph and its Q, K, and V in GPU memory, while others reach only suboptimal parallel efficiency [25, 36]. (3) The degree distribution is skewed. Top-𝑘 selection gives every query the same number of keys [35]. Many real-world graphs, in contrast, have right-skewed, heavy-tailed degree distributions [5, 40]. GTs therefore need to consider load balance optimizations. 
+
+Insight. 1) A fused attention kernel is necessary for GTs, whose sparse attention is even more memory bound than that in LLMs. 2) A GT framework has to adapt LLM attention optimizations to address static sparsity, long sequences, and highly skewed graphs. 
+
+## 3 Asterism: Multi-dimensional Parallel GT 
+
+Asterism uses the common GT structure as described in Section 2.1. In this section, we describe the new methods that we propose to parallelize it to scale to a large number of GPUs. 
+
+## 3.1 2D Graph Transformer 
+
+To reduce the computation and memory usage, we partition the attention operation along two dimensions. Figure 2 shows an exam-ple on four GPUs. Below, we describe how we partition the tensors across the GPUs and the forward pass of one layer. Given 𝐺 GPUs, we arrange them into a virtual grid with 𝐺 𝑟 rows and 𝐺 𝑐 columns, so that 𝐺 = 𝐺 𝑟 × 𝐺 𝑐 . Figure 2 (top left) shows a 2 × 2 grid of four GPUs. GPU (𝑟, 𝑐 ) sits in row 𝑟 and column 𝑐 of the grid and has rank 𝑟𝐺 𝑐 + 𝑐 . The 𝐺 𝑐 GPUs that share a row of the grid form a row group , and the 𝐺 𝑟 GPUs that share a column form a 
+
+column group . GPU 1, for example, sits at (0, 1). It shares row group 0 with GPU 0 and column group 1 with GPU 3. Next, we describe how we partition the adjacency matrix A and the feature matrix X over this grid. As shown in Figure 2 (bottom left), we split the graph nodes into 𝐺 chunks of |𝑁 |/ 𝐺 nodes, which cuts A into 𝐺 × 𝐺 cells. We then group the rows of A into 𝐺 𝑟 
+
+row blocks and its columns into 𝐺 𝑐 column blocks. The chunks in a column block are consecutive, whereas the chunks in a row block are interleaved. GPU (𝑟, 𝑐 ) stores block A[𝑟, 𝑐 ], the part of the matrix where row block 𝑟 meets column block 𝑐 . We split X into the same 𝐺 chunks. GPU (𝑟, 𝑐 ) is responsible for chunk 𝑘 = 𝑐𝐺 𝑟 + 𝑟 
+
+and stores X𝑘 . The color of a cell in Figure 2 (bottom left) marks the GPU that stores it. For example, GPU 1 stores block A[0, 1], which contains the four red cells A02 , A03 , A22 , and A23 , where row block 0 meets column block 1. It also stores chunk X2.Algorithm 1 shows the forward pass of one layer on GPU (𝑟, 𝑐 ),and the right side of Figure 2 shows the same steps on all four GPUs. We take GPU 0 as an example. In step 0 (lines 3–4), the GPU all-gathers X𝑟𝑜𝑤 across its row group and X𝑐𝑜𝑙 across its column group. As in Figure 2, GPU 0 receives X2 from GPU 1 in row group 0 and X1 from GPU 2 in column group 0. In step 1 (line 6), the GPU projects the gathered features. Every GPU keeps a full copy of the weights ( W𝑄 , W𝐾 , and W𝑉 ), which take 𝑂 (𝑑 2) memory. Since 𝑑 
+
+is only 64 to 256 in GTs, this memory overhead is negligible. A non-zero in row 𝑖 and column 𝑗 means that node 𝑖 attends to node 
+
+𝑗 , so the GPU computes the queries from X𝑟𝑜𝑤 and the keys and values from X𝑐𝑜𝑙 . GPU 0 thus gets Q0, Q2, K0, K1, V0, and V1.Step 2 (line 8) is the SDDMM. It computes a score for every non-zero of the block and exponentiates it, which gives P[𝑟, 𝑐 ]
+
+with entries 𝑝 𝑖 𝑗 . Step 3 (line 10) is the SpMM. For every row 𝑖 , it C. Wei and A. Bhatele ××××××
+
+2D  GPU grid     
+
+> Column group (Cgroup) 0 Column group (Cgroup) 1 Row group (Rgroup) 0
+> GPU 0
+> (0, 0)
+> GPU 1
+> (0, 1)
+> GPU 2
+> (1, 0)
+> GPU 3
+> (1, 1)
+
+Adjacency matrix A   
+
+> Column block 0Column block 1row block 0 row block 1 row block 0 row block 1
+
+Step0: Allgather on X Step1: Project Step2:  SDDMM Step3:  SpMM Step4:  Reduce-Scatter 
+
+X0    
+
+> Rgroup 0 Cgroup 0
+> acc ₀ℓ₀
+> acc ₂ℓ₂
+> Row group 0
+> Σ
+
+O₀
+
+X2    
+
+> acc ₀ℓ₀
+> acc ₂ℓ₂Σ
+
+O₂
+
+X1 acc ₁ ℓ₁  
+
+> acc ₃ℓ₃
+> Row group 1
+> Σ
+
+O₁
+
+X3 acc ₁ ℓ₁   
+
+> acc ₃ℓ₃Σ
+
+O₃       
+
+> A02 A00 A01
+> A10 A12
+> A03
+> A11 A13
+> A22 A20 A21
+> A30 A32
+> A23
+> A31 A33
+> X0
+> X2
+> Row group (Rgroup) 1
+> X0
+> X1
+> WQ
+> WK
+> WV
+> Rgroup 0 Cgroup 1
+> X0
+> X2
+> X2
+> X3
+
+×   
+
+> Rgroup 1 Cgroup 0
+> X1
+> X3
+> X0
+> X1
+> Rgroup 1 Cgroup 1
+> X1
+> X3
+> X2
+> X3
+> WQ
+> WK
+> WV
+> WQ
+> WK
+> WV
+> WQ
+> WK
+> WV
+> Q0
+> K1
+> K3
+> K0
+> Q0
+> Q2
+> K2
+> Q2
+> Q1
+> K0K1
+> Q3
+> K3
+> Q1
+> K2
+> Q3 KT
+
+P[0,0] 
+
+P[0,1] 
+
+P[1,0] 
+
+P[1,1] 
+
+> V0
+> V1
+> V2
+> V3
+> V0
+> V1
+> V2
+> V3
+> GPU 0 GPU  1GPU  2GPU  3
+
+X0
+
+X2
+
+X1
+
+X3
+
+Input features X             
+
+> A00 A01
+> A20 A21
+> A02 A03
+> A22 A23
+> A10 A11
+> A30 A31
+> A12 A13
+> A32 A33
+> MM
+> Norm Norm Norm Norm
+> Color = origin GPU: 0123
+
+Figure 2: 2D graph attention on a 2 × 2 grid of four GPUs. The left side shows the GPU grid and the partition of the adjacency matrix A and the input features X, where the color marks the GPU that stores a cell or a chunk. The right side shows the forward pass of one layer on every GPU. Subscripts denote chunks, and P[𝑟, 𝑐 ] denotes the exponentiated scores of block A[𝑟, 𝑐 ].Algorithm 1 Forward pass of 2D graph attention on GPU (𝑟, 𝑐 ). 
+
+> 1:
+
+function Forward( X𝑘 , A[𝑟, 𝑐 ], W) 
+
+> 2:
+
+// Step 0: all-gather on X 
+
+> 3:
+
+All-gather X𝑟𝑜𝑤 (|𝑁 |/ 𝐺 𝑟 rows) across row group  
+
+> 4:
+
+All-gather X𝑐𝑜𝑙 (|𝑁 |/ 𝐺 𝑐 rows) across column group  
+
+> 5:
+
+// Step 1: project  
+
+> 6:
+
+Q = X𝑟𝑜𝑤 W𝑄 ; K, V = X𝑐𝑜𝑙 W𝐾 , X𝑐𝑜𝑙 W𝑉  
+
+> 7:
+
+// Step 2: SDDMM and normalization  
+
+> 8:
+
+S = (QK ⊤) ⊙ A[𝑟, 𝑐 ]; P[𝑟, 𝑐 ] = exp (S) 
+
+> 9:
+
+// Step 3: SpMM  
+
+> 10:
+
+acc = P[𝑟, 𝑐 ] V; l = P[𝑟, 𝑐 ] 1 
+
+> 11:
+
+// Step 4: reduce-scatter  
+
+> 12:
+
+Reduce-scatter [acc | l] across row group  
+
+> 13:
+
+O𝑘 = acc /( l + 𝜖 ) 
+
+> 14:
+
+Return Norm (X𝑘 + O𝑘 W𝑂 ) 
+
+> 15:
+
+end function 
+
+computes the unnormalized weighted sum acc 𝑖 =∑︁ 𝑗 𝑝 𝑖 𝑗 v𝑗 and the normalizer 𝑙 𝑖 =∑︁ 𝑗 𝑝 𝑖 𝑗 over the neighbors 𝑗 in column block 𝑐 . Note that steps 2 and 3 need no communication, since the GPU already holds all the inputs of its block. We can therefore fuse the SDDMM, normalization, and SpMM into one kernel (Section 4). The acc 𝑖 and 𝑙 𝑖 from step 3 are only partial results of row 𝑖 , since each GPU holds only one column block. The remaining partials are on the other GPUs of the row group. In step 4 (lines 12–13), we therefore follow flash-decoding [11] and merge the partials with a reduce-scatter of [acc | l] across the row group, which adds up the partials of each row and sends the sum to the GPU responsible for the row. This GPU then divides acc by l. In Figure 2, GPUs 0 and 1 each hold a partial of chunks 0 and 2, so GPU 0 obtains O0
+
+and GPU 1 obtains O2. For softmax, the kernel also returns the row maximum, and the merge rescales the partials before adding them. The backward pass mirrors the forward pass. Each GPU all-gathers the gradients of the partials across its row group, and the kernel computes the gradients of the block. A reduce-scatter across the column group and another across the row group then return the gradient of X to the GPUs. At the end, the GPUs all-reduce the gradients of the weights. 
+
+Gathering X or KV . Algorithm 1 gathers the input X and projects it locally, which we call the X form. The GPUs of a column group project the same rows. In Figure 2, GPUs 0 and 2 both compute K0,
+
+K1, V0, and V1. Alternatively, each GPU can project its chunk of 
+
+|𝑁 |/ 𝐺 rows first and then gather K and V across the column group and Q across the row group. This KV form projects every row only once, but its column gather moves two tensors. The two ways of gathering are a tradeoff between communication and computation. The X form is faster when the gather moves much data, and the KV 
+
+form is faster when the projections are expensive, as in wide models, or when the gathered chunks are small (Section 5.2). Asterism follows a strategy similar to that of Section 5 to predict the time and the memory of both forms and selects the best one at runtime. 
+
+1D graph attention. Our 2D graph attention reduces to 1D graph attention when its grid has a single column block ( 𝐺 𝑐 = 1). The col-umn group then spans all 𝐺 GPUs and the row group shrinks to one GPU. Each GPU gathers all |𝑁 | nodes across the 𝐺 GPUs, in either the X form or the KV form. It then holds complete rows of A and computes their attention locally. The KV form of the grid (𝐺, 1, 1)
+
+is the GP-AG strategy of Lin et al. [34]. The head axis (Section 3.2) also applies to this grid and gives the 1D + head grid (𝐺 𝑟 , 1, 𝐺 ℎ ),similar to hybrid sequence parallelism in LLM training [17, 20]. So does sparsity-aware communication (Section 3.3). 
+
+3.1.1 Memory-scalable Variant. 2D graph attention keeps the whole column block for the backward pass. The gathered X𝑐𝑜𝑙 , K, and V
+
+each have |𝑁 |/ 𝐺 𝑐 rows, so a GPU needs 𝑂 (| 𝑁 |/ 𝐺 𝑐 + | 𝑁 |/ 𝐺 𝑟 ) mem-ory, which can exceed its capacity on large graphs. To address this problem, we introduce streamed 2D attention. It splits the column block into 𝑛 𝑠𝑢𝑏 sub-blocks and processes them one by one. A GPU Asterism: 3D Parallel Sparse Attention for Large-Scale Graph Transformers 
+
+thus keeps only one sub-block in memory at a time and accumu-lates the partial results across the sub-blocks. Similar to FlashAtten-tion [10], the backward pass recomputes each sub-block instead of saving it. The memory per GPU drops to 𝑂 (| 𝑁 |/ 𝐺 𝑟 + | 𝑁 |/( 𝐺 𝑐 𝑛 𝑠𝑢𝑏 )) .This strategy costs extra time, since the backward pass repeats the gathers and the projections. Asterism therefore uses the streamed attention only when the memory model of Section 5.3 predicts that a configuration does not fit in GPU memory without it. 
+
+## 3.2 Adding Head Parallelism to Asterism 
+
+The 2D grid partitions the graph nodes. The heads of an attention layer offer one more axis. In Asterism, we add the heads as a third dimension of the grid, which is known as head parallelism [25]. This dimension has 𝐺 ℎ GPUs, so that 𝐺 = 𝐺 𝑟 ×𝐺 𝑐 ×𝐺 ℎ . The 𝐺 ℎ GPUs that share a block form a head group , and each of them computes the block for 𝐻 /𝐺 ℎ of the heads. Q, K,V rows 
+
+All-to-All 
+
+Graph attention 
+
+> Local or via Ring / 1D / 2D
+
+All-to-All 
+
+Output rows 
+
+(a) Head parallelism 
+
+H/G h heads 
+
+(b) Ring attention 
+
+Q stays local 
+
+> GPU 0
+
+Q₀
+
+> GPU 1
+
+Q₁
+
+> GPU 2
+
+Q₂
+
+> GPU 3
+
+Q₃
+
+K,V 
+
+circulate 
+
+Figure 3: Head parallelism (a), and ring attention (b). 
+
+Figure 3(a) shows how the head axis works. An all-to-all inside the head group first exchanges the Q, K, and V rows of each GPU for heads, so that a GPU holds the |𝑁 |/( 𝐺 𝑟 𝐺 𝑐 ) rows of its head group for 𝐻 /𝐺 ℎ heads. The graph attention then runs on these head slices, and a second all-to-all returns the output from heads to rows. The head axis shrinks the gathers and the reduce-scatter, since every row that they move is only 𝑑 /𝐺 ℎ wide, but it adds two all-to-alls inside the head group. We place the head axis on the innermost ranks, where GPU (𝑟, 𝑐, ℎ ) has rank (𝑟𝐺 𝑐 +𝑐 )𝐺 ℎ +ℎ. This placement lets the all-to-alls run over the fast NVLink interconnect whenever possible. Section 5 analyzes these costs in detail. The grid (1, 1, 𝐺 ) uses the head axis alone. It is the GP-A2A strategy of Lin et al. [34], and Section 7.4 shows its limitations compared with our hybrid parallel scheme. 
+
+## 3.3 Communication Optimizations 
+
+Next, we introduce two optimizations to further reduce communi-cation time. 
+
+Sparsity-aware communication. We observe that each GPU needs only the rows of X that correspond to the non-zeros of its block of the adjacency matrix A. In the column gather of the 2D layer, GPU (𝑟, 𝑐 ) needs only the non-empty columns of this block. In the row gather and the partials reduce-scatter, it needs only the non-empty rows. Because the graph is static, this sparsity pattern is known before training. We can therefore use sparsity-aware com-munication to reduce the communication cost [42, 70]. Asterism replaces a dense all-gather with an all-to-all-v over static index sets. Each sender compresses the rows its receivers need, and each receiver gets exactly its rows in block-local order. 
+
+Communication and computation overlap. To further reduce the communication overhead, we overlap communication with computation. In the backward pass of 2D graph attention, a reduce-scatter across the column group returns the gradients of the column block to the GPUs that are responsible for its chunks. It starts only after the kernel has computed the gradients of the whole block. However, the kernel computes the gradients of different columns independently. We therefore split the column block into 
+
+𝑛 𝑠𝑢𝑏 sub-blocks. Unlike the streamed attention (Section 3.1.1), this split affects only the backward pass and recomputes nothing. When the kernel finishes sub-block 𝑢 , the process issues the reduce-scatter of its gradients asynchronously and starts the kernel on sub-block 
+
+𝑢 + 1. The communication of one sub-block thus overlaps with the computation of the next. In addition, as shown in Figure 1, 𝜕 Q does not depend on 𝜕 K and 𝜕 V. We therefore overlap the computation of 𝜕 Q with the reduce-scatter of the last sub-block. The streamed attention overlaps its gathers in the same way. It issues the gather of sub-block 𝑢 + 1 before the kernel of sub-block 𝑢 starts. 
+
+## 3.4 Implementing Existing Methods in Asterism 
+
+Asterism also supports ring attention [36], which needs the least memory of all strategies (Figure 3(b)). Instead of gathering all nodes, the GPUs rotate their chunks around a ring with point-to-point transfers. At hop 𝑢 , GPU 𝑟 holds chunk 𝑐 = (𝑟 − 𝑢 ) mod 𝐺 . It runs the kernel on the sub-block A𝑟,𝑐 while the chunk travels on to the next GPU of the ring, so the transfers overlap with the kernels. After 𝐺 hops, the partials of the 𝐺 sub-blocks add up to complete rows. A GPU thus never holds more than one chunk of |𝑁 |/ 𝐺 rows. In dense attention, the computation of a hop hides the cost of its P2P transfer. Graph attention, however, is extremely sparse, which makes ring attention expensive. Nevertheless, the ring attention is still the most memory-efficient parallel scheme. 
+
+## 4 A Fused Sparse Multi-head Attention Kernel 
+
+Prior work on dense attention has shown that fusing the scoring, softmax, and aggregation operations into a single kernel substan-tially improves performance [9, 10]. Graph attention is far sparser and thus even more memory bound [51]. We therefore fuse the SDDMM, the normalization, and the SpMM of Algorithm 1 to avoid materializing intermediate results in GPU memory. In this section, we analyze the properties of the local block A[𝑟, 𝑐 ]
+
+of the adjacency matrix on each GPU in distributed training. We then present details of the kernel design. We implement our kernel in Triton [62]. 
+
+## 4.1 Analysis of GPU-local Adjacency Matrix 
+
+We observe three properties of local blocks of the adjacency matrix.  
+
+> 1
+
+Many rows hold only a few non-zeros (NNZ). A block of the 𝐺 𝑟 ×𝐺 𝑐 
+
+grid holds |𝐸 |/ 𝐺 non-zeros over |𝑁 |/ 𝐺 𝑟 rows and |𝑁 |/ 𝐺 𝑐 columns, C. Wei and A. Bhatele 
+
+so the average number of non-zeros is |𝐸 |/(| 𝑁 |𝐺 𝑐 ) per row and 
+
+|𝐸 |/(| 𝑁 |𝐺 𝑟 ) per column. Both shrink as the grid grows. They also differ by a factor of 𝐺 𝑟 /𝐺 𝑐 , so a block can be sparse along one direction. On a 32 × 4 GPU grid, for example, a row of an ogbn-products block holds 14 non-zeros, but a column holds fewer than two. 2 Many rows are empty. When the local block is very small, it holds fewer non-zeros. In our experiments, some blocks hold less than 0.5 non-zeros per row on average, which means most of their rows hold none. 3 The distribution of non-zeros across rows is highly skewed. Real graphs are skewed , which means that a few rows have far more non-zeros than the others (Section 2.3). For example, on a 4×4 grid, a row of an ogbn-products block holds 14 non-zeros on average, but some rows hold hundreds of non-zeros. A straightforward kernel assigns each row to one program. In Triton, a program denotes a block of work, which is executed by one thread block. This design fails on all three properties. Under 1 ,most programs handle only one or two non-zeros and are latency bound. Rows with fewer non-zeros should instead share a program. Under 2 , many programs find no work at all. The kernel should skip empty rows rather than launch programs for them. Under 3 , a few programs get most of the work. To handle this load imbalance [39, 46], the kernel must split rows with many non-zeros. 
+
+## 4.2 Design of the Attention Kernel 
+
+Next, we describe how our kernel handles the three properties of Section 4.1. Figure 4 gives an overview based on the compressed sparse row (CSR) structure. The adjacency matrix does not change during training, therefore the selector inspects it once and decides for each row which of the three techniques apply. Selector      
+
+> Skewed (Some rows are very long)
+> r0 r1 r2 r3
+> 3Mergeable segments
+> r0 r1 r2 r3 r1 r1
+> first segment of every row extra segments of long rows
+> 1Few non-zeros
+> r0 r1 r2 r3 r4 r5
+> Row tiles 0 1 1 2 2 3 3 4 4 5 5
+> consecutive rows share one program and one contiguous range of non-zeros
+> 2Mostly empty
+> DCSR compaction
+> row list
+> 124
+> keep only the rows with non-zeros
+> Compute
+> r0 r1 r2 r3 r1 r1
+> ⊕merge
+> r0 r1 r2 r3 r4 r5
+> one partial per row
+> r0 r1 r2 r3 r4 r5
+> rows with nnzs, merged in place with
+> ⊕
+> r0 r1 r2 r3 r4 r5
+
+Figure 4: Overview of the kernel design. The three cases correspond to the three properties of Section 4.1.  
+
+> 1
+
+Row tiles. When the rows hold only a few non-zeros, one pro-gram per row is inefficient, since every program pays a fixed over-head to start and to load its row. We therefore let 𝑅 𝑇 = 16 consecu-tive rows share one program, which we call a row tile . The program then pays the overhead once for 16 rows. In Figure 4 ( 1 ), six short rows form two tiles of three rows each. In the CSR format, the non-zeros of consecutive rows are con-tiguous, so the program reads the non-zeros of its tile as one range. Inside a tile, the program therefore has to record the row index of each non-zero. We use a one-hot matrix Z for this, where 𝑍 𝑒𝑡 = 1 if non-zero 𝑒 lies in row 𝑡 of the tile. With Z, the program computes 
+
+Q𝐸 = Z Q 𝑇 , acc 𝑇 += Z⊤diag (p) V𝐸 . (4.1) The first product gives every non-zero the query of its row, where 
+
+Q𝑇 holds the queries of the 𝑅 𝑇 rows. The second product adds the weighted value of every non-zero to its row, where V𝐸 holds the gathered values and p the exponentiated scores. These products add overhead. In our experiments, row tiles are faster than one program per row when rows hold fewer than 3.5 non-zeros on average, so the selector uses them only in this case.  
+
+> 2
+
+DCSR compaction. When most rows of a block are empty, a row tile would still visit these rows and write an empty partial for each of them. We therefore build the tiles on the doubly compressed sparse row (DCSR) format [6], whose row list keeps only the non-empty rows. In Figure 4 ( 2 ), three rows hold non-zeros. Only these rows enter the row list and share a program, and the program merges their partials directly into the reduce-scatter buffer.  
+
+> 3
+
+Mergeable segments. Some rows hold far more non-zeros than others. With one program per row, the programs of these long rows run much longer than the rest, which causes load imbalance. We therefore split every row with more than 𝑁 𝑆 non-zeros into segments of at most 𝑁 𝑆 non-zeros and assign one program to each segment. Each program computes the partial of its segment, and a merge operator ⊕ combines the partials of a row into its result (Equation 4.2). Merging every row separately would require an additional pass over all rows, although most rows consist of a single segment. To avoid this, the first segment of every row writes its partial directly to the output slot, and only the extra segments of long rows write to slots after all rows. In Figure 4 ( 3 ), the long row yields three segments. The first segment remains in the slot of the row, and ⊕ merges the other two into it. 
+
+Algorithm 2 Forward pass of the fused sparse attention kernel  
+
+> 1:
+
+function FusedAttnPartial(segment 𝑧 , head tile 𝜂 ) 
+
+> 2:
+
+(𝑖, 𝑒 0, 𝑒 1) ← segment [𝑧 ] ⊲ row 𝑖 , edges [𝑒 0, 𝑒 1) 
+
+> 3:
+
+q ← Q[𝑖, 𝜂 ]; acc ← 0; 𝑙 ← 0; 𝑚 ← −∞  
+
+> 4:
+
+for edge tile [𝑒, 𝑒 ′) ⊂ [ 𝑒 0, 𝑒 1) do  
+
+> 5:
+
+𝑗 ← col [𝑒 : 𝑒 ′]; 𝑡 ← etype [𝑒 : 𝑒 ′] 
+
+> 6:
+
+K𝑗 , V𝑗 ← gather rows 𝑗 of K[:, 𝜂 ], V[:, 𝜂 ] 
+
+> 7:
+
+s ← 𝜙 (q, K𝑗 , 𝑡 ) ⊲ dot, gated, or biased  
+
+> 8:
+
+if softmax then  
+
+> 9:
+
+𝑚 ′ ← max (𝑚, max s); acc , 𝑙 ∗= 𝑒 𝑚 −𝑚 ′ 
+
+> 10:
+
+p ← 𝑒 s−𝑚 ′
+
+; 𝑚 ← 𝑚 ′ 
+
+> 11:
+
+else  
+
+> 12:
+
+p ← exp (clamp (s, −5, 5)) ⊲ Exphormer  
+
+> 13:
+
+end if  
+
+> 14:
+
+acc += p⊤V𝑗 ; 𝑙 +=∑︁ p 
+
+> 15:
+
+end for  
+
+> 16:
+
+Write (acc , 𝑙, 𝑚 ) of segment 𝑧 ⊲ merged per row  
+
+> 17:
+
+end function 
+
+The techniques above decide how the non-zeros are assigned to programs. Next, we describe the forward pass of the fused kernel under this design. As shown in Algorithm 2, each program processes one segment of a row for a group of heads 𝜂 (a head tile ). It reads Asterism: 3D Parallel Sparse Attention for Large-Scale Graph Transformers 
+
+the row 𝑖 and the non-zeros [𝑒 0, 𝑒 1) of its segment (line 2) and processes them in fixed-size groups ( edge tiles ). For each edge tile, it gathers the key and value rows of its neighbors and scores each edge according to its type (lines 5–7). The gather covers all heads of the head tile, so the program reads each row only once. Then lines 8–13 normalize the scores online. Finally, it accumulates the weighted values (line 14) and writes the unnormalized partial (acc , 𝑙, 𝑚 ) of the segment (line 16). As in the online softmax of FlashAttention [10], the partials (acc 𝑎 , 𝑙 𝑎 , 𝑚 𝑎 ) of disjoint edge sets of a row merge into the partial of their union. We write this merge as ⊕,
+
+𝑚 = max  
+
+> 𝑎
+
+𝑚 𝑎 , acc =∑︁ 𝑎 𝑒 𝑚 𝑎 −𝑚 acc 𝑎 , 𝑙 =∑︁ 𝑎 𝑒 𝑚 𝑎 −𝑚 𝑙 𝑎 . (4.2) Asterism applies this operator at four levels, 1) across the edge tiles of a program, 2) across the segments of a long row, 3) across the sub-blocks (Sections 3.1.1 and 3.4), and 4) across the column blocks of a row group on different GPUs. The backward pass computes 𝜕 Q = 𝜕 S K , 𝜕 K = 𝜕 S⊤Q, and 
+
+𝜕 V = P⊤ 𝜕 O (Figure 1(b)). The gradient of a query sums over the non-zeros of its row. The gradients of a key and a value, however, multiply with the transposed matrices, so they sum over their col-umn. Computing all three in row-wise programs would scatter 𝜕 K
+
+and 𝜕 V with one atomic addition per non-zero and feature, which serializes the programs. We therefore split the backward pass into two passes. The row pass computes 𝜕 Q and the gradients of the edge-type parameters on the CSR structure with the three tech-niques above. The column pass uses the compressed sparse column (CSC) structure to compute 𝜕 K and 𝜕 V. We write its kernel in a similar way to the CSR kernel in Section 4.2. 
+
+## 5 Performance and Memory Model 
+
+This section describes the performance, memory, and communi-cation model that Asterism uses to select the best configuration for a given graph and GPU count. We divide the parallel method of Section 3 into several parallel strategies by the axes of the grid 
+
+(𝐺 𝑟 , 𝐺 𝑐 , 𝐺 ℎ ) that they split: head (1, 1, 𝐺 ), 1D (𝐺, 1, 1), 1D + head 
+
+(𝐺 𝑟 , 1, 𝐺 ℎ ), 2D (𝐺 𝑟 , 𝐺 𝑐 , 1), and 2D + head (𝐺 𝑟 , 𝐺 𝑐 , 𝐺 ℎ ).
+
+## 5.1 Modeling Computation 
+
+We first model the execution time of the fused sparse attention kernel, which operates on the sparse block A[𝑟, 𝑐 ] of each GPU. Since the graph is extremely sparse, the kernel gathers a key and a value row for every non-zero but performs only a few operations on them. We therefore expect the kernel to be memory bound. 
+
+Table 2: Forward pass of the attention kernel on synthetic blocks with a fixed number of non-zeros per row. 
+
+NNZ / row DRAM (%) SM (%) Time / row (ns) 1 13.0 52.1 9.6 4 27.7 49.1 10.3 16 65.4 36.6 15.0 64 83.8 23.1 47.0 128 86.5 23.4 90.5 To verify this expectation, we profile the forward pass of the kernel with Nsight Compute on synthetic blocks in which every row holds the same number of non-zeros. Table 2 shows the results. With 64 and 128 non-zeros per row, the kernel reaches 84% and 87% of the peak DRAM bandwidth, and its time per row almost doubles from 47 ns to 91 ns, in proportion to the row length. Short rows, however, are not memory bound. With one and four non-zeros per row, the kernel takes almost the same time per row. It also saturates neither the DRAM nor the SMs. We attribute this fixed time to latency. Every program pays a fixed launch overhead and the latency of its memory accesses, and a short row moves too few bytes to hide them. The time of a program is therefore bounded either by its latency or by the memory bandwidth, whichever is larger. So, we model the kernel time as 
+
+𝑇 =∑︁ 
+
+> 𝑝
+
+max (︂ 𝐿 𝑝 ,𝑀 𝑝 
+
+𝐵 )︂ (5.1)   
+
+> kernel time latency of program 𝑝 bytes moved memory bandwidth
+
+The bytes of a program follow from the rows it reads and writes 
+
+𝑀 𝑝 = 2𝑏 H𝑑 ℎ ×(︁ 𝑛 𝑝 + 𝛾 )︁ (5.2)   
+
+> a key and a value row non-zeros of program 𝑝
+> its own rows
+
+For every non-zero, a program gathers a key row k𝑗 and a value row v𝑗 of H𝑑 ℎ elements with 𝑏 bytes each. It also reads and writes its own rows, which the factor 𝛾 counts. 𝐵 is the HBM bandwidth, and 𝐿 𝑝 is the latency of program 𝑝 . The backward passes show a similar trend, so we model them in the same way. Table 3 (left) lists the block that one kernel processes in every strategy, which gives the inputs of Equations 5.1 and 5.2. E and 
+
+R determine the programs and their 𝑛 𝑝 (Section 4.2), and H de-termines the bytes per non-zero. For example, a kernel of the 2D strategy (𝐺 𝑟 , 𝐺 𝑐 , 1) processes |𝐸 |/ 𝐺 non-zeros over |𝑁 |/ 𝐺 𝑟 rows for all 𝐻 heads, and each non-zero moves 2 𝑏𝐻𝑑 ℎ bytes. Since real graphs are skewed (Section 4.1), we use the actual distribution of the non-zeros over these rows to obtain the kernel time. 1 2 4 8 16 32 64 128 
+
+> Number of non-zeros per row
+> 510 20 50 100 150
+> Time per row (ns)
+> Kernel model (synthetic blocks), Perlmutter
+> Row pass (measured) Column pass (measured) Forward (measured) Row pass (model) Column pass (model) Forward (model)
+
+Figure 5: Time per row of the kernels on synthetic blocks. Markers are measurements, and lines are Equation 5.1. 
+
+To verify this model, we evaluate the kernel on the same syn-thetic blocks while we vary the number of non-zeros per row. Fig-ure 5 shows the measured time as markers and Equation 5.1 as C. Wei and A. Bhatele 
+
+Table 3: Per-GPU cost of one attention layer in every strategy. E, R, C, and H are the non-zeros, rows, columns, and heads of the block of one attention kernel. The ring, 1D, and 2D rows list the X form, and the 1D + head and 2D + head rows list the KV 
+
+form. With 𝐺 ℎ = 1 and without the 4|𝑁 |𝑑 𝑏 /𝐺 term, the latter rows give the KV form of 1D and 2D.                                                                                                                                                         
+
+> Computation (Section 5.1) Communication (Section 5.2) Memory (Section 5.3) Parallel strategy ERCHKernels Limit Forward collective bytes 𝑀 Gathered elements saved Ring (𝐺, 1,1)|𝐸 |/ 𝐺 2|𝑁 |/ 𝐺 |𝑁 |/ 𝐺 𝐻 𝐺 –|𝑁 |𝑑 𝑏 (𝐺 −1)/ 𝐺 in 𝐺 −1 dependent hops none (one chunk in flight) Head (1,1, 𝐺 )|𝐸 ||𝑁 ||𝑁 |𝐻 /𝐺 1𝐺 ≤𝐻 4|𝑁 |𝑑 𝑏 /𝐺 3|𝑁 |𝑑 /𝐺 , plus the whole graph 1D (𝐺, 1,1)|𝐸 |/ 𝐺 |𝑁 |/ 𝐺 |𝑁 |𝐻 1–|𝑁 |𝑑 𝑏 |𝑁 |𝑑 (3+2/𝐺 )
+> 1D + head (𝐺 𝑟 ,1, 𝐺 ℎ)|𝐸 |/ 𝐺 𝑟 |𝑁 |/ 𝐺 𝑟 |𝑁 |𝐻 /𝐺 ℎ1𝐺 ℎ≤𝐻 4|𝑁 |𝑑 𝑏 /𝐺 +2|𝑁 |𝑑 𝑏 /𝐺 ℎ|𝑁 |𝑑 (2+1/𝐺 𝑟 )/ 𝐺 ℎ
+> 2D (𝐺 𝑟 , 𝐺 𝑐 ,1)|𝐸 |/ 𝐺 |𝑁 |/ 𝐺 𝑟 |𝑁 |/ 𝐺 𝑐 𝐻 1–|𝑁 |𝑑 𝑏 (1/𝐺 𝑐 +1/𝐺 𝑟 ) + | 𝑁 |( 𝑑 +𝐻 )𝑏 /𝐺 𝑟 |𝑁 |𝑑 (3/𝐺 𝑐 +2/𝐺 𝑟 )
+> 2D + head (𝐺 𝑟 , 𝐺 𝑐 , 𝐺 ℎ)|𝐸 |/( 𝐺 𝑟 𝐺 𝑐 )|𝑁 |/ 𝐺 𝑟 |𝑁 |/ 𝐺 𝑐 𝐻 /𝐺 ℎ1𝐺 ℎ≤𝐻 4|𝑁 |𝑑 𝑏 /𝐺 +2|𝑁 |𝑑 𝑏 (1/𝐺 𝑐 +1/𝐺 𝑟 )/ 𝐺 ℎ|𝑁 |𝑑 (2/𝐺 𝑐 +1/𝐺 𝑟 )/ 𝐺 ℎ
+
+lines. The horizontal part is the latency floor 𝐿 , which a short row pays however few non-zeros it holds. The sloped part is the data movement time 𝑀 𝑝 /𝐵 , which dominates once a row holds enough non-zeros. The results show that our computation model matches the measurements in both the forward and the backward pass. 
+
+Dense operations. The dense matrix multiplications of a GT layer, such as the projections, are compute bound in our experiments. A GEMM of an 𝑛 1 × 𝑛 2 matrix with an 𝑛 2 × 𝑛 3 matrix performs 2𝑛 1𝑛 2𝑛 3 floating-point operations, so we predict its time [24, 43] as 
+
+𝑇 GEMM = 2𝑛 1𝑛 2𝑛 3
+
+𝐹 (5.3) where 𝐹 is the achieved throughput. 𝐹 depends on the shape of the GEMM, and we obtain it by linear interpolation over several measured shapes. Element-wise operations, such as normalization and activation, are memory bound. We predict their time from the bytes they read and write at the measured element-wise bandwidth. 
+
+## 5.2 Modeling Communication 
+
+As shown in Table 3 (middle), each GPU of the 1D strategy gath-ers a tensor of |𝑁 |𝑑 𝑏 bytes in the forward pass of one attention layer at any 𝐺 , since its column block covers all |𝑁 | nodes. The 2D strategy gathers the column block across the column group and the row block across the row group, which shrinks these bytes to 
+
+|𝑁 |𝑑 𝑏 (1/𝐺 𝑐 + 1/𝐺 𝑟 ), and it reduce-scatters the partials across the row group. The head axis adds 4 |𝑁 |𝑑 𝑏 /𝐺 bytes for the all-to-alls of the head group and gathers narrower head slices. The streamed variant moves the same bytes as 2D in 𝑛 𝑠𝑢𝑏 pieces, and the ring passes one chunk of |𝑁 |/ 𝐺 rows through 𝐺 − 1 dependent hops. To turn these bytes into time, we use the latency–bandwidth (𝛼 –𝛽 ) cost model that is standard in distributed deep learning [22, 50, 60, 61]. A collective of kind 𝜅 (all-gather, reduce-scatter, or all-to-all) runs over a group of 𝑔 GPUs with layout ℓ and exchanges a tensor of 𝑀 bytes per GPU (Table 3). A GPU holds 1 /𝑔 of this tensor itself and receives the other (𝑔 − 1)/ 𝑔 from the group. The collective thus takes 
+
+𝑇 𝜅 = 𝛼 𝜅,ℓ + 𝑔 − 1
+
+𝑔 × 𝑀 𝛽 𝜅,ℓ 
+
+(5.4) 
+
+> time latency tensor bytes bandwidth of the layout
+
+where 𝛼 𝜅,ℓ is the latency and 𝛽 𝜅,ℓ the bandwidth. This model also decides between the two forms of gathering (Section 3.1). On a few GPUs, a collective moves large chunks and the bandwidth term dominates, so the X form is faster, since it gathers half the bytes of the KV form. On many GPUs, the chunks are small and the latency dominates. Halving the bytes then saves little, whereas every GPU of the X form still projects the whole gathered block, so the KV form is faster. 
+
+Table 4: Measured bandwidth (GB/s of received bytes) of the three collectives by group layout on Perlmutter.                          
+
+> Layout (GPUs per node ×nodes) All-gather Reduce-scatter All-to-all 4×1 (one compute node) 187 200 173 1×{2, 4} 14.8–16.4 16.4–16.7 15.2–15.5 2×{2, 4} 33.7–33.9 33.5–34.0 18.3–24.9 4×{2, 4} 70.2–70.6 69.3–69.7 13.9–24.4
+
+Each collective has its own 𝛽 , and the value also depends on how the group spans the compute nodes. To capture the network of our cluster, we benchmark all-gather, reduce-scatter, and all-to-all with nccl-tests [45] on every group layout and interpolate the measured size curves. Table 4 lists a subset of the results. All-to-all is the slow-est of the three collectives once its group crosses compute nodes. We therefore put the head group, which runs the all-to-alls, on the innermost ranks so that it stays inside a compute node (Section 3.2). The row group comes next, and the column group crosses compute nodes. For the steps that overlap communication with computation (Section 3.3), we take the maximum of the communication time and the computation time. 
+
+Sparse collectives. A sparse collective (Section 3.3) uses an all-to-all-v to send only the rows that the receiving GPU needs. We call the fraction of the rows that a GPU needs the share 𝜎 . A GPU needs the row of a node only if its block holds at least one non-zero in the column of this node. Consider a node whose column of the attention matrix holds 𝛿 non-zeros. If the non-zeros are uniformly distributed, each of these non-zeros falls into the row block of a given GPU with probability 1 /𝐺 𝑟 , so the GPU needs this node with probability 1 − ( 1 − 1/𝐺 𝑟 )𝛿 . The share is the average of this probability over all nodes, 𝜎 = 1 − E[( 1 − 1/𝐺 𝑟 )𝛿 ]. Real graphs have heavy degree tails, so we draw 𝛿 from a negative binomial distribution, and we fit its dispersion once per graph to the exact shares of a few grids. At runtime, Asterism obtains the exact share of every group when it builds the index sets. We then model a Asterism: 3D Parallel Sparse Attention for Large-Scale Graph Transformers 
+
+sparse collective as an all-to-all of 𝜎𝑀 bytes with Equation 5.4, plus the time 𝑇 pack to pack and unpack the rows in GPU memory. For every gather and reduce-scatter, Asterism then takes 
+
+𝑇 = min (︁ 𝑇 a2a (𝜎𝑀 ) + 𝑇 pack , 𝑇 𝜅 (𝑀 ))︁ (5.5) 
+
+## 5.3 Modeling Memory Usage 
+
+A configuration is only useful if it fits in GPU memory, so we also predict the peak memory of every configuration. The peak occurs when the backward pass starts, since a GPU then still holds the tensors that the forward pass saved in every layer. We therefore model the peak memory as 𝑈 peak = 𝑈 base + 𝑈 own + 𝑈 gather + 𝑈 bwd 
+
+where 𝑈 base covers the graph structures, the input features, and the parameters. 𝑈 own and 𝑈 gather are the tensors that the layers save on the |𝑁 |/ 𝐺 owned rows and on the gathered rows, and 𝑈 bwd is the transient of the backward pass of one layer. Every strategy saves the same tensors on its |𝑁 |/ 𝐺 owned rows, so 𝑈 own shrinks as 1 /𝐺 everywhere. The strategies therefore differ mainly in 𝑈 gather . Table 3 lists the gathered elements that a layer saves. A 1D layer gathers all |𝑁 | nodes and saves more than 3 |𝑁 |𝑑 
+
+elements, which does not shrink with 𝐺 . A 2D layer gathers only its row block and its column block, so its |𝑁 |𝑑 (3/𝐺 𝑐 + 2/𝐺 𝑟 ) elements shrink along both axes of the grid. The head axis divides the gath-ered elements further by 𝐺 ℎ , since a GPU keeps only head slices of width 𝑑 /𝐺 ℎ . However, it does not shrink the graph structure of a block. The ring and the streamed layer hold one chunk or one sub-block at a time and save no gathered tensor. 
+
+## 5.4 Unified Model and Configuration Selection 
+
+We combine the predicted computation and communication times of all layers to estimate the epoch time of each configuration, and we add a fixed cost per step for the remaining work, such as the loss and the optimizer. For the given number of GPUs, we enumerate candidate configurations, each of which combines a grid shape from Table 3 with the options of Section 3. 0 200 400 600 800 1000      
+
+> Measured time (ms)
+> 0200 400 600 800 1000
+> Predicted time (ms)
+> ogbn-products
+> 4 GPUs 16 GPUs 64 GPUs Ring 1D Head 1D + head 2D 2D + head 12510 20 40
+> Measured memory (GB)
+> 12510 20 40
+> Predicted memory (GB)
+> ogbn-products
+> 4 GPUs 16 GPUs 64 GPUs Ring 1D Head 1D + head 2D 2D + head
+
+Figure 6: Predicted vs. measured epoch time (left) and peak memory per GPU (right) on ogbn-products. Colors mark the number of GPUs, and shapes mark the strategy. 
+
+Figure 6 shows the validation of the model on ogbn-products with 4–64 GPUs. As shown in the left figure, the model predicts the epoch time with an average error of 10%. In addition, it always picks a configuration within 2% of the fastest one. As shown in the right figure, it predicts the peak memory of all six strategies with an average error of 6%. In practice, we select the fastest configuration that fits in memory on the given hardware. The model also demonstrates that no single strategy is the fastest in all settings. 1) Inside one compute node with 𝐺 ≤ 𝐻 , the head parallelism is the fastest. 2) On a few compute nodes, the 1D + head is the fastest, as on 16 GPUs here and on 8 to 32 GPUs in Section 7.4. 3) At large scale and on large graphs, the 2D + head strategy is the fastest. Its best grids roughly balance 𝐺 𝑟 and 𝐺 𝑐 . 4) The ring serves only as the fallback when nothing else fits in memory. 
+
+## 6 Experimental Setup 
+
+Below, we provide details of the experimental setup used to evaluate Asterism, including the platform, the datasets and models, and the frameworks and strategies we compare against. 
+
+## 6.1 Platform 
+
+Our experiments were conducted on Perlmutter at NERSC [44]. Each GPU node of Perlmutter has four NVIDIA A100 GPUs con-nected by NVLink 3 and four HPE Slingshot 11 network inter-faces [12] with an injection bandwidth of 25 GB/s each. We use PyTorch 2.8.0 [47] with CUDA 12.8, NCCL 2.27.3, and Triton 3.4.0. The PyG baselines use PyTorch Geometric 2.6.1 [18]. 
+
+## 6.2 Datasets and Models 
+
+Table 5: Graph datasets. 
+
+Dataset # Nodes # Edges # Features # Classes ogbn-arxiv 169,343 2.3M 128 40 Reddit 232,965 114.6M 602 41 ogbn-products 2,449,029 123.7M 100 47 ogbn-papers100M 111,059,956 3.2B 128 172 We conduct experiments on four graph datasets of varying sizes, as shown in Table 5. Reddit [21] is a common graph learning dataset. The other three datasets are part of the Open Graph Benchmark (OGB) [23]. The ogbn-arxiv dataset is a citation network of arXiv pa-pers. The ogbn-products dataset depicts the product co-purchasing network of Amazon, where an edge indicates that two products are purchased together. The ogbn-papers100M dataset represents the Microsoft Academic Graph, where nodes are papers and edges indicate citations. We use the official OGB splits and the standard Reddit split. In addition, we use two small graphs, Computers and Physics [56], only to verify the correctness of our implementation. We use 4 layers of width 128 with 8 heads ( 𝑑 ℎ = 16). 
+
+## 6.3 Frameworks and Strategies for Comparison 
+
+Lin et al. Since the implementation of Lin et al. [34] is not available, we reimplement their two strategies on our kernels and sparsity-aware communication. GP-AG is the KV form of the 1D grid (𝐺, 1, 1),and GP-A2A is the head grid (1, 1, 𝐺 ) with 𝐺 ≤ 𝐻 .
+
+TorchGT. The released code of TorchGT [69] replaces edges of the graph with random dense blocks, which changes the real topology, and it uses its own random split of the nodes instead of the offi-cial splits. For accuracy, we run the released code on the official C. Wei and A. Bhatele 
+
+splits. For the performance comparison, we adapt Asterism to the split of TorchGT and compare with two versions of TorchGT, the released code and the code with the random replacement turned off, which runs on the real topology. TorchGT parallelizes only the head axis, so this comparison uses 32 heads of dimension 4, which lets TorchGT run on up to 32 GPUs. 
+
+Kernel comparison. We compare our fused kernel with three im-plementations of sparse attention. 1) PyG is the gather and scatter implementation of PyTorch Geometric. 2) DF-GNN [37] provides fused attention kernels in CUDA. DF-GNN offers several kernel variants, and we report the fastest variant. 3) Fused3S [32] pro-vides fused attention kernels on tensor cores. It implements only the forward pass and takes Q, K, and V in half precision (FP16), whereas PyG and DF-GNN run in single precision. We therefore run our kernel both in single precision and in half-precision. We run Fused3S in the recommended configuration. All tests use one A100 GPU. We run each kernel 3 times as a warm-up and then report the mean time of 10 runs. 
+
+## 7 Results 
+
+In this section, we compare Asterism’s accuracy with PyG imple-mentations. We then evaluate the performance of the attention kernel. Finally, we compare its training time and strong scaling. 
+
+## 7.1 Validating the Asterism Implementation 
+
+Table 6: Test accuracy of Asterism. In parentheses, we com-pare with a PyG implementation with the same hyperparam-eters.                          
+
+> Model Computers Physics ogbn-arxiv Reddit ogbn-products Exphormer [59] 91.56 (91.56) 97.04 (97.07) 71.50 (71.28) 96.95 76.12 UniMP [57] 90.35 (89.94) 96.74 (96.81) 71.43 (71.36) 96.38 80.63 GraphTransformer [14] 89.15 (89.08) 96.68 (96.68) 71.29 (71.37) 95.83 73.42 TorchGT [69] ∗––57.3 –53.1
+
+First, we verify the correctness of our implementation. As de-scribed in Section 3, our optimizations target general graph atten-tion and do not depend on a particular model. We implement three popular GT models in Asterism and compare them with PyG imple-mentations. Table 6 lists the test accuracy, with the accuracy of PyG in parentheses. Asterism matches the test accuracy of PyG on every graph. On Reddit and ogbn-products, the PyG implementations of UniMP and GraphTransformer run out of memory on a single GPU, whereas Asterism trains these models on the whole graph. Although TorchGT reports high accuracy on its own random split of the nodes [69], it reaches only 57.3% on ogbn-arxiv and 53.1% on ogbn-products on the commonly used official splits, far below the accuracy of Asterism. We attribute this gap to its random dense blocks, which change the topology of the graph. 
+
+## 7.2 Performance of the Attention Kernel 
+
+Figure 7 compares the kernel time of graph attention in Asterism with PyG, DF-GNN, and Fused3S. We test 𝐻 = 8 heads with 𝑑 ℎ = 16, the configuration of our training runs. In single precision, our kernel is 7.3–8.1 × faster than PyG and 2.6–4.9 × faster than DF-GNN. On arxiv 1×1 products 4×4 Reddit 2×2 products 2×2 arxiv 1×1 products 4×4 Reddit 2×2 products 2×2           
+
+> 110 100 1000 Kernel time (ms)
+> OOM OOM OOM OOM N/A N/A
+> H= 8, dh= 16 H= 1, dh= 128
+> Graph attention kernel time (single GPU), Perlmutter
+> PyG DF-GNN Asterism Fused3S (FP16) Asterism (FP16)
+
+Figure 7: Kernel time of graph attention on a single GPU, for 𝐻 heads of dimension 𝑑 ℎ . A label such as products 4 ×4denotes the block of one GPU on a 4 ×4 grid. PyG runs out of memory at OOM, and DF-GNN has no kernel variant that returns the correct output at N/A. 
+
+ogbn-arxiv and Reddit, the long rows exceed the shared memory that the fastest variant of DF-GNN uses, and its variant for long rows supports only head dimensions that are multiples of 32. DF-GNN therefore does not run on these two blocks. Fused3S takes half-precision inputs, which halve the bytes that a kernel reads for 
+
+Q, K, and V. Even in single precision, our kernel is 1.9–4.1 × faster than Fused3S, and on the same half-precision inputs it is 2.8–5.1 ×
+
+faster. This is because Fused3S handles one head per call and thus traverses the mask once per head, whereas our kernel processes a group of heads at once. We also test the single-head attention that the Fused3S paper evaluates, here with 𝑑 ℎ = 128. Our kernel is 1.2–2.3 × faster there on the same half-precision inputs. These results show that our kernel effectively accelerates graph attention. 
+
+## 7.3 Breakdown of the per-Epoch Performance Baseline +Kernel +Sparse +Overlap Baseline +Kernel +Sparse +Overlap  
+
+> 0510 15
+> Time per epoch (s)
+> 128 GPUs 256 GPUs
+
+Epoch time breakdown (ogbn-papers100M), Perlmutter 
+
+> Reduce-scatter All-gather Other Attention kernel
+
+Figure 8: Breakdown of the epoch time on ogbn-papers100M. The baseline computes the attention with PyTorch. +Kernel adds our fused kernel, +Sparse adds the sparsity-aware com-munication, and +Overlap adds the overlap. Asterism: 3D Parallel Sparse Attention for Large-Scale Graph Transformers 4 8 16 Number of GPUs 20 30 40 50 Time per epoch (ms)           
+
+> Strong scaling (ogbn-arxiv), Perlmutter 4816 32 64 Number of GPUs 20 50 100 200 500 Time per epoch (ms)
+> Strong scaling (Reddit), Perlmutter 4816 32 64 128 256 Number of GPUs 20 50 100 200 500 1000 Time per epoch (ms)
+> Strong scaling (ogbn-products), Perlmutter
+> GP-AG GP-A2A Asterism
+
+Figure 9: Time per epoch of Asterism, GP-AG, and GP-A2A on Perlmutter. Asterism runs the configuration that the performance model picks, and GP-A2A needs 𝐺 ≤ 𝐻 = 8.
+
+Figure 8 breaks down the epoch time on ogbn-papers100M with 128 and 256 GPUs. In each group, the leftmost bar shows the baseline implementation with PyTorch. The second bar replaces attention computation with our fused kernel (Section 4), which reduces the attention time by 4.9 ×. The graph is very sparse, so a GPU needs only about half of the rows of its column block. The third bar adds the sparsity-aware communication (Section 3.3), which shrinks both the all-gather and the reduce-scatter. It also reduces the com-putation, since each process only needs to project the rows that it receives. The fourth bar adds the communication-computation over-lap (Section 3.3), which further reduces the communication time. Together, the three optimizations reduce the epoch time by 3.5 ×
+
+on 128 GPUs and by 2.7 × on 256 GPUs. For relatively dense graphs such as ogbn-products, sparsity-aware communication yields no performance gain. In this case, the overlap of communication and computation still provides speedups. 
+
+## 7.4 Comparison with Other Frameworks 
+
+Next, we compare Asterism with GP-AG and GP-A2A, the two parallel strategies of Lin et al. [34], as shown in Figure 9. Both strategies run on our kernels (Section 6.3), so this comparison shows only the efficiency of the parallel strategies. On 4 GPUs, the model picks pure head parallelism, and it runs up to 1.2 × faster than GP-AG. GP-A2A cannot use more GPUs than heads, so it stops at 8 GPUs. On 8 GPUs, the model selects 1D + head as the best configuration, which runs 1.3 × faster than GP-AG and 1.4 × faster than GP-A2A on ogbn-products. As the results on Reddit and ogbn-products show, GP-AG stops scaling on a large number of GPUs. In contrast, Asterism picks 2D + head grids on ogbn-products from 64 GPUs on and achieves a 3.7 × speedup over GP-AG on 256 GPUs. Finally, we compare with TorchGT on ogbn-products. TorchGT trains in an inductive setting on its own split, instead of the trans-ductive setting common in GNN and GT training. For a fair com-parison, we run Asterism in the same setting as TorchGT, so both systems train on the same batches. As shown in Figure 10, Asterism runs 1.8–2.1 × faster than the released code of TorchGT, although TorchGT’s random dense blocks turn the sparse computation into a dense one and thus overstate the performance of TorchGT. For reference, we also measure TorchGT with the random replacement turned off (orange), which runs on the real topology. In addition, our parallelization needs 2.2–4.9 × less memory per GPU than TorchGT. 4 8 16 32 Number of GPUs 
+
+10 2
+
+10 3
+
+10 4
+
+> Time per epoch (ms)
+
+ogbn-products    
+
+> TorchGT (real topology) TorchGT (released code) Asterism (TorchGT's split) 4816 32 Number of GPUs 010 20 30 40 50 Peak memory per GPU (GB)
+> 40 GB
+> ogbn-products
+> TorchGT (real topology) TorchGT (released code) Asterism (TorchGT's split)
+
+Figure 10: Time per epoch (left) and peak memory per GPU (right) of Asterism and TorchGT on ogbn-products. TorchGT runs out of memory on four A100 40 GB GPUs, so both sys-tems run on A100 80 GB GPUs at that point. 
+
+## 7.5 Strong Scaling 4 8 16 32 64 128 256 512 1024 
+
+> Number of GPUs
+> 10 1
+> 10 2
+> 10 3
+> 10 4
+> Time per epoch (ms)
+> Strong scaling of Asterism (Perlmutter)
+> ogbn-papers100M ogbn-products Reddit
+
+Figure 11: Strong scaling of Asterism on Perlmutter. 
+
+Figure 11 shows the strong scaling of Asterism. On ogbn-products, the epoch time falls from 588 ms on 4 GPUs to 64 ms on 256 GPUs, a 9.2 × speedup. Reddit scales 4.8 × from 4 to 64 GPUs. With our 3D hybrid parallelism, Asterism was able to train on the ogbn-papers100M dataset. To the best of our knowledge, this is the first full-graph sparse GT training on a graph with more than 100 mil-lion nodes and billions of edges. Its epoch time falls from 8.4 s on 64 C. Wei and A. Bhatele 
+
+GPUs to 1.2 s on 1,024 GPUs. To the best of our knowledge, this is also the first GT trained on more than 1,000 GPUs. We believe that Asterism paves the way for GT training on even larger graphs. 
+
+## 8 Conclusion 
+
+Graph transformers bring adaptive, long-range attention to graph learning, but on large graphs their training exceeds the memory of a single GPU, and the existing parallel strategies scale poorly. In this paper, we present Asterism, a framework for distributed full-graph training of sparse GTs. We propose 2D graph attention and combine it with head parallelism into a 3D hybrid parallel scheme, which reduces both the training time and the memory usage as the number of GPUs grows. We further explore sparsity-aware commu-nication and the overlap of communication and computation. For the computation, we design a fused attention kernel and optimize it for highly sparse and skewed graphs. No single strategy is the fastest at every scale, so we develop a performance and memory model that selects the best configuration for the given graph and number of GPUs. On Perlmutter, Asterism runs up to 3.7 × faster than the parallel strategies of prior work. To the best of our knowl-edge, this is the first full-graph sparse GT training on a graph with more than 100 million nodes and on more than a thousand GPUs. 
+
+## Acknowledgment 
+
+This material is based upon work supported in part by the Na-tional Science Foundation under Grant No. 2047120. This material is based upon work supported in part by the U.S. Department of Energy (DOE), Office of Science, Office of Biological and Environ-mental Research, as part of the Genesis Mission National Science and Technology Challenges under Award Number DESC0026824. This research used resources of the National Energy Research Sci-entific Computing Center (NERSC), a U.S. DOE Office of Science User Facility, operated under Contract No. DE-AC02-05CH11231 using NERSC awards DDR-ERCAP0034262, ALCC-ERCAP0034775, ALCC-ERCAP0042347. 
+
+## References 
+
+[1] Uri Alon and Eran Yahav. 2020. On the bottleneck of graph neural networks and its practical implications. arXiv preprint arXiv:2006.05205 .[2] Anurag Arnab, Mostafa Dehghani, Georg Heigold, Chen Sun, Mario Lučić, and Cordelia Schmid. 2021. Vivit: A video vision transformer. In 2021 IEEE/CVF international conference on computer vision (ICCV) . IEEE, 6816–6826. [3] Maya Bechler-Speicher, Yoel Gottlieb, Andrey Isakov, David Abensur, Ami Tavory, Daniel Haimovich, Ido Guy, and Udi Weinsberg. 2026. Billion-Scale Graph Foundation Models. arXiv:2602.04768 [cs.LG] [4] Vivek Bharadwaj, Aydın Buluç, and James Demmel. 2022. Distributed-memory sparse kernels for machine learning. In 2022 IEEE International Parallel and Distributed Processing Symposium (IPDPS) . IEEE, 47–58. [5] Anna D Broido and Aaron Clauset. 2019. Scale-free networks are rare. Nature communications 10, 1 (2019), 1017. [6] Aydin Buluc and John R Gilbert. 2008. On the representation and multiplication of hypersparse matrices. In 2008 IEEE International Symposium on Parallel and Distributed Processing . IEEE, 1–11. [7] Zhenkun Cai, Xiao Yan, Yidi Wu, Kaihao Ma, James Cheng, and Fan Yu. 2021. DGCL: an efficient communication library for distributed GNN training. In 
+
+Proceedings of the Sixteenth European Conference on Computer Systems (Online Event, United Kingdom) (EuroSys ’21) . Association for Computing Machinery, New York, NY, USA, 130–144. doi:10.1145/3447786.3456233 [8] Sirui Chen, Jingji Chen, Siqi Zhu, Ziheng Jiang, Yanghua Peng, and Xuehai Qian. 2025. Mesh-Attention: A New Communication-Efficient Distributed Attention with Improved Data Locality. arXiv:2512.20968 [cs.DC] [9] Tri Dao. 2024. Flashattention-2: Faster attention with better parallelism and work partitioning. In International Conference on Learning Representations , Vol. 2024. 35549–35562. [10] Tri Dao, Dan Fu, Stefano Ermon, Atri Rudra, and Christopher Ré. 2022. Flashat-tention: Fast and memory-efficient exact attention with io-awareness. Advances in Neural Information Processing Systems 35 (2022), 16344–16359. [11] Tri Dao, Daniel Haziza, Francisco Massa, and Grigory Sizov. 2023. Flash-Decoding for Long-Context Inference. https://crfm.stanford.edu/2023/10/12/flashdecoding. html. [12] Daniele De Sensi, Salvatore Di Girolamo, Kim H McMahon, Duncan Roweth, and Torsten Hoefler. 2020. An in-depth analysis of the slingshot interconnect. In SC20: International Conference for High Performance Computing, Networking, Storage and Analysis . IEEE, 1–14. [13] Chenhui Deng, Zichao Yue, and Zhiru Zhang. 2024. Polynormer: Polynomial-expressive graph transformer in linear time. In International Conference on Learn-ing Representations , Vol. 2024. 18323–18348. [14] Vijay Prakash Dwivedi and Xavier Bresson. 2020. A generalization of transformer networks to graphs. arXiv preprint arXiv:2012.09699 .[15] Vijay Prakash Dwivedi, Ladislav Rampášek, Michael Galkin, Ali Parviz, Guy Wolf, Anh Tuan Luu, and Dominique Beaini. 2022. Long range graph benchmark. 
+
+Advances in Neural Information Processing Systems 35, 22326–22340. [16] Wenqi Fan, Yao Ma, Qing Li, Yuan He, Eric Zhao, Jiliang Tang, and Dawei Yin. 2019. Graph neural networks for social recommendation. In The world wide web conference . 417–426. https://doi.org/10.1145/3308558.3313488 [17] Jiarui Fang and Shangchun Zhao. 2024. USP: A Unified Sequence Parallelism Approach for Long Context Generative AI. arXiv:2405.07719 [cs.LG] [18] Matthias Fey and Jan Eric Lenssen. 2019. Fast Graph Representation Learning with PyTorch Geometric. arXiv:1903.02428 [cs.LG] https://arxiv.org/abs/1903. 02428 [19] Justin Gilmer, Samuel S Schoenholz, Patrick F Riley, Oriol Vinyals, and George E Dahl. 2017. Neural message passing for quantum chemistry. In International conference on machine learning . Pmlr, 1263–1272. [20] Diandian Gu, Peng Sun, Qinghao Hu, Ting Huang, Xun Chen, Yingtong Xiong, Guoteng Wang, Qiaoling Chen, Shangchun Zhao, Jiarui Fang, Yonggang Wen, Tianwei Zhang, Xin Jin, and Xuanzhe Liu. 2024. LoongTrain: Efficient Training of Long-Sequence LLMs with Head-Context Parallelism. arXiv:2406.18485 [cs.DC] [21] William L. Hamilton, Rex Ying, and Jure Leskovec. 2018. Inductive Representation Learning on Large Graphs. arXiv:1706.02216 [cs.SI] https://doi.org/10.48550/ arXiv.1706.02216 [22] Roger W. Hockney. 1994. The communication challenge for MPP: Intel Paragon and Meiko CS-2. Parallel Comput. 20, 3 (March 1994), 389–398. doi:10.1016/S0167-8191(06)80021-9 [23] Weihua Hu, Matthias Fey, Marinka Zitnik, Yuxiao Dong, Hongyu Ren, Bowen Liu, Michele Catasta, and Jure Leskovec. 2021. Open Graph Benchmark: Datasets for Machine Learning on Graphs. arXiv:2005.00687 [cs.LG] https://doi.org/10. 48550/arXiv.2005.00687 [24] Mikhail Isaev, Nic Mcdonald, Larry Dennison, and Richard Vuduc. 2023. Cal-culon: a methodology and tool for high-level co-design of systems and large language models. In Proceedings of the International Conference for High Perfor-mance Computing, Networking, Storage and Analysis (Denver, CO, USA) (SC ’23) .Association for Computing Machinery, New York, NY, USA, Article 71, 14 pages. doi:10.1145/3581784.3607102 [25] Sam Ade Jacobs, Masahiro Tanaka, Chengming Zhang, Minjia Zhang, Shuai-wen Leon Song, Samyam Rajbhandari, and Yuxiong He. 2023. DeepSpeed Ulysses: System Optimizations for Enabling Training of Extreme Long Sequence Trans-former Models. arXiv:2309.14509 [cs.LG] [26] Zhihao Jia, Sina Lin, Mingyu Gao, Matei Zaharia, and Alex Aiken. 2020. Improv-ing the accuracy, scalability, and performance of graph neural networks with roc. Proceedings of Machine Learning and Systems 2 (2020), 187–198. [27] George Karypis and Vipin Kumar. 1998. A fast and high quality multilevel scheme for partitioning irregular graphs. SIAM Journal on scientific Computing 20, 1 (1998), 359–392. [28] Thomas N. Kipf and Max Welling. 2016. Semi-Supervised Classification with Graph Convolutional Networks. CoRR abs/1609.02907 (2016). arXiv:1609.02907 https://doi.org/10.48550/arXiv.1609.02907 [29] Vijay Anand Korthikanti, Jared Casper, Sangkug Lym, Lawrence McAfee, Michael Andersch, Mohammad Shoeybi, and Bryan Catanzaro. 2023. Reducing activation recomputation in large transformer models. Proceedings of Machine Learning and Systems 5, 341–353. [30] Devin Kreuzer, Dominique Beaini, Will Hamilton, Vincent Létourneau, and Prudencio Tossou. 2021. Rethinking graph transformers with spectral attention. 
+
+Advances in neural information processing systems 34, 21618–21629. [31] Qimai Li, Zhichao Han, and Xiao-Ming Wu. 2018. Deeper insights into graph convolutional networks for semi-supervised learning. In Proceedings of the Thirty-Second AAAI Conference on Artificial Intelligence and Thirtieth Innova-tive Applications of Artificial Intelligence Conference and Eighth AAAI Sympo-sium on Educational Advances in Artificial Intelligence (New Orleans, Louisiana, USA) (AAAI’18/IAAI’18/EAAI’18) . AAAI Press, Article 433, 8 pages. https: //doi.org/10.1609/aaai.v32i1.11604 Asterism: 3D Parallel Sparse Attention for Large-Scale Graph Transformers 
+
+[32] Zitong Li and Aparna Chandramowlishwaran. 2025. Fused3S: Fast Sparse Atten-tion on Tensor Cores. In Proceedings of the 39th ACM International Conference on Supercomputing . 104–118. [33] Yi-Lun Liao and Tess Smidt. 2022. Equiformer: Equivariant graph attention transformer for 3d atomistic graphs. arXiv preprint arXiv:2206.11990 .[34] Jun-Liang Lin, Kamesh Madduri, and Mahmut Taylan Kandemir. 2026. Scalable and Adaptive Parallel Training of Graph Transformer on Large Graphs. In Pro-ceedings of the 63rd ACM/IEEE Design Automation Conference (Long Beach, CA, USA) (DAC ’26) . Association for Computing Machinery, New York, NY, USA, Article 252, 7 pages. doi:10.1145/3770743.3804417 [35] Aixin Liu, Aoxue Mei, Bangcai Lin, Bing Xue, Bingxuan Wang, Bingzheng Xu, Bochao Wu, Bowei Zhang, Chaofan Lin, Chen Dong, et al. 2025. DeepSeek-V3.2: Pushing the Frontier of Open Large Language Models. arXiv:2512.02556 [cs.CL] [36] Hao Liu, Matei Zaharia, and Pieter Abbeel. 2023. Ring Attention with Blockwise Transformers for Near-Infinite Context. arXiv:2310.01889 [cs.CL] [37] Jiahui Liu, Zhenkun Cai, Zhiyong Chen, and Minjie Wang. 2024. Df-gnn: Dynamic fusion framework for attention graph neural networks on gpus. arXiv preprint arXiv:2411.16127 .[38] Vasimuddin Md, Sanchit Misra, Guixiang Ma, Ramanarayan Mohanty, Evange-los Georganas, Alexander Heinecke, Dhiraj Kalamkar, Nesreen K Ahmed, and Sasikanth Avancha. 2021. Distgnn: Scalable distributed training for large-scale graph neural networks. In Proceedings of the International Conference for High Performance Computing, Networking, Storage and Analysis . 1–14. [39] Duane Merrill and Michael Garland. 2016. Merge-based parallel sparse matrix-vector multiplication. In SC’16: Proceedings of the International Conference for High Performance Computing, Networking, Storage and Analysis . IEEE, 678–689. [40] Michael Mitzenmacher. 2004. A brief history of generative models for power law and lognormal distributions. Internet mathematics 1, 2 (2004), 226–251. [41] Hesham Mostafa. 2022. Sequential aggregation and rematerialization: Distributed full-batch training of graph neural networks on large graphs. Proceedings of Machine Learning and Systems 4 (2022), 265–275. [42] Ujjaini Mukhopadhyay, Alok Tripathy, Oguz Selvitopi, Katherine Yelick, and Aydin Buluc. 2024. Sparsity-Aware Communication for Distributed Graph Neural Network Training. In Proceedings of the 53rd International Conference on Parallel Processing (Gotland, Sweden) (ICPP ’24) . Association for Computing Machinery, New York, NY, USA, 117–126. doi:10.1145/3673038.3673152 [43] Deepak Narayanan, Mohammad Shoeybi, Jared Casper, Patrick LeGresley, Mostofa Patwary, Vijay Korthikanti, Dmitri Vainbrand, Prethvi Kashinkunti, Julie Bernauer, Bryan Catanzaro, Amar Phanishayee, and Matei Zaharia. 2021. Efficient Large-Scale Language Model Training on GPU Clusters. CoRR abs/2104.04473 (2021). arXiv:2104.04473 [44] NERSC. [n. d.]. Perlmutter System Architecture. https://docs.nersc.gov/systems/ perlmutter/architecture/. [45] NVIDIA. 2017. NCCL Tests. https://github.com/NVIDIA/nccl-tests. [46] Meng Pang, Xiang Fei, Peng Qu, Youhui Zhang, and Zhaolin Li. 2024. A row decomposition-based approach for sparse matrix multiplication on GPUs. In 
+
+Proceedings of the 29th ACM SIGPLAN Annual Symposium on Principles and Practice of Parallel Programming . 377–389. [47] Adam Paszke, Sam Gross, Francisco Massa, Adam Lerer, James Bradbury, Gre-gory Chanan, Trevor Killeen, Zeming Lin, Natalia Gimelshein, Luca Antiga, Alban Desmaison, Andreas Kopf, Edward Yang, Zachary DeVito, Martin Raison, Alykhan Tejani, Sasank Chilamkurthy, Benoit Steiner, Lu Fang, Junjie Bai, and Soumith Chintala. 2019. PyTorch: An Imperative Style, High-Performance Deep Learning Library. In Advances in Neural Information Processing Systems , H. Wal-lach, H. Larochelle, A. Beygelzimer, F. d'Alché-Buc, E. Fox, and R. Garnett (Eds.), Vol. 32. Curran Associates, Inc. https://proceedings.neurips.cc/paper/2019/file/ bdbca288fee7f92f2bfa9f7012727740-Paper.pdf [48] Jingshu Peng, Zhao Chen, Yingxia Shao, Yanyan Shen, Lei Chen, and Jiannong Cao. 2022. Sancus: staleness-aware communication-avoiding full-graph decen-tralized training in large-scale graph neural networks. Proc. VLDB Endow. 15, 9 (May 2022), 1937–1950. doi:10.14778/3538598.3538614 [49] Ilan Price, Alvaro Sanchez-Gonzalez, Ferran Alet, Tom R. Andersson, Andrew El-Kadi, Dominic Masters, Timo Ewalds, Jacklynn Stott, Shakir Mohamed, Pe-ter Battaglia, Remi Lam, and Matthew Willson. 2025. Probabilistic weather forecasting with machine learning. Nature 637 (2025), 84–90. [50] Rolf Rabenseifner. 2004. Optimization of Collective Reduction Operations. In 
+
+Computational Science - ICCS 2004 , Marian Bubak, Geert Dick van Albada, Pe-ter M. A. Sloot, and Jack Dongarra (Eds.). Springer Berlin Heidelberg, Berlin, Heidelberg, 1–9. [51] Md Khaledur Rahman, Majedul Haque Sujon, and Ariful Azad. 2021. FusedMM: A Unified SDDMM-SpMM Kernel for Graph Embedding and Graph Neural Net-works. In 2021 IEEE International Parallel and Distributed Processing Symposium (IPDPS) . IEEE, 256–266. [52] Ladislav Rampášek, Michael Galkin, Vijay Prakash Dwivedi, Anh Tuan Luu, Guy Wolf, and Dominique Beaini. 2022. Recipe for a general, powerful, scalable graph transformer. Advances in neural information processing systems 35, 14501–14515. [53] Aditya K. Ranjan, Siddharth Singh, Cunyang Wei, and Abhinav Bhatele. 2025. Plexus: Taming Billion-edge Graphs with 3D Parallel Full-graph GNN Training. In Proceedings of the ACM/IEEE International Conference for High Performance Computing, Networking, Storage and Analysis (SC ’25) . ACM. https://doi.acm. org/10.1145/3712285.3759890 [54] Franco Scarselli, Marco Gori, Ah Chung Tsoi, Markus Hagenbuchner, and Gabriele Monfardini. 2008. The graph neural network model. IEEE transactions on neural networks 20, 1 (2008), 61–80. https://doi.org/10.1109/TNN.2008.2005605 [55] Michael Schlichtkrull, Thomas N Kipf, Peter Bloem, Rianne Van Den Berg, Ivan Titov, and Max Welling. 2018. Modeling relational data with graph convolutional networks. In European semantic web conference . Springer, 593–607. [56] Oleksandr Shchur, Maximilian Mumme, Aleksandar Bojchevski, and Stephan Günnemann. 2018. Pitfalls of graph neural network evaluation. arXiv preprint arXiv:1811.05868 .[57] Yunsheng Shi, Zhengjie Huang, Shikun Feng, Hui Zhong, Wenjin Wang, and Yu Sun. 2020. Masked label prediction: Unified message passing model for semi-supervised classification. arXiv preprint arXiv:2009.03509 .[58] Hamed Shirzad, Honghao Lin, Balaji Venkatachalam, Ameya Velingker, David Woodruff, and Danica J Sutherland. 2024. Even sparser graph transformers. 
+
+Advances in Neural Information Processing Systems 37, 71277–71305. [59] Hamed Shirzad, Ameya Velingker, Balaji Venkatachalam, Danica J Sutherland, and Ali Kemal Sinop. 2023. Exphormer: Sparse transformers for graphs. In 
+
+International conference on machine learning . PMLR, 31613–31632. [60] Siddharth Singh, Prajwal Singhania, Aditya Ranjan, John Kirchenbauer, Jonas Geiping, Yuxin Wen, Neel Jain, Abhimanyu Hans, Manli Shu, Aditya Tomar, Tom Goldstein, and Abhinav Bhatele. 2024. Democratizing AI: Open-source Scalable LLM Training on GPU-based Supercomputers. In Proceedings of the ACM/IEEE International Conference for High Performance Computing, Networking, Storage and Analysis (SC ’24) . https://doi.org/10.1109/SC41406.2024.00010 [61] Rajeev Thakur and William D. Gropp. 2003. Improving the Performance of Collective Operations in MPICH. In Recent Advances in Parallel Virtual Machine and Message Passing Interface , Jack Dongarra, Domenico Laforenza, and Salvatore Orlando (Eds.). Springer Berlin Heidelberg, Berlin, Heidelberg, 257–267. [62] Philippe Tillet, Hsiang-Tsung Kung, and David Cox. 2019. Triton: an intermediate language and compiler for tiled neural network computations. In Proceedings of the 3rd ACM SIGPLAN International Workshop on Machine Learning and Pro-gramming Languages . 10–19. [63] Alok Tripathy, Katherine Yelick, and Aydın Buluç. 2020. Reducing communication in graph neural network training. In Proceedings of the International Conference for High Performance Computing, Networking, Storage and Analysis (Atlanta, Georgia) (SC ’20) . IEEE Press, Article 70, 17 pages. https://doi.org/10.1109/ SC41405.2020.00074 [64] Ashish Vaswani, Noam Shazeer, Niki Parmar, Jakob Uszkoreit, Llion Jones, Aidan N Gomez, Łukasz Kaiser, and Illia Polosukhin. 2017. Attention is all you need. In Advances in neural information processing systems . 5998–6008. [65] Petar Veličković, Guillem Cucurull, Arantxa Casanova, Adriana Romero, Pietro Liò, and Yoshua Bengio. 2018. Graph Attention Networks. arXiv:1710.10903 [stat.ML] https://arxiv.org/abs/1710.10903 [66] Cheng Wan, Youjie Li, Ang Li, Nam Sung Kim, and Yingyan Lin. 2022. BNS-GCN: Efficient Full-Graph Training of Graph Convolutional Networks with Partition-Parallelism and Random Boundary Node Sampling. arXiv:2203.10983 [cs.LG] https://doi.org/10.48550/arXiv.2203.10983 [67] Cheng Wan, Youjie Li, Cameron R. Wolfe, Anastasios Kyrillidis, Nam Sung Kim, and Yingyan Lin. 2022. PipeGCN: Efficient Full-Graph Training of Graph Convolutional Networks with Pipelined Feature Communication. arXiv:2203.10428 [cs.LG] https://doi.org/10.48550/arXiv.2203.10428 [68] Chengxuan Ying, Tianle Cai, Shengjie Luo, Shuxin Zheng, Guolin Ke, Di He, Yanming Shen, and Tie-Yan Liu. 2021. Do transformers really perform badly for graph representation? Advances in neural information processing systems 34, 28877–28888. [69] Meng Zhang, Jie Sun, Qinghao Hu, Peng Sun, Zeke Wang, Yonggang Wen, and Tianwei Zhang. 2024. Torchgt: A holistic system for large-scale graph transformer training. In SC24: International Conference for High Performance Computing, Networking, Storage and Analysis . IEEE, 1–17. [70] Chen Zhuang, Lingqi Zhang, Benjamin Brock, Du Wu, Peng Chen, Toshio Endo, Satoshi Matsuoka, and Mohamed Wahib. 2026. SHIRO: Near-Optimal Communi-cation Strategies for Distributed Sparse Matrix Multiplication. In Proceedings of the 40th ACM International Conference on Supercomputing . 422–435. [71] Chen Zhuang, Lingqi Zhang, Du Wu, Peng Chen, Jiajun Huang, Xin Liu, Rio Yokota, Nikoli Dryden, Toshio Endo, Satoshi Matsuoka, et al. 2025. Scaling Large-scale GNN Training to Thousands of Processors on CPU-based Supercomputers. In Proceedings of the 39th ACM International Conference on Supercomputing . 57– 72.

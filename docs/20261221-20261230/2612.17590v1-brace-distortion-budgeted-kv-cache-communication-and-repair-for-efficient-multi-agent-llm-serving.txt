@@ -1,0 +1,1099 @@
+Title: BRACE: Distortion-Budgeted KV-Cache Communication and Repair for Efficient Multi-Agent LLM Serving
+
+URL Source: https://arxiv.org/pdf/2612.17590v1
+
+Published Time: Wed, 16 Dec 2026 18:21:19 GMT
+
+Number of Pages: 34
+
+Markdown Content:
+# BRACE: D ISTORTION -B UDGETED KV-C ACHE COMMUNICATION AND 
+
+# REPAIR FOR EFFICIENT MULTI -A GENT LLM S ERVING 
+
+Xiangchen Li 1 Falong Fan 2 Saeid Ghafouri 3 Farhana Amin 4 Mona Moghadampanah 4 Harpreet Dhillon 4
+
+Dimitrios S. Nikolopoulos 4
+
+# ABSTRACT 
+
+Multi-agent LLMs repeatedly prefill messages whose KV caches their senders have already computed. Reusing those caches unchanged saves work but can change a receiver’s answer under a different context. We present BRACE, built on a read-level distortion model that measures normalized, attention-weighted value error under cross-context KV reuse. We validate the model against executed repairs. Offline, BRACE trains a token scorer from sender-side statistics and fits a read-specific distortion predictor using context signatures and repair profiles. At runtime, it uses these estimates to choose text transfer or selective KV repair for each message read, minimizing estimated communication and recomputation cost under per-read and average predicted-distortion limits. In a Llama-3.1-8B debate, repairing only 10% of message tokens achieves 77.3% accuracy versus 77.7% with text prefill. In a loaded A100 prefill pool with the same model, BRACE raises peak SLO goodput by 1.73 × against prefix-cached text and reduces p95 time to first token from 341 to 117 ms at 18.7 offered requests/s, a 66% reduction. 
+
+# 1 INTRODUCTION 
+
+Large language model applications increasingly use teams of agents with private contexts to divide work and exchange results (Hong et al., 2024; Qian et al., 2024; Wu et al., 2024; Fourney et al., 2024). Each hand-off asks a receiver to read a message that another agent has already generated. The sender has computed that message’s key–value (KV) cache, yet the receiver normally prefills the message again after its own private context. This repeated computation can be substantial. In a three-agent GSM8K debate on Llama-3.1-8B, the authors of ear-lier messages had already encoded about three quarters of a second-round receiver’s prompt. Even with the receiver’s own history prefix-cached, its peers’ messages require 594 prefill token passes, exceeding its 420 generated tokens in linear-layer work under a modeled layout. Dependent hand-offs place each receiver’s prefill on the task’s critical path, while repeated message reads consume capacity in prefill pools (Zhong et al., 2024; Qin et al., 2025). 
+
+> 1
+
+Department of Electrical and Computer Engineering, Virginia Tech, Blacksburg, VA 24060, USA 2Department of Electrical and Computer Engineering, University of Virginia, Charlottesville, VA 22904, USA 3School of Electronics, Electrical Engineering and Computer Science, Queen’s University Belfast, Belfast, North-ern Ireland 4Department of Computer Science, Virginia Tech, Blacksburg, VA 24060, USA. Correspondence to: Xiangchen Li 
+
+<lixiangchen@vt.edu >.Preprint. 
+
+Reusing the sender’s cache would remove much of that work: the receiver would skip the message’s prefill com-putation outright, and the saving compounds with every additional round and agent, because each read of a peer mes-sage otherwise repeats the same computation. But the cache reflects the sender’s context: above the first layer, its keys and values depend on preceding tokens. Outright reuse re-duces agent accuracy from 77.7% with text prefill to 70.9% (−6.8 points, 95% confidence interval [−10 .0, −3.6] ); one answer in four also changes. The opportunity is therefore to retain the computational benefit of reuse while repairing the context-dependent error. Exact prefix caching avoids stale states, but shares work only when prefixes match (Kwon et al., 2023; Zheng et al., 2024; Pan et al., 2025). Placing a shared transcript first can create such matches when readers see the same messages in the same order, but changes their prompts. Overlapping hand-offs with incremental prefill can hide some waiting while still re-encoding messages (Fang et al., 2026). Reusing the sender’s cache under a different private prefix requires another approach. Cross-context reuse and adaptation offer several paths. Prompt Choreography (Bai & Eisner, 2026) and Latent-MAS (Zou et al., 2026) reuse cached representations un-der new contexts; Cache-to-Cache (Fu et al., 2026) learns a projector, while KVCOMM (Ye et al., 2025) estimates context-dependent corrections from stored examples. These methods motivate a complementary question: can selective arXiv:2612.17590v1 [cs.DC] 10 Dec 2026 BRACE: Distortion-Budgeted KV-Cache Communication and Repair 0 10 20 30 40 50 
+
+> Message tokens repaired (%)
+> 70 74 78
+> Agent accuracy (%)  Sender-ranked repair TEXT Random repair
+> No repair: 70.9%
+
+# 10% 
+
+> message tokens repaired
+
+# 77.3% 
+
+> accuracy (TEXT: 77.7%)
+
+Figure 1. Three-agent Llama-3.1-8B debate: 10% ranked token re-pair achieves 77.3% accuracy versus 77.7% for T EXT .1.73×        
+
+> Goodput vs. TEXT Communication
+> BRACE TEXT
+> 10 20 30
+> offered load (req/s)
+> 010 20 30
+> SLO req/s
+> (a) Goodput
+> 10 20 30
+> offered load (req/s)
+> 100 1k
+> TTFT (ms)
+> solid p95 · dashed p50
+> (b) Time to first token
+> 10 20 30
+> offered load (req/s)
+> 010 20 30
+> BRACE / TEXT  2× 3× 5×
+> (c) SLO sensitivity
+
+Figure 2. Loaded A100 prefill-pool goodput, TTFT, and SLO sensi-tivity: BRACE raises peak SLO goodput by 1.73 ×.
+
+recomputation repair a sender’s cache without adapting the serving model or fully prefilling each read? Selective-repair methods use fixed positions or profiled lay-ers (Hu et al., 2025; Liu et al., 2026), or inspect the cache under a receiver’s context before choosing tokens (Yao et al., 2025). Cache-Craft (Agarwal et al., 2025) ranks tokens in persistent RAG chunks using attention statistics stored with their caches. RelayCaching (Geng et al., 2026) combines sender-side influence with receiver-side deviation detection; its receiver re-prefill all message tokens before the final re-pair set is known. For agent messages generated at run time, a useful alternative is to rank tokens once at the sender and fix each reader’s repair set before transfer. Repair must also pay for moving the cache. CacheGen (Liu et al., 2024) adapts KV compression to network conditions and can fall back to text; it addresses transport rather than how much of a stale message to recompute under a reader-specific distortion constraint. Taken together, these paths leave a serving decision: for each message read, when should an agent send text, and when should it transfer KV and repair selected tokens and layers under a distortion bud-get? We present BRACE, a read-level controller for this deci-sion. We define communication distortion for a message read as attention-weighted value error relative to fresh re-ceiver KV, normalized by the value energy of that read. This metric trains a sender-side token scorer and a read-specific distortion predictor. The scorer gives one repair order for multiple readers; the predictor estimates the re-maining distortion of each token-fraction and layer-depth plan. BRACE then compares text prefill with KV transfer and selective repair under per-read and average predicted-distortion limits. To our knowledge, BRACE is the first cross-context KV communication framework to connect a read-level distortion metric and a fixed-weight attention-error bound to online transfer-and-repair decisions with provable per-read and long-run predicted-distortion control. These are representation-error limits; we evaluate answer quality separately. In the Llama-3.1-8B debate pilot of Fig-ure 1, repairing the sender-ranked 10% of message tokens achieves 77.3% accuracy against 77.7% for text prefill. In the separate loaded A100 prefill-pool experiment of Fig-ure 2, the complete policy raises peak goodput under a time-to-first-token SLO by 1.73 × against prefix-cached text. Across five models, sender ranking at a fixed 15% full-depth repair fraction reduces first-eight-token KL divergence by 1.3–2.2 × relative to EPIC and CacheBlend selection rules in a common executor. On 593 held-out Qwen3-32B receiver prompts, BRACE at budget 0.1 matches text prefill’s 69.3% pooled accuracy point estimate and lowers answer change from 18.7% with full reuse to 5.7%. At matched achieved distortion, cost-model replay on four exploratory models shows 7–32% lower message cost than hindsight static-plan mixtures at budgets 0.1 and 0.2 under a 300 GB/s link preset. Our contributions are: • An adaptive repair framework for multi-agent com-munication (§2.1). We build BRACE, a read-level framework that combines text prefill with sender-KV reuse and selective recomputation. • A distortion contract with provable budget control (§2.3, §2.7). We define normalized, attention-weighted value error for each read and bound its fixed-weight attention-output effect. A per-read predicted cap and an online virtual queue bound long-run mean predicted distortion; under conditional calibration, the cumula-tive bound extends to expected realised distortion. • Sender-side prediction and cap-conditioned ladders (§2.4, §2.6). A learned sender scorer provides one to-ken order across readers; a read-specific amplitude and an executed-repair profile predict each plan’s residual distortion. Repair ladders organize feasible fraction– depth plans before transfer. BRACE: Distortion-Budgeted KV-Cache Communication and Repair 
+
+• Online cost-aware allocation and serving validation (§2.7, §3). A per-sender drift-plus-penalty state prices predicted distortion when choosing among cap-feasible text and cache plans, accounting for transfer and repair cost. Executed reads and a loaded prefill pool test receiver fidelity and serving gains. 
+
+# 2 SYSTEM DESIGN 
+
+Shown in Figure 3, BRACE chooses text transfer or selec-tive KV repair for each read by pricing cache movement and recomputation. Its normalized value-error contract bounds fixed-weight attention-output error. Sender-side ranking and read-specific prediction fix each reader’s token–layer plan before transfer. The planner enforces a per-read predicted-distortion cap, while an online queue provably bounds long-run average predicted distortion. 
+
+2.1 Overview and Operating Model 
+
+Agents share model weights and compatible tokenization, but maintain different contexts: system instructions, tools, retrieved material, and conversation histories. A sender sj
+
+generates a message under context Csj ; write Mj for its cache-bearing token span and nj for that span’s length. We call the sender-produced cache stale when it is reused under a reader’s different preceding context; fresh denotes the cache obtained by fully prefilling the message under that reader’s context. A read (r, j ) is one consumption of Mj by reader r; different readers and repeated consumptions are separate reads. xrj denotes the repair plan assigned to read 
+
+(r, j ). The T EXT path sends token identifiers and prefills the message under the reader’s context. The Z ERO path reuses the sender’s cache throughout. Partial repair recomputes the KV cells specified by a plan and reuses all remaining cells. We call Z ERO and partial repair cache-based plans because they transfer sender KV. Content without a sender cache, including external tool results, uses T EXT path. BRACE divides work between offline preparation and on-line serving. Offline, it fits a token scorer, a read-distortion predictor, and kernel cost constants, then compiles repair profiles into search structures. Online, each agent publishes a context signature when its context changes. At message completion, the sender ranks tokens once, predicts distortion for each known reader, and selects that reader’s repair plan using its link state and the sender’s current queue. Different readers may receive different plans of fractions and depths from the same token order. After transfer, the receivers exe-cute their plans by partially refreshing the cache of selected tokens in the message, for a certain depth of layers. This interface depends on messages and contexts; it requires no agent roles, task labels, or fixed communication topology, which means the BRACE can be easily applied to all MAS. 
+
+2.2 Repair Plans 
+
+The unit of repair is a cell : the key and value vectors for one token at one decoder layer, including all KV heads. The model has L decoder layers, indexed from 0 to L − 1 in forward-execution order. Recomputing the KV vectors of token t at layer l > 0 requires its input hidden state, ob-tained by executing the preceding decoder layers for that token. Since BRACE does not transfer intermediate hidden states from the sender, a token designated for KV recompu-tation must be processed from layer 0 through its assigned stopping layer. Let ˆst denote the predicted priority for recomputing token 
+
+t’s KV, learned from its normalized attention-weighted value error on a logarithmic scale across profiling reads, and let 
+
+Sj (k) denote the positions of the k highest-scoring tokens of message Mj . These are the message tokens designated by the sender for KV recomputation at the reader. A plan x =(λ, ℓ ) specifies the number of selected repair tokens through fraction λ and their inclusive stopping layer ℓ, corresponding to a depth of ℓ + 1 layers. It recomputes 
+
+Pj (x) = Sj (k) × { 0, . . . , ℓ },k = ⌈λn j ⌉, Kj (x) = ( ℓ + 1) ⌈λn j ⌉ (1) cells. The sender fixes this recomputation set before transfer, and the reader executes it without further token selection. BRACE uses configurable finite grids of token fractions and stopping depths; the evaluation configuration is specified in Appendix F.1. The candidate set Ω contains the configured fraction–depth combinations and the Z ERO and T EXT end-points. All λ = 0 combinations represent Z ERO (complete message-cache reuse). The combination (λ, ℓ ) = (1 , L − 1) 
+
+is T EXT , which recomputes the full message from token identifiers without transferring its KV. At each message po-sition designated for KV recomputation, attention includes all causally visible KV entries, including those reused from the sender. The effect of repairing a selected set therefore depends on the still-reused entries it attends to, as well as on the set’s positions and depth. Appendix A provides the execution details. 
+
+2.3 A Read-Distortion Contract 
+
+BRACE measures the representation error that remains where a reader attends to a message. For a message read 
+
+(r, j ), consider a reference prompt in which every message follows T EXT . Let Trj contain query positions following the message together with the final prompt position that predicts the first output token. For layer l, KV head h, and message token t, let ¯al,h,t be reference attention averaged over these queries and over query heads sharing KV head 
+
+h. Let V fr denote reference values, and V x the values used when this message executes plan x, with other messages on BRACE: Distortion-Budgeted KV-Cache Communication and Repair Sender  Receiver                         
+
+> Offline profiling
+> Generate
+> message
+> Local
+> features
+> Tokens
+> Message KV
+> Distortion
+> predictor
+> Token
+> scorer
+> t1 t2 t3 t4 t5 t6 t7 t8 t9 t10
+> Token priority
+> original token-position order
+> Predicted distortion
+> Estimated
+> cost
+> Plan
+> selector
+> Cost model
+> Transfer +
+> recompute
+> Recomputed KV
+> Reused KV
+> Plan KV TEXT
+> Positions
+> 12345678910
+> 1
+> 2
+> 3
+> 4
+> 5
+> 6
+> 7
+> 8
+> Depth
+> Context signature
+> Tokens +
+> Selected KV
+> Receiver context
+> Selective
+> prefill
+> Assembled
+> cache
+> Decode
+> response
+> Profiling corpus
+> Profile repairs Learned
+> models
+> Repair
+> profiles
+> Token scorer
+> Distortion predictor
+> Payload Online dataflow Offline dataflow Offline profile loading
+
+Figure 3. Overview of BRACE. 
+
+TEXT . Define the read value energy and distortion as 
+
+Erj =∑︂ 
+
+> l,h
+
+∑︂ t∈Mj
+
+¯al,h,t ∥V fr 
+
+> l,h,t
+
+∥22,Drj (x) = 1
+
+Erj ∑︂ l,h ∑︂ t∈Mj
+
+¯al,h,t ∥V xl,h,t − V fr 
+
+> l,h,t
+
+∥22.
+
+(2) We consider reads with positive reference energy. The de-nominator is plan-independent; D is dimensionless and 
+
+D(TEXT ) = 0 . Uniform scaling of the reference attention cancels between numerator and denominator. These refer-ence quantities define offline supervision and evaluation; serving does not compute a fresh reader pass to obtain them. With attention weights fixed to their reference values, 
+
+Erj Drj (x) upper-bounds the sum of squared errors in the message’s contribution to the averaged attention outputs across layers and KV heads (Appendix E). This bound con-cerns representation error and does not directly guarantee end-to-end generation quality. Let ˆDrj (x) denote the sender’s prediction of Drj (x), esti-mated as described in Section 2.4. The application specifies two constraints on predicted read distortion. A per-read cap requires ˆDrj (x) ≤ εmax for every selected plan; a long-run average constraint requires the mean predicted distortion across reads to be at most ¯ε, where ¯ε ≤ εmax . Both thresh-olds use the normalization in Equation (2): they measure error relative to read value energy, rather than a fraction of full-reuse distortion. 
+
+2.4 Distortion Predictor 
+
+To select plans under the read-distortion contract before transfer, the sender must estimate Drj (x) without fresh reader values or reference attention weights. BRACE there-fore predicts plan distortion from sender decoding statistics and published context signatures. Token ranking determines which positions a plan recomputes; a separate predictor estimates the resulting read distortion. Let Arj = Drj (ZERO ) denote full-reuse distortion, termed the read’s amplitude . BRACE models the effect of repair as 
+
+ˆDrj (x) = ˆArj Φ( x | b(nj )) , (3) where b(nj ) is a message-length bucket and Φ estimates the fraction of full-reuse distortion remaining after plan x,with Φ( ZERO | b) = 1 and Φ( TEXT | b) = 0 . This approx-imation separates read-specific severity from the response to repair fraction and depth. Length buckets account for variation in that response with message length. Sharing the response table reduces online prediction to one amplitude estimate per read and profile lookups, and allows candidate plans to be compiled offline. 
+
+Ranking once per message. BRACE uses a gradient-boosted decision-tree regressor to map sender-side token features ft to a score ˆst = fscore (ft). Supervision is derived from each token’s normalized, attention-weighted value error under full reuse (Appendix B). The training target av-erages the logarithm of this contribution over profiling reads of the same token. A larger score therefore indicates a larger typical contribution to full-reuse distortion and assigns the token higher priority for KV recomputation. BRACE: Distortion-Budgeted KV-Cache Communication and Repair 
+
+The feature vector includes key/value norms averaged within four layer groups, a hidden-state norm, message-local and relative token positions, token type, a line-start indicator, and message length. Two attention statistics measure how strongly the token attends to the sender’s preceding con-text and how much attention it receives from later message tokens, capturing context dependence and within-message influence. Using only sender-local features makes ranking available before transfer and reusable across readers. The score order defines Sj (k) and is also used to construct the residual profile Φ. The aggregate Sj =∑︁ t∈Mj exp(ˆ st) sup-plies message sensitivity to the amplitude model, connecting token scoring to both components of the plan-distortion pre-dictor. 
+
+Estimating read-specific amplitude. Each agent pub-lishes a context signature comprising four vectors of val-ues averaged over context tokens and layers within each layer group, with KV heads concatenated. The distance 
+
+d(s, r ) is one minus the mean cosine similarity between cor-responding sender and reader vectors. The sender estimates amplitude as 
+
+ˆArj = exp gA(︁ log d(sj , r ), log Sj , log nj)︁ , (4) where gA is a learned log-mean prediction function and distances are floored at 10 −6 before taking logarithms. The inputs capture context mismatch, message sensitivity, and message length, allowing readers with different contexts to receive different plans despite sharing a token order. 
+
+Profiling the repair response. BRACE constructs Φ of-fline using reads with varied messages and sender and reader contexts. Profiling uses the trained scorer’s token order, matching the token selections used in online repair. For each plan within a message-length bucket, its entry is the total measured distortion after repair divided by the total full-reuse distortion over the same reads. This ratio sum-marizes the fraction of distortion remaining under that plan. The fitted profile is constrained to be non-increasing as ei-ther the recomputed token fraction or repair depth increases. Online, the sender scales this shared profile by the read-specific amplitude estimate to predict the distortion of each candidate plan. Profiling the executed repair response cap-tures dependencies on unrepaired cache entries; the planner does not equate the sum of selected token scores with the distortion that repair removes. Appendix B provides the training and profiling procedures. 
+
+2.5 Separable Communication and Repair Cost 
+
+Given the predicted distortion of each plan, the sender also estimates its communication and computation cost. Cache-based plans transfer the complete message KV and differ in how much they recompute; T EXT transfers token identifiers and recomputes the entire message. Let srow > 0 be the calibrated time to process one token through one decoder layer. For sender s = sj and reader r,define the transfer and placement cost per KV cell as 
+
+γsr = wsr 
+
+bcell 
+
+BW sr 
+
++ sfill , (5) where bcell is the cell size in bytes, BW sr is link bandwidth in bytes per second, wsr ∈ [0 , 1] is the fraction of trans-fer time not hidden by overlapping work, and sfill is the placement time per cell. The plan-dependent time cost is 
+
+crj (x) = {︄ nj Lγ sr + srow Kj (x), x̸ = TEXT ,nj Ls row , x = TEXT . (6) The cache path pays for transferring all message cells plus the chosen recomputation; T EXT pays for full mes-sage prefill. Common token-identifier transport and plan-independent prompt work are omitted. The model assumes additive transfer costs and a constant computation cost per token–layer unit. The total plan-dependent cost is therefore ∑︁ j crj (xrj ), providing the sep-arable cost objective used in subsequent plan selection. If 
+
+γsr ≥ srow , T EXT can be selected directly: it costs no more than any cache-based plan and has zero reference distortion. Deployment enters only through γsr , from co-located engines sharing a page pool to intra-node NVLink and inter-node fabrics; Section 3.6 reports the bandwidth sweep. Appendix C describes calibration and runtime de-tails. 
+
+2.6 Budget-Constrained Plan Selection 
+
+Each sender selects plans over successive planning events. Event k assigns reads of message Mk, containing nk cache-bearing tokens, to a known reader set Rk; by default, an event occurs at message completion. Let xrk ∈ Ω be the plan for reader r at event k. An online policy Π chooses these plans using the sender’s current information and prior history. The sender minimizes long-run expected cost per event subject to the predicted-distortion constraints: 
+
+min  
+
+> Π
+
+lim sup  
+
+> T→∞
+
+1
+
+T
+
+> T
+
+∑︂ 
+
+> k=1
+
+E[︄∑︂ 
+
+> r∈Rk
+
+crk (xrk )]︄ 
+
+s.t. ˆDrk (xrk ) ≤ εmax , r ∈ Rk, k ≥ 1,
+
+lim sup  
+
+> T→∞
+
+1
+
+T
+
+> T
+
+∑︂ 
+
+> k=1
+
+E[︄∑︂ 
+
+> r∈Rk
+
+(︁ 
+
+ˆDrk (xrk ) − ¯ε)︁]︄ ≤ 0.
+
+(7) The objective sums communication and computation costs over all readers of each event. The long-run constraint allocates ¯ε per read, so an event with |Rk| readers receives allowance |Rk|¯ε. This permits different distortion levels BRACE: Distortion-Budgeted KV-Cache Communication and Repair 
+
+across reads while the per-read cap limits each individual choice. T EXT provides a feasible zero-distortion alternative for every read. Because future messages and reader contexts are unknown, BRACE must make these decisions online while tracking its prior budget usage. 
+
+2.7 Online Budget-Aware Plan Selection 
+
+BRACE maintains one nonnegative virtual queue Qk per sender, initialized at Q1 = 0 , to track accumulated devia-tions from its predicted-distortion allowance. This scalar state carries budget usage from earlier events into the cur-rent decision. To address Equation (7) online, BRACE uses 
+
+drift-plus-penalty control (Neely, 2010): each event bal-ances current time cost against predicted distortion weighted by Qk. With W > 0 weighting time cost, this gives the per-read optimization problem 
+
+x∗ 
+
+> rk
+
+∈ arg min  
+
+> x∈Ω: ˆDrk (x)≤εmax
+
+{︂ 
+
+W c rk (x) + Qk ˆDrk (x)}︂ , (8) where a larger W places more weight on time cost relative to the queue-weighted distortion penalty. Since both terms add across readers, each reader’s plan can be selected separately using the same current Qk.
+
+Selecting a plan at the current budget state. To evalu-ate Equation (8) efficiently, BRACE compiles the residual profile into length-bucket-specific candidate sets called re-pair ladders . The selector first identifies cache candidates that satisfy the per-read cap, then searches them using the current cost–distortion objective. It compares the resulting cache candidate with T EXT using the full cost, including cache transport. If no cache candidate is feasible, it selects TEXT . Thus, ladder search implements the current deci-sion within the budget-control algorithm. Appendix D gives the offline construction, search procedure, and integer-cost approximation. 
+
+Updating the budget state. After assigning plans to all readers at event k, the sender updates 
+
+Qk+1 = max {︄ Qk +∑︂ 
+
+> r∈Rk
+
+ˆDrk (xrk ) − | Rk|¯ε, 0}︄ . (9) Predicted distortion above the event’s allowance raises Q,increasing the distortion penalty at subsequent events; an event below the allowance reduces Q, subject to its zero lower bound. All readers in the current event use the pre-update Qk, followed by one update for that event. The update is computed locally from the selected plans’ pre-dicted distortions. Algorithm 1 combines prediction, plan selection, budget accounting, and transfer in one online procedure. 
+
+Algorithm 1 Online budget-aware plan selection at event k
+
+Require: Mk, Rk, shared token order, signatures, links, offline artifacts 
+
+Require: Qk, W > 0, cap εmax , budget ¯ε 
+
+> 1:
+
+for each reader r ∈ Rk do  
+
+> 2:
+
+Predict plan distortions and estimate costs.  
+
+> 3:
+
+Initialize xrk ← TEXT . 
+
+> 4:
+
+Search repair ladders for a cap-feasible cache candi-date.  
+
+> 5:
+
+if a cache candidate is found then  
+
+> 6:
+
+Choose xrk between the candidate and T EXT us-ing Equation (8).  
+
+> 7:
+
+end if  
+
+> 8:
+
+end for  
+
+> 9:
+
+Update Q once using Equation (9).  
+
+> 10:
+
+Send token IDs, plans, positions for KV recomputation, and complete KV pages for cache-based plans. The sender transmits token identifiers, the repair fraction and stopping layer, and the positions designated for KV recomputation; cache-based plans also include complete message KV pages. The reader executes this fixed plan as specified in Appendix A. 
+
+Budget guarantees. Every selected plan satisfies the pre-dicted cap. With a positive average budget, bounded reader counts, and bounded per-read plan-cost range, total pre-dicted distortion is bounded by the accumulated per-read allowance plus a constant. Consequently, any excess above the mean budget vanishes as the read count grows. If predic-tions equal the conditional mean of realised distortion given the planner’s information and history, the bound extends to expected cumulative realised distortion. Appendix E states the assumptions and proves the budget and cost results. 
+
+# 3 EVALUATION 
+
+We evaluate whether sender-side repair preserves receiver fidelity while reducing message recomputation, and whether the controller allocates that work under the predicted-distortion contract. The experiments separate three ques-tions: the effectiveness of token ranking, the cost of read-specific allocation, and the runtime conditions under which cache transport pays. We first report executed outputs on five models. We then examine budget tracking and its sup-porting mechanisms, before relating the saved computation to receiver prefill and communication latency. 
+
+3.1 Experimental Setup 
+
+We evaluate Llama-3.1-8B, Qwen2.5-7B, Qwen3-14B, Mistral-NeMo-12B, and Qwen3-32B using BF16 eager at-tention and batch-one selective prefill on NVIDIA A100, BRACE: Distortion-Budgeted KV-Cache Communication and Repair                                               
+
+> Table 1. Qwen3-32B checker accuracy (%) on 593 held-out re-ceiver prompts; BRACE uses the 300 GB/s link preset.
+> Method GSM8K MMLU MATH HotpotQA GAIA Pooled TEXT 96.3 42.6 63.7 82.3 38.6 69.3 EPIC 97.5 48.9 66.7 80.8 29.8 70.5 CacheBlend 97.5 45.4 66.7 82.3 31.6 70.2 RelayCaching 96.3 46.8 71.6 82.3 35.1 71.3 BRACE (Full) 96.9 44.7 66.7 82.3 35.1 70.2 BRACE ( ¯ε= 0 .2)95.7 45.4 61.8 81.5 36.8 69.1 BRACE ( ¯ε= 0 .1)96.9 43.3 61.8 82.3 38.6 69.3
+
+H100, and H200 GPUs. Thinking is disabled for Qwen3. All models use a shared corpus of 482 tasks from GSM8K, MMLU, MATH, HotpotQA, and GAIA, paired with 436 private contexts. Model configurations and dataset splits appear in Appendix G. We compare BRACE with T EXT , Z ERO , and reimplementa-tions of the selection rules of CacheBlend (Yao et al., 2025), EPIC (Hu et al., 2025), and RelayCaching (Geng et al., 2026) in a common executor. BRACE (Full) is our own fixed-plan variant: it applies BRACE’s sender ranking at a fixed fraction and full depth without the budgeted planner, to isolate ranking from adaptive planning. The fixed-fraction baselines use λ = 0 .15 . Random selection, quarter-depth layer blocks, and shallower fixed-plan variants provide ad-ditional controls. Implementation settings and statistical procedures are given in Appendix F. 
+
+3.2 Executed Repair and Receiver Fidelity End-to-end answer accuracy. Table 1 compares the ac-curacy of generated answers for Qwen3-32B across bench-mark sources and methods. Accuracy is the fraction marked correct by each dataset’s checker. All methods use the same 593 held-out receiver prompts over 80 tasks. BRACE achieves pooled accuracy of 69.1% at budget 0.2, compared with 69.3% for T EXT . The paired task-cluster difference is −0.2 percentage points [−2.0, 1.6] . Tighten-ing the budget to 0.1 gives 69.3%, with a difference of 0.0
+
+points [−1.2, 1.3] . Both configurations satisfy the five-point non-inferiority criterion (Appendix F), and both also meet the stricter three-point margin used by the debate pilot in Figure 1. This conclusion concerns pooled accuracy; indi-vidual benchmarks can move in different directions. Results for the other four models are reported in Appendix H. 
+
+Sender ranking improves a fixed repair budget. Fig-ure 4 compares output fidelity with repair work. KL 8 is the teacher-forced KL divergence averaged over the first eight tokens of the T EXT continuation. The repair frac-tion κprompt averages the proportion of message KV cells recomputed per receiver prompt. BRACE (Full) reduces KL 8 relative to EPIC and CacheBlend by 1.4–2.2 × on the four exploratory models, using equal or fewer repaired cells. The reduction is 1.3 × on Qwen3-32B. On Llama-3.1-8B, for example, BRACE (Full) yields KL 8 0.042, compared with 0.087 for EPIC and 0.085 for CacheBlend. CacheBlend recomputes 0.203 of message cells, versus 0.153 for BRACE (Full), before separately accounting for its detection work. The ranking benefit also appears in whole-continuation KL and token argmax agreement, the fraction of positions with the same highest-probability token as T EXT (Appendix H). Thus, the sender’s statistics identify useful repair positions without a receiver-side probe. 
+
+The budget selects an operating point. Tightening the budget from 0.2 to 0.1 reduces KL 8 on every model. On Llama-3.1-8B it falls from 0.034 to 0.014 as κprompt in-creases from 0.212 to 0.454. On Qwen3-14B, it falls from 0.054 to 0.023 as the repair fraction increases from 0.364 to 0.667. These means include the T EXT exit: respectively 13% and 51% of Qwen3-14B prompts use T EXT at the two budgets. The exit contributes both zero distortion and full recomputation. An equal numerical budget has different implications across models. At budget 0.2, Qwen2.5-7B recomputes only 0.083 of message cells on the mean prompt, while Qwen3-32B recomputes 0.551. Amplitude and the repair response deter-mine this difference; ¯ε is an absolute normalized-distortion allowance, rather than a fixed fraction of each model’s full-reuse distortion. Consequently, the primary contrast against BRACE (Full) is not a matched-work comparison. BRACE has lower KL 8 on Llama-3.1-8B and both Qwen3 models, but higher KL 8 on Qwen2.5-7B and Mistral-NeMo-12B at budget 0.2. Its contribution is the budgeted allocation and text/cache choice, rather than a universal divergence improvement over its own fixed ranked plan. 
+
+Output stability and accuracy measure different effects. 
+
+Table 2 reports answer change. It compares extracted an-swers with T EXT ; responses reaching the 512-token cap or lacking an extractable answer share one outcome class. Full reuse changes 18.0–42.1% of answers on the exploratory models and 18.7% on Qwen3-32B; BRACE at budget 0.1 lowers the rate on every model. Qwen2.5-7B remains rela-tively insensitive at the answer level: its cache-based meth-ods change 31–37% of answers despite substantial differ-ences in KL 8.Accuracy and output stability need not move together. At budget 0.1, BRACE matches T EXT ’s 69.3% accuracy on Qwen3-32B while reducing answer change from 18.7% un-der full reuse to 5.7%. Preserved accuracy does not by itself imply closer preservation of the reference behavior. We report accuracy alongside divergence and answer change; Appendix H.2 provides the per-benchmark analysis and capped-answer sensitivity. BRACE: Distortion-Budgeted KV-Cache Communication and Repair 0 .2 .5 10.01 .03 .1 .3 
+
+> First-eight-token KL
+
+(a) Llama-3.1-8B    
+
+> 0.2 .5 1
+
+(b) Qwen2.5-7B    
+
+> 0.2 .5 1
+
+(c) Qwen3-14B    
+
+> 0.2 .5 1
+
+(d) Mistral-NeMo-12B    
+
+> 0.2 .5 1
+
+(e) Qwen3-32B Mean repaired-cell share κprompt          
+
+> TEXT ZERO EPIC CacheBlend RelayCaching BRACE (Full) BRACE (̄ ε= 0.2) BRACE (̄ ε= 0.1)
+
+Figure 4. Receiver KL 8 across five models: at fixed repair, sender ranking reduces KL 8 by 1.3–2.2 × against EPIC and CacheBlend. 
+
+Table 2. Answer change from T EXT (%) across five models.                                           
+
+> Method Llama-3.1 8B Qwen2.5 7B Qwen3 14B Mistral-NeMo-12B Qwen3 32B TEXT 0.0 0.0 0.0 0.0 0.0 ZERO 36.6 34.9 18.0 42.1 18.7 EPIC 28.0 34.1 14.9 32.9 17.0 CacheBlend 26.7 37.4 14.8 31.9 16.9 RelayCaching 26.3 31.5 11.7 35.2 14.7 BRACE (Full) 23.5 33.9 12.9 26.3 13.0 BRACE ( ¯ε= 0 .2)23.5 33.6 10.2 27.2 8.9 BRACE ( ¯ε= 0 .1)16.4 31.4 5.5 18.3 5.7
+
+3.3 Budget Tracking and Calibration 
+
+Figure 5 separates the queue’s allocation effect from pre-diction error. We use a predicted cap of 0.35 and aver-age budgets of 0.1, 0.2, and 0.3. Here Dtab denotes the stored distortion response for a selected plan; Dexec de-notes distortion measured when the chosen plans execute jointly. At budget 0.2, online mean predictions are 0.18– 0.21 against table-realised means of 0.18–0.22 (Figure 5(a)). The first four models track the requested operating region, with a finite-stream excess; Qwen3-32B uses less than its allowance. Across all three budgets, the largest positive rela-tive excess in Dtab is 10.3% online and 8.4% in continuous replay. These are empirical lookup results, not measure-ments of a realised hard cap. The queue matters even though every decision already obeys the predicted cap. Removing it leaves replay mean distortion at 0.22–0.36, independent of the requested average budget (Figure 5(b)). The cap-only rule chooses the cheapest in-dividually feasible plan and has no reason to compensate for expensive reads with additional repair elsewhere. The virtual queue supplies that incentive: spending above the ac-cumulated allowance raises the subsequent distortion price. Its online maximum at budget 0.2 is 0.68–1.71 across the five models (Appendix I). Aggregate agreement does not imply conditional calibra-tion. Selected-plan ∑︁ Dtab /∑︁ ˆD ranges from 0.98 to 1.08 across budgets and models, but errors within prediction bins 0.1 0.2 0.3  
+
+> Average budget ̄ ε
+> 0.1 0.2 0.3
+> Mean distortion
+> (a) Predicted vs. realised
+> Llama-3.1-8B Qwen2.5-7B Qwen3-14B Mistral-NeMo-12B Qwen3-32B Llama-3.1-8B Qwen2.5-7B Qwen3-14B Mistral-NeMo-12B Qwen3-32B
+> 0.0 0.1 0.2 0.3 0.4
+> Mean  Dtab
+> (b) Queue ablation, 0.2
+> BRACE, online Cap only, replay
+
+Figure 5. Predicted-distortion budget tracking and queue ablation across five models. 
+
+are larger. At budget 0.2, 8.5–17.4% of online segments exceed 0.35 in table-realised distortion, although their pre-dictions obey the cap. For single-message prompts alone, the corresponding rates are 7.0–13.2%. The queue uses predicted distortion and therefore cannot correct systematic errors in the predictor. Its realised-distortion guarantee re-quires the additional calibration assumptions in Appendix E. A conformal adjustment, inflating each prediction by a held-out quantile of its residual, would bound the realised ex-ceedance rate without distributional assumptions; we leave this calibration layer to future work. The controller groups queue updates by receiver prompt within a stream, rather than by sender message completion as in Section 2.7. Moreover, jointly repairing two messages can change their responses relative to isolated lookup. At budget 0.2, executed summed distortion exceeds lookup by more than 25% on 0–8.2% of eligible two-message prompts on the first four models and 24.4% on Qwen3-32B. We retain these distinctions when interpreting the replayed cost results below. 
+
+3.4 Why Sender-Side Repair Works A small token set carries much of the error. Figure 6(a) measures how much full-reuse distortion is associated with BRACE: Distortion-Budgeted KV-Cache Communication and Repair Llama-3.1-8B Qwen2.5-7B Qwen3-14B Mistral-NeMo-12B Qwen3-32B       
+
+> 0.00 0.25 0.50 0.75 1.00
+> Captured share  (a) Distortion in top 10%
+> Reader oracle Sender scorer Key norm Position 12468
+> Depth tier (8 = full)
+> 0.0 0.2 0.4 0.6 0.8 1.0
+> Residual fraction Φ
+> (b) Depth at λ= 0.2
+> Llama-3.1-8B Qwen2.5-7B Qwen3-14B Mistral-NeMo-12B Qwen3-32B
+
+Figure 6. Sender ranking captures 60–68% of full-reuse distortion in the top 10% of tokens; repair depth determines the residual. 
+
+the selected tokens. A reader-specific oracle’s top 10% ac-counts for 75–81% of the distortion mass. The sender scorer captures 60–68%, versus 31–42% for key norm and 11–24% for position. This concentration explains why ranking mat-ters at small fractions: a random selection spends most of its work on cells that contribute little to the read-weighted error. 
+
+Depth determines whether those tokens are repaired. 
+
+Figure 6(b) shows that, at λ = 0 .2, full-depth residual fractions Φ = ∑︁ D/ ∑︁ A are 0.381, 0.334, 0.493, 0.440, and 0.504. Half-depth repair instead leaves 0.645, 0.942, 0.990, 0.783, and 0.997. The layer distribution explains this difference. The first eighth of depth contributes at most 0.1% of pooled amplitude on every model, and the deepest layers carry a large share of it. Shallow repair cannot remove error in layers whose KV remains stale. Llama offers useful intermediate stopping points; the Qwen models require much deeper repair. The controller’s choices reflect this structure: partial-depth cache plans account for 22.4% of Llama decisions and 27.7% of Mistral decisions at budget 0.3, but none on either Qwen3 model. 
+
+Ranking and response transfer across the tested shifts. 
+
+True token-distortion orders for two readers of the same mes-sage have mean Spearman correlation 0.960–0.990. One sender order is therefore useful to multiple readers in this corpus. Scorer correlations with true token distortion re-main 0.75–0.81 on held-out contexts, tasks, and message types. Pooled profile-transfer log error is at most 0.014, although per-read variation is larger. Message length and token position are major scorer features on four models; this evidence supports the complete sender-feature scorer, rather than attributing its benefit solely to attention-derived content statistics. Amplitude prediction is less precise, with ρ( ˆA, A ) = 0 .24 –0.63 and mean absolute log error 0.14–0.25, and is the main remaining prediction error (Appendix K). Distortion is also more reliable for ordering plans within a prompt than for 0.0 0.1 0.2 0.3 0.4 0.5        
+
+> Mean table distortion Dtab
+> 0.0 0.2 0.4 0.6 0.8 1.0
+> Message cost / TEXT
+> Static-plan convex hull BRACE, ̄ ε= 0.1 BRACE, ̄ ε= 0.2 BRACE, ̄ ε= 0.3
+
+Figure 7. Llama-3.1-8B matched-distortion message cost: at bud-get 0.1, BRACE saves 15.6 percentage points of T EXT cost against fixed plans. 
+
+predicting output divergence across prompts: the median within-prompt Spearman correlation between Dexec and KL 8 is 0.73–0.92, whereas pooled correlations are 0.16– 0.54. We accordingly interpret D as a representation-error budget with useful plan ordering rather than as an answer-quality predictor. 
+
+3.5 Allocation Cost at Matched Distortion 
+
+We compare adaptive allocation with the lower convex hull of 34 fixed plans: 32 fraction–depth combinations, Z ERO ,and T EXT . A hull point represents a read-independent ran-domized mixture of two fixed plans. It knows their realised aggregate responses in hindsight and has no individual pre-dicted cap. We interpolate its cost at BRACE’s achieved mean Dtab , rather than compare nominal budgets. Figure 7 reports the available full-corpus replay. On the four exploratory models at budgets 0.1 and 0.2, BRACE costs 0.68–0.93 of the static mixture under the 300 GB/s preset. Read-specific allocation exploits differences in mes-sage length and predicted amplitude: the same fractional repair costs more on a long message, and removes different absolute distortion on different reads. On Llama-3.1-8B at budget 0.1, the difference is 15.6 percentage points of TEXT ’s message cost. A large relative reduction need not imply a large absolute one; on Qwen2.5-7B at budget 0.3, the difference is only about 0.7 percentage points of T EXT 
+
+cost. 
+
+3.6 Prefill Work and Communication Saved message cells translate into fewer receiver queries. 
+
+Private-prompt positions still execute at every layer. On the online corpus, Z ERO removes 31–40% of the mean prompt’s query rows and BRACE at budget 0.2 removes 12–34%; on uncontended physical repair executions, its paired prefill-time ratios to T EXT range from 0.75 to 0.90 (denominators, hardware, and aggregate work in Appendix L). To expose the workload dependence, we count prefill token-BRACE: Distortion-Budgeted KV-Cache Communication and Repair 2 3 5 8    
+
+> Agents N (three rounds)
+> 10 3
+> 10 4
+> Token-forwards per task  (a) Prefix-cached work
+> TEXT, prefix cached Fixed κ= 0.2 ZERO Decode (unchanged) 358
+> Agents N (three rounds)
+> 0.5 1.0 1.5
+> Prefill + merge (GPU-s)  (b) Measured, one H200
+> Agents separate Round batched
+
+Figure 8. Three-round debate prefill work and H200 time: fixed 20% repair cuts prefill-plus-merge time by 2.8 × at eight agents. 
+
+forwards in an all-to-all debate while increasing the number of agents N : three rounds, 400 private tokens per agent, and 250-token messages. The baseline is prefix-cached TEXT , in which each agent reuses its own history and prefills only newly received peer messages; repair at fraction κ
+
+prefills that share of each message. Fixed κ = 0 .2 reduces prefill token-forwards by 57%, 67%, and 72% at N =3, 5, 8 (Figure 8(a)). The saving grows with scale because each round adds (N − 1) peer messages per agent while the private context stays fixed, so messages dominate the remaining prefill work. These are counts of layerwise token computations, not attention FLOPs or elapsed time. The independent execution microbenchmark in Figure 8(b) measures the associated prefill and merge cost. With eight agents batched by round, T EXT costs 1.50 GPU-s per task, compared with 0.54 for fixed κ = 0 .2 and 0.29 for Z ERO :reductions of 2.8 × and 5.1 ×. A short prefill still pays for processing the model weights and attending over the existing cache, which explains why elapsed time does not scale with token counts alone. 
+
+The link determines whether the saving pays for trans-port. The design compares complete-cache transport and repair with T EXT . Under Equation (6), T EXT dominates all cache plans when γsr ≥ srow .Figure 9 illustrates this effect for a Llama receiver of two 250-token messages, combining measured H200 prefill and merge with modelled complete-cache transfer. Repair at 
+
+κ = 0 .2 roughly halves the compute, but shipping the com-plete KV payload overtakes T EXT below a crossover near 44.8 Gb/s; above it the speedup grows toward 1.79 ×. Cache transport therefore pays off on datacenter links and loses on slower ones. Complete-page placement has not been separately remeasured. 
+
+3.7 Goodput in a Loaded Prefill Pool 
+
+Figure 2 reports TTFT-SLO goodput for Llama-3.1-8B on a CUDA-graph prefill pool with GPU-to-GPU cache transfer. 1 10 100 1k 10k 
+
+Link bandwidth (Gb/s) 
+
+0.0 0.5 1.0 1.5 2.0 
+
+> Round speedup over TEXT
+
+(a) Full-cache transport     
+
+> ZERO Fixed κ= 0.2 TEXT / repair exit Fixed κ= 0.35
+
+Figure 9. Complete-cache transport sensitivity: fixed 20% repair crosses T EXT near 44.8 Gb/s on H200. 
+
+At 15.3 offered requests/s, the first sweep level where prefix-cached T EXT misses the TTFT SLO on at least 10% of requests, BRACE delivers 15.0 versus 12.1 good requests/s, a 1.24 × gain. At 18.7 offered requests/s, it delivers 18.0 versus 9.1 good requests/s (1.99 ×), while p95 TTFT falls from 341 to 117 ms. Across the sweep, peak goodput rises from 12.1 to 20.9 requests/s (1.73 ×); the two peaks occur at different offered loads. The SLO and trace protocol appear in Appendix M.4. The cache arm executes 31% as many query rows as T EXT ,reducing mean service time from 45.3 to 32.8 ms, includ-ing prediction and KV transfer. A same-GPU A100 run shows the same gain (Appendix M.4). These results show that BRACE turns saved prefill work into higher serving capacity and fewer TTFT-SLO violations. 
+
+# 4 CONCLUSION 
+
+In order to free the servers from unnecessary re-prefilling to increase system throughput, in this paper we presented BRACE, which combines a read-level distortion model, sender-side token ranking, and online cost-aware selection of text or selectively repaired KV. Its controller enforces per-read predicted-distortion caps and bounds long-run average predicted distortion. Across the evaluated models, selec-tive repair improves output fidelity over full reuse while reducing receiver prefill work. In a loaded A100 prefill pool, BRACE raises peak TTFT-SLO goodput by 1.73 ×
+
+over prefix-cached text. These results support distortion-budgeted cross-context KV reuse for multi-agent serving. 
+
+# ACKNOWLEDGEMENTS 
+
+This work was supported by a collaboration program be-tween university and Amazon. BRACE: Distortion-Budgeted KV-Cache Communication and Repair 
+
+# REFERENCES 
+
+Agarwal, S., Sundaresan, S., Mitra, S., Mahapatra, D., Gupta, A., Sharma, R., Kapu, N. J., Yu, T., and Saini, S. Cache-Craft: Managing chunk-caches for efficient retrieval-augmented generation. Proceedings of the ACM on Management of Data , 2025. doi: 10.1145/3725273. Bai, T. and Eisner, J. Accelerating language model work-flows with Prompt Choreography. Transactions of the Association for Computational Linguistics , 14:253–270, 2026. doi: 10.1162/tacl.a.643. Fang, T., Zheng, Z., Ma, Z., Lu, Y., Lin, H., Han, X., and Sun, L. FlashAgents: Accelerating multi-agent LLM systems via streaming prefill overlap. In Proceedings of Machine Learning and Systems (MLSys) , volume 8, pp. 318–331, 2026. Fourney, A., Bansal, G., Mozannar, H., Tan, C., Salinas, E., Zhu, E., Niedtner, F., Proebsting, G., Bassman, G., Gerrits, J., Alber, J., Chang, P., Loynd, R., West, R., Dibia, V., Awadallah, A., Kamar, E., Hosn, R., and Amershi, S. Magentic-One: A generalist multi-agent system for solving complex tasks. arXiv preprint arXiv:2411.04468 ,2024. Microsoft Research Technical Report MSR-TR-2024-47. Fu, T., Min, Z., Zhang, H., Yan, J., Dai, G., Ouyang, W., and Wang, Y. Cache-to-Cache: Direct semantic commu-nication between large language models. In International Conference on Learning Representations (ICLR) , 2026. Geng, Y., Gao, Y., Wu, W., Liu, G., and Liu, J. Relay-Caching: Accelerating LLM collaboration via decoding KV cache reuse. In Proceedings of the 43rd Interna-tional Conference on Machine Learning (ICML) , volume 306 of Proceedings of Machine Learning Research , pp. 34524–34543, 2026. Hong, S., Zhuge, M., Chen, J., Zheng, X., Cheng, Y., Wang, J., Zhang, C., Wang, Z., Yau, S. K. S., Lin, Z., Zhou, L., Ran, C., Xiao, L., Wu, C., and Schmidhuber, J. MetaGPT: Meta programming for a multi-agent collaborative frame-work. In International Conference on Learning Repre-sentations (ICLR) , 2024. Hu, J., Huang, W., Wang, W., Wang, H., Hu, T., Zhang, Q., Feng, H., Chen, X., Shan, Y., and Xie, T. EPIC: Efficient position-independent caching for serving large language models. In Proceedings of the 42nd Interna-tional Conference on Machine Learning (ICML) , volume 267 of Proceedings of Machine Learning Research , pp. 24391–24402, 2025. Kwon, W., Li, Z., Zhuang, S., Sheng, Y., Zheng, L., Yu, C. H., Gonzalez, J. E., Zhang, H., and Stoica, I. Ef-ficient memory management for large language model serving with PagedAttention. In Proceedings of the 29th Symposium on Operating Systems Principles (SOSP) , pp. 611–626, 2023. doi: 10.1145/3600006.3613165. Liu, Y., Li, H., Cheng, Y., Ray, S., Huang, Y., Zhang, Q., Du, K., Yao, J., Lu, S., Ananthanarayanan, G., Maire, M., Hoffmann, H., Holtzman, A., and Jiang, J. CacheGen: KV cache compression and streaming for fast large language model serving. In Proceedings of the ACM SIGCOMM 2024 Conference , pp. 38–56, 2024. doi: 10.1145/3651890.3672274. Liu, Y., Huang, Y., Yao, J., Feng, S., Gu, Z., Du, K., Li, H., Cheng, Y., Jiang, J., Lu, S., Musuvathi, M., and Choukse, E. DroidSpeak: KV cache sharing across fine-tuned model variants. In 23rd USENIX Symposium on Net-worked Systems Design and Implementation (NSDI) , pp. 319–338, 2026. Neely, M. J. Stochastic Network Optimization with Application to Communication and Queueing Sys-tems . Synthesis Lectures on Communication Net-works. Morgan & Claypool Publishers, 2010. URL 
+
+https://www.morganclaypoolpublishers. com/catalog_orig/product_info_ products_id-134.html .Pan, Z., Patel, A., Shen, Y., Hu, Z., Guan, Y., Li, W.-L., Qin, L., Wang, Y., and Ding, Y. KVFlow: Efficient prefix caching for accelerating LLM-based multi-agent workflows. In Advances in Neural Information Process-ing Systems (NeurIPS) , volume 38, pp. 126246–126265, 2025. Qian, C., Liu, W., Liu, H., Chen, N., Dang, Y., Li, J., Yang, C., Chen, W., Su, Y., Cong, X., Xu, J., Li, D., Liu, Z., and Sun, M. ChatDev: Communicative agents for software development. In Proceedings of the 62nd Annual Meeting of the Association for Computational Linguistics (ACL), Volume 1: Long Papers , pp. 15174–15186, 2024. doi: 10.18653/v1/2024.acl-long.810. Qin, R., Li, Z., He, W., Cui, J., Ren, F., Zhang, M., Wu, Y., Zheng, W., and Xu, X. Mooncake: Trading more storage for less computation — a KVCache-centric architecture for serving LLM chatbot. In 23rd USENIX Conference on File and Storage Technologies (FAST) , pp. 155–170, 2025. Wu, Q., Bansal, G., Zhang, J., Wu, Y., Li, B., Zhu, E., Jiang, L., Zhang, X., Zhang, S., Liu, J., Awadallah, A. H., White, R. W., Burger, D., and Wang, C. AutoGen: Enabling next-gen LLM applications via multi-agent conversations. In 
+
+Conference on Language Modeling (COLM) , 2024. Yao, J., Li, H., Liu, Y., Ray, S., Cheng, Y., Zhang, Q., Du, K., Lu, S., and Jiang, J. CacheBlend: Fast large language BRACE: Distortion-Budgeted KV-Cache Communication and Repair 
+
+model serving for RAG with cached knowledge fusion. In Proceedings of the Twentieth European Conference on Computer Systems (EuroSys) , pp. 94–109, 2025. doi: 10.1145/3689031.3696098. Ye, H., Gao, Z., Ma, M., Wang, Q., Fu, Y., Chung, M.-Y., Lin, Y., Liu, Z., Zhang, J., Zhuo, D., and Chen, Y. KVCOMM: Online cross-context KV-cache com-munication for efficient LLM-based multi-agent systems. In Advances in Neural Information Processing Systems (NeurIPS) , volume 38, pp. 17882–17928, 2025. Zheng, L., Yin, L., Xie, Z., Sun, C., Huang, J., Yu, C. H., Cao, S., Kozyrakis, C., Stoica, I., Gonzalez, J. E., Barrett, C., and Sheng, Y. SGLang: Efficient execution of struc-tured language model programs. In Advances in Neural Information Processing Systems (NeurIPS) , volume 37, pp. 62557–62583, 2024. Zhong, Y., Liu, S., Chen, J., Hu, J., Zhu, Y., Liu, X., Jin, X., and Zhang, H. DistServe: Disaggregating prefill and decoding for goodput-optimized large language model serving. In 18th USENIX Symposium on Operating Sys-tems Design and Implementation (OSDI) , pp. 193–210, 2024. Zou, J., Qiu, R., Li, G., Yang, X., Tieu, K., Lu, P., Shen, K., Tong, H., Choi, Y., He, J., Zou, J., Wang, M., and Yang, L. Latent collaboration in multi-agent systems. In Proceedings of the 43rd International Conference on Machine Learning (ICML) , volume 306 of Proceedings of Machine Learning Research , pp. 168813–168847, 2026. BRACE: Distortion-Budgeted KV-Cache Communication and Repair 
+
+# A SELECTIVE PREFILL EXECUTION 
+
+This appendix specifies how the reader executes the sender-assigned repair plans defined in Section 2.2. 
+
+Layerwise execution. The reader allocates KV buffers covering all positions of its assembled prompt at every decoder layer. It places each received message’s sender-produced KV vectors in the corresponding prompt posi-tions and re-encodes the positional information in the keys for those positions. This changes positional alignment, while the cached representations remain conditioned on the sender’s context. Let Br denote the positions processed through all L decoder layers: the reader’s own prompt to-kens, all tokens of messages received as T EXT , and any message tokens without sender KV entries. The last cate-gory includes a final generated token that has not yet been processed by the sender’s decoder. For a chosen plan xrj = ( λrj , ℓ rj ), write krj = ⌈λrj nj ⌉.The reader maps the message-local positions Sj (krj ) to its assembled prompt; denote the resulting prompt positions by Srj . For Z ERO , set ℓrj = −1 and Srj = ∅. Let Ul be the positions at which the reader evaluates decoder layer l.The following union ranges over messages received with KV caches: 
+
+Ul = Br ∪⋃︂  
+
+> j:ℓrj ≥l
+
+Srj . (10) For every position in Ul, the reader computes query, key, and value vectors from that position’s input hidden state, writes the computed KV vectors into its layer-l buffers, and evaluates the decoder layer’s attention and feedforward op-erations. Attention uses the full KV buffers under the usual causal mask: a query can attend to all prompt positions up to and including its own position, whether their KV vectors were recomputed or reused. Restricting Ul therefore reduces the positions at which decoder computations execute, with-out removing unmodified message tokens from the attention context. For every prompt position t ∈ S rj , the reader executes decoder layers 0, . . . , ℓ rj for token t and replaces its KV vectors at those layers. At layers l > ℓ rj , it performs no query, KV, or hidden-state computation for that token; the KV buffers retain the sender-produced vectors for the same token at each such layer. Message tokens outside Srj retain their sender-produced KV vectors at every layer. 
+
+Reference computation and prompt completion. KV recomputation does not generally reproduce the fresh ref-erence values. At layer l > 0, a token’s input hidden state incorporates attention computations from preceding layers, which may have used reused KV vectors at other positions. That hidden state, and consequently the recomputed KV vec-tors, can differ from the result of fully prefilling the reader’s prompt. If every prompt position is instead processed at every layer, the executor performs the same mathematical computation as standard full prefill; this provides its correct-ness reference. In our prompt construction, template tokens following the message spans also belong to Br. The final prompt token is therefore processed through all L layers, producing the final hidden state required to predict the first output token. 
+
+Context publication and on-demand reads. Context sig-natures are published when contexts change, independently of individual read requests. The default planning event assumes readers are known when the message completes. For an on-demand memory read, the cache holder performs a separate planning event for the requested readers, using the latest available signatures. No realised-distortion mea-surement is returned to the sender for budget accounting. Retention for future requests belongs to the surrounding cache service. 
+
+# B DISTORTION PREDICTOR PREPARATION 
+
+This appendix specifies the training and profiling procedures supporting Section 2.4. Table 3 summarizes the offline artifacts provisioned to online serving. 
+
+Ranking tokens once. For message token t in read (r, j ),define its read-weighted stale deviation and normalized con-tribution by 
+
+δrj,t =∑︂ 
+
+> l,h
+
+¯al,h,t ∥V st  
+
+> l,h,t
+
+− V fr 
+
+> l,h,t
+
+∥22,˜︁ 
+
+δrj,t = δrj,t /E rj ,
+
+(11) where V st denotes the sender-produced values. Thus 
+
+Arj =∑︁ t∈Mj˜︁ δrj,t . The training procedure averages the logarithm of ˜︁ δrj,t over profiling reads of the same message token, clipping contributions at 10 −12 before taking loga-rithms. The read-specific normalizer Erj does not change token ordering within a read. A gradient-boosted scorer fits these targets using only sender features: key/value norms averaged within the four layer groups, the input hidden-state norm at the first stopping layer, message length, absolute and relative token position, token type, and a line-start indicator. Attention received from later message tokens (influence) and attention assigned to the sender’s private context prefix (contamination) provide two additional features. The score 
+
+ˆst predicts this reader-averaged log target, rather than the deviation measured for an individual reader. One ordering therefore serves every reader of a message. Its exponentiated sum Sj =∑︁ t∈Mj exp(ˆ st) supplies an aggregate sensitivity feature to the amplitude regressor. BRACE: Distortion-Budgeted KV-Cache Communication and Repair 
+
+Estimating read amplitude. Each context signature com-prises four mean-value vectors, averaging context tokens and layers within each depth group and concatenating KV heads. Let z(g) 
+
+> a
+
+denote group g for agent a. For sender s
+
+and reader r, their context distance is 
+
+d(s, r ) = 1 − 14
+
+> 4
+
+∑︂ 
+
+> g=1
+
+cos( z(g) 
+
+> s
+
+, z (g) 
+
+> r
+
+), (12) In Equation (4), gA is the learned log-mean prediction func-tion, including any offline calibration. Distances are floored at 10 −6 before taking logarithms. The gradient-boosted amplitude regressor uses Gamma loss with a log link and is constrained to be non-decreasing in distance, targeting mean amplitude rather than the geometric mean of a log-transformed target. Message sensitivity and context distance can therefore affect amplitude separately. Four value sum-maries require 8 KiB in FP16 for Llama-3.1-8B; a signature is refreshed independently of individual reads. A published signature can differ from the reader’s context at execution time; this mismatch is a source of prediction error. 
+
+Measuring the repair response. BRACE measures the read distortion remaining after selective recomputation to capture the effects of dependencies between recomputed and reused KV. The per-read profiling procedure uses message– sender-context–reader-context triples, covering varied mes-sage sources, lengths, and context compositions. Context pools vary instructions, documents, tools, and history; pre-dictor inputs exclude identities, roles, topology positions, and task labels. The fitting procedure freezes the scorer be-fore collecting its repair profile and reserves disjoint sources and context pools for calibration and validation. This makes the artifacts model-level rather than application-specific; accuracy on new traffic remains an empirical property. For each profiling read, other prompt material follows the reference path. T EXT supplies reference attention and val-ues, and Z ERO supplies amplitude and per-layer baseline terms. The executor then evaluates each nonzero fraction 
+
+λ by recomputing the top-ranked ⌈λn j ⌉ message tokens through all L layers, recording the contribution Dl of each layer to D. Because a decoder layer’s message values de-pend only on recomputation at that layer and preceding layers, each plan stopping at ℓ can be evaluated from these full-depth measurements: 
+
+D(λ, ℓ ) = ∑︂ 
+
+> l≤ℓ
+
+Dl(λ, L − 1) + ∑︂ 
+
+> l>ℓ
+
+Dl(ZERO ). (13) For l ≤ ℓ, the plan stopping at ℓ and the full-depth plan recompute the same message positions and produce identical layer-l message values. For l > ℓ , the plan stopping at ℓ uses the original sender-produced message values, giving the corresponding Z ERO distortion terms. Reference attention              
+
+> Table 3. Offline artifacts used before reader prefill. The scorer ranks tokens; only the amplitude and profile predict read distortion. Artifact Online input Output / purpose Token scorer Sender token statistics Shared repair order Amplitude model Context distance, aggregate score, length Read amplitude ˆA
+> Residual profile Plan, length bucket Residual fraction Φ
+> Cost constants Plan, link state Read-cost estimate Suffix ladders Length bucket, cap, price Repair candidate
+
+weights and energy are unchanged across these evaluations. One full-depth executor run per fraction therefore supplies distortion measurements for all configured stopping depths. Within each length bucket, the raw profile is the sum of measured distortions under plan x divided by the sum of full-reuse amplitudes over the same profiling reads with pos-itive full-reuse amplitude. Amplitude-weighted monotone smoothing makes the predictor non-increasing in fraction and depth; intermediate fractions use linear interpolation. Monotonicity is a fitted structure, not a claim about every execution. Validation must assess the complete prediction pipeline on held-out traffic, including calibration after policy selection. 
+
+# C COST MODEL DETAILS 
+
+Cache payload and placement. A KV cell contains keys and values for all H KV heads, each of dimension dh. At 16-bit precision, its size is bcell = 4 Hd h bytes. Cache-based plans transfer complete message cache pages, including cells that the reader will overwrite. This avoids per-plan page gathering and gives all cache-based plans for a read the same transfer cost. The placement constant sfill includes both cache placement and positional-key re-encoding. 
+
+Calibration and cost accounting. The computation con-stant srow , placement constant sfill , link bandwidth, and non-overlapped transfer fraction must be calibrated for the target runtime. The additive model assumes that the time for processing a token at a layer is independent of which other positions are processed. Actual time to first token can com-bine overlapping transfers by a maximum; kernel tiling and shared-link contention can also couple costs. Equation (6) is the additive planning objective rather than an exact ex-pression for those execution schedules. Token identifiers travel on both paths, and plan-independent prompt work is omitted from the objective. End-to-end measurements must additionally account for sender instrumentation and scoring overhead. BRACE: Distortion-Budgeted KV-Cache Communication and Repair 
+
+# D REPAIR -L ADDER SEARCH 
+
+This appendix describes the search subroutine used within the online algorithm in Section 2.7. For a generic read 
+
+(r, j ) at event k, write η = Qk/W . Dividing the per-read objective in Equation (8) by W gives crj (x)+ η ˆDrj (x). For cache-based plans, temporarily replace ⌈λn j ⌉ by λn j and define the normalized repair volume q(x) = λ(ℓ + 1) /L ,the fraction of message cells recomputed without integer rounding. For b = b(nj ), subtracting the common cache-transfer cost and dividing by nj Ls row gives the normalized objective 
+
+q(x) + πrj Φ( x | b), πrj = η ˆArj 
+
+nj Ls row , (14) with feasible residual Φ( x | b) ≤ trj , where trj =
+
+εmax / ˆArj . If ˆArj = 0 , all predicted distortions vanish and the sender chooses the minimum-cost path. For each length bucket, offline construction represents cache-based plans as points (q(x), Φ( x | b)) . A plan is dominated if another plan uses no more recomputation and predicts no more distortion, with at least one strict improve-ment; such plans are removed. Write p1, . . . , p m for the remaining frontier plans, ordered by increasing repair vol-ume and decreasing residual. A cap admits exactly the frontier points pi, . . . , p m, where pi is the first point with 
+
+Φ( pi | b) ≤ trj . BRACE stores the lower convex hull of 
+
+each such suffix as a ladder ; each retained vertex represents a repair plan, called a rung . A single unconstrained hull is insufficient: a tight cap can make a plan excluded from that hull the minimum-cost feasible plan. Building all suffix ladders costs O(m2) offline. For rung u, let (qu, Φu) denote its repair volume and resid-ual profile value. The consecutive step slopes 
+
+σu = Φu − Φu+1 
+
+qu+1 − qu
+
+(15) decrease with repair volume. Replacing rung u by u +1 changes the normalized objective by (qu+1 − qu)(1 −
+
+πrj σu). This change improves or preserves the objective when πrj σu ≥ 1. The sender performs one binary search to identify the feasible frontier suffix, followed by another to locate the minimizing plan on that suffix’s ladder. It compares the candidate’s full objective, including transport, with the objective of T EXT . At zero price, the candidate is the minimum-cost plan on the feasible ladder. The two searches take O(log m) time and exactly minimize the per-read objective in Equation (8) under the normalized affine cost model (Appendix E). The executor uses integer token counts. Rounding adds fewer than ℓ + 1 token–layer computations for a given plan but can change frontier and hull membership. The prototype re-evaluates ladder rungs at integer costs, approximating the full integer-grid optimum. Two-search exactness applies to the normalized model; the cap and final T EXT comparison remain enforced in either mode. 
+
+# E ANALYSIS OF THE BRACE D ECISION 
+
+# RULE 
+
+Fixed-weight value-error bound. Fix a layer and KV head, and abbreviate the averaged reference weights by at =¯al,h,t . The message’s contribution is oM =∑︁ t∈Mj atVt.Since μ =∑︁ t∈Mj at ≤ 1, weighted Cauchy–Schwarz gives ⃦⃦⃦⃦⃦∑︂ 
+
+> t
+
+at(V xt − V fr  
+
+> t
+
+)⃦⃦⃦⃦⃦ 
+
+> 22
+
+≤ μ∑︂ 
+
+> t
+
+at∥V xt − V fr  
+
+> t
+
+∥22
+
+≤∑︂ 
+
+> t
+
+at∥V xt − V fr  
+
+> t
+
+∥22.
+
+(16) Summing over layers and heads yields ∑︁ l,h ∥oM,x l,h −
+
+oM, fr  
+
+> l,h
+
+∥22 ≤ Erj Drj (x). This statement uses the same aver-aged reference weights for both contributions; it does not compare the actual attention weights or establish relative error with respect to ∥oM ∥22.Reused keys can change attention weights, and subsequent decoder layers can amplify or suppress the resulting pertur-bations. The bound therefore does not establish a bound on answer accuracy or full-model output divergence. The def-inition of Drj (x) also isolates one message’s repair while other messages follow T EXT . Summing these isolated read distortions provides budget accounting, but does not estab-lish an error bound for a prompt containing several simulta-neously reused messages. 
+
+Causal slicing. Consider two executions with the same message-token positions designated for KV recomputation, the same plans for all other prompt material, and identical reference weights and energy. One repairs message cells through ℓ; the other repairs them through L − 1. The execu-tions coincide through layer ℓ, by induction on the decoder’s layer dependencies. At layers l > ℓ , the execution stopping at ℓ uses the original stale message values. Its value-error terms there equal the corresponding Z ERO terms, irrespec-tive of changes to other tokens’ hidden states. These two observations give Equation (13). They do not assert equality of later hidden states or generated outputs. 
+
+Exactness of cap-conditioned ladders. For the construc-tion in Appendix D, fix a read (r, j ) and its length bucket. Write π = πrj and t = trj , and suppress the bucket ar-gument of Φ. Use normalized costs q(x) = λ(ℓ + 1) /L .A dominated cache point cannot improve either feasibility BRACE: Distortion-Budgeted KV-Cache Communication and Repair 
+
+under Φ ≤ t or the objective q + πΦ. The feasible frontier points therefore form a suffix. A linear objective attains a minimum over this finite set at a vertex of its lower convex hull. Along that hull, slopes σu decrease, and successive objective differences are (qu+1 − qu)(1 − πσ u). Their signs change at most once, so a binary search finds a minimiz-ing vertex. The first search identifies the suffix; the second searches its slopes. Ties may be broken toward greater re-pair without changing the objective. Direct comparison with TEXT completes the minimization because T EXT is the only remaining action. If no cache point meets the cap, T EXT is selected directly. Ceiling token counts change q and can change hull member-ship. Scanning the old hull at rounded costs does not extend the exactness result to the integer grid. Reconstructing the frontier from exact costs, or evaluating the full finite action set, would be needed for that claim. 
+
+Deterministic predicted-budget bound. Assume Q1 =0, |Rk| ≤ Rmax , finite 0 < ¯ε ≤ εmax , and max x crk (x) −
+
+min x crk (x) ≤ crng . Let NT =∑︁ k≤T |Rk| count the reads planned through event T . The queue and predicted mean satisfy 
+
+Qk ≤ Qmax := W c rng 
+
+¯ε + Rmax εmax , (17) and, for NT > 0,∑︁ 
+
+> k≤T
+
+∑︁ r∈Rk
+
+ˆDrk (xrk )
+
+NT
+
+≤ ¯ε + Qmax 
+
+NT
+
+. (18) The cap bounds each chosen predicted distortion. Moreover, the final comparison with T EXT ensures 
+
+W c rk (xrk ) + Qk ˆDrk (xrk ) ≤ W c rk (TEXT ). (19) When Qk > W c rng /¯ε, a choice with ˆDrk (xrk ) ≥ ¯ε would violate Equation (19). Hence all reads have ˆDrk (xrk ) < ¯ε
+
+above this threshold, and the queue cannot increase there. Below the threshold, a single increase is at most Rmax εmax .This proves Equation (17), including for approximate candi-date selection that retains the cap and T EXT comparison. The queue update also implies Qk+1 ≥ Qk +∑︁ 
+
+> r∈Rk
+
+ˆDrk (xrk ) − | Rk|¯ε. Summation yields ∑︂ 
+
+> k≤T
+
+∑︂ r∈Rk
+
+ˆDrk (xrk ) ≤ ¯εN T + QT +1 . (20) The deterministic bound follows upon substituting Qmax 
+
+and dividing by NT . With finitely many senders, summing their cumulative inequalities gives a system-wide bound with their summed backlog constants; its transient vanishes as total reads grow. 
+
+Cap-only selection and decentralized budgets. If ¯ε =
+
+εmax , every chosen plan has ˆDrk ≤ ¯ε, so the queue re-mains zero. The normalized planner then minimizes each read’s cost subject only to its predicted cap. At a fixed pos-itive queue value, larger amplitudes and shorter messages increase the normalized price in Equation (14), tending to fa-vor more repair. For a finite sender population, applying the same budget at each sender is sufficient for the system-wide asymptotic mean budget, but restricts allocation relative to using one global distortion price. 
+
+Conditional calibration and realised distortion. Let Fk
+
+contain all decision-time information and prior history used by the planner at event k. A sufficient condition for the factored predictor assumes Ark > 0 almost surely and, for every candidate x, requires 
+
+E[Ark | F k] = ˆArk ,
+
+E[Drk (x)/A rk | Ark , Fk] = Φ( x | b(nk)) . (21) The tower property then gives E[Drk (x) | F k] = ˆDrk (x).Since the selected action is measurable from Fk, the equal-ity also holds for that action. Taking expectations of the cumulative predicted-budget inequality gives 
+
+E
+
+⎡⎣∑︂ 
+
+> k≤T
+
+∑︂ r∈Rk
+
+Drk (xrk )
+
+⎤⎦ ≤ ¯εE[NT ] + Qmax . (22) This is a bound on expected cumulative distortion relative to expected read count, not an almost-sure realised cap or a bound on the expectation of a random finite-horizon ratio. Unconditional calibration of a profile or amplitude separately does not imply Equation (21). Validation must address action selection and the deployment distribution. 
+
+Cost comparison under exogenous events. For this re-sult, use the exact normalized planner. For the vector of plans xk = ( xrk )r∈Rk , define total event cost and predicted distortion by 
+
+ck(xk) = ∑︂ 
+
+> r∈Rk
+
+crk (xrk ),
+
+ˆDk(xk) = ∑︂ 
+
+> r∈Rk
+
+ˆDrk (xrk ).
+
+(23) Write ck and ˆDk for their values at the chosen plans. The planner minimizes W c k + Qk ˆDk. Assume planning events (message lengths, predicted amplitudes, link states, and reader sets) are independent and identically distributed and unaffected by past actions. Let copt be the infimum average cost per planning event among causal policies using the same sender-side information and finite action set, subject to the same predicted cap and mean budget. Under these BRACE: Distortion-Budgeted KV-Cache Communication and Repair 
+
+assumptions, stationary randomized policies achieve or arbi-trarily approach that infimum in the expected cost–distortion region. For yk = ˆDk − | Rk|¯ε, the queue update gives  
+
+> 12
+
+(Q2 
+
+> k+1
+
+− Q2
+
+> k
+
+) ≤ B + Qkyk, B = 12 (Rmax εmax )2,
+
+(24) because |yk| ≤ Rmax εmax . Compare the selected action with a feasible stationary randomized policy, independent of Qk. Its expected budget increment is nonpositive; exact per-event minimization therefore bounds expected drift plus cost by B + W c opt , up to an arbitrarily small comparator gap. Summing, using Q1 = 0 and nonnegative terminal Lyapunov function, then dividing by W T , gives 
+
+lim sup  
+
+> T→∞
+
+1
+
+T∑︂ k≤T
+
+E[ck] ≤ copt + B
+
+W . (25) The argument is the drift-plus-penalty comparison of Neely (2010). It applies to the specified exogenous-event model; feedback through agent-generated future messages and the integer candidate approximation require separate cost analy-ses. 
+
+# F EVALUATION PROTOCOL AND 
+
+# POPULATIONS 
+
+This appendix specifies the populations, execution conven-tions, and statistical procedures behind Section 3. Subse-quent sections separate generated outcomes, controller diag-nostics, repair mechanisms, prediction, runtime accounting, and pilot studies. Experiment identifiers beginning LADDER 
+
+refer to BRACE; this identifier is retained only in the ac-companying data. 
+
+F.1 Prototype Configuration 
+
+The quality campaign uses BF16 eager attention and batch-one selective prefill. We profile eight depth tiers and scorer-ranked fractions {0.05 , 0.10 , 0.20 , 0.30 }, plus Z ERO and TEXT . These fractions and depth tiers instantiate the config-urable plan grid defined in Section 2.2. The predicted cap is εmax = 0 .35 , with average budgets ¯ε ∈ { 0.1, 0.2, 0.3}.Generated outputs are available at 0.1 and 0.2; results at 0.3 concern distortion and cost only. 
+
+F.2 Records, Validation, and Execution Aliases 
+
+A design read is a message–reader pair. An experimental 
+
+read id identifies a receiver prompt, which can contain two segments and hence two design reads. Contract statis-tics weight segments equally; generated outcomes and tim-ing statistics weight receiver prompts. The published plots use κprompt for the mean per-prompt repaired-cell fraction, called cells frac or κread in the original analysis. We use this explicit prompt notation to preserve the design’s meaning of a read. For P receiver prompts, with Ki repaired message cells and 
+
+ni reusable tokens in prompt i, the two repair summaries are 
+
+κprompt = 1
+
+P∑︂ i
+
+Ki
+
+niL , κagg =∑︁ i Ki
+
+L∑︁ i ni
+
+. (26) The former weights prompts equally; the latter measures aggregate message-cell work. Neither includes unchanged private-prompt computation. Predicted distortion is denoted 
+
+ˆD, stored plan response Dtab , and jointly executed dis-tortion Dexec . Lookup and execution agree for a single-message prompt. For two-message prompts, stored re-sponses use uniform plans, whereas the controller can assign different plans to the two segments; lookup is then a surro-gate. We merge resumed parts, exclude smoke-tagged runs and runs with a failed validation gate, and retain the last record for a duplicated (prompt identifier, segment). Execution records additionally retain method identity. The mani-fest contains a small number of repeated entries, approx-imately 0.3%; deduplication precedes aggregation. Vali-dation checks include all-row selective prefill against ordi-nary prefill, reference-energy consistency, and direct depth-composition checks. A warning about multi-message com-position is distinct from a failed executor gate; its interaction measurements are reported in Appendix J. Different policy configurations can select the same physical execution. For example, a BRACE decision can resolve to T EXT or coincide with another budget’s repair plan. For a method’s output mean, we associate the physical result with every policy it serves, retaining exactly one observa-tion per prompt and policy. This includes its text exits. For pooled plan correlations, timing fits, and physical-execution summaries, we count the execution once. Aliases are not ad-ditional independent measurements. In particular, excluding text aliases from a policy’s fidelity mean would remove its exact-reference decisions and change the population being evaluated. 
+
+F.3 Uncertainty and Prespecified Comparisons 
+
+Each task-cluster bootstrap samples the task identifiers with replacement, retaining every prompt or segment be-longing to a sampled task. The estimator is recomputed on the resulting rows, so tasks with more reads retain their contribution to a per-read mean. We use 2,000 draws from numpy.random.default rng(0) and re-port the 2.5th and 97.5th percentiles. Paired comparisons resample per-prompt differences within the same draw. For a paired time ratio, both numerator and denominator use the same prompts. The two-way sensitivity independently resamples task iden-tifiers and receiver-context identifiers. A row receives the BRACE: Distortion-Budgeted KV-Cache Communication and Repair 
+
+product of its task’s and context’s resampling multiplici-ties, and the weighted difference is normalized by the total weight. This is a pigeonhole bootstrap over the observed sparse task–context incidence matrix. Its wider intervals reflect dependence shared through either factor; it does not create unobserved task–context combinations. The answer-class rule, task-cluster bootstrap, and convex-mixture comparator were fixed before the later exploratory model outcomes. Other claim wording and analyses fol-lowed inspection of those four models. Qwen3-32B was run after those rules were fixed; because part of its profile stage had already been observed, we do not describe the five-model analysis as preregistered. Accuracy comparisons use a 5-percentage-point margin. Under the stored checker rule, non-inferiority requires the lower one-sided 95% bound of the paired difference to ex-ceed −5 points; equivalence additionally requires the upper bound below +5 points. These are the two-sided 90% per-centile bounds used in the report. A 95% interval crossing zero alone establishes neither conclusion. Typical pooled intervals have roughly four-point half-widths, varying by model and method. A formal power analysis is not avail-able; the intervals should not be interpreted as excluding arbitrarily small losses. Dataset-level comparisons are ex-ploratory. The report applies Holm correction within each model’s 35 comparisons (seven methods by five datasets); other displayed intervals are pointwise. No test compares answer change with T EXT ’s structurally zero self-change. 
+
+F.4 Baseline and Cost Conventions 
+
+The common executor holds model weights, prompts, and generation settings fixed across selection rules. EPIC se-lects a leading message prefix. CacheBlend uses a receiver-side layer-1 value-deviation check before full-depth repair. RelayCaching includes detection and a hidden-state relay schedule, fixed at L/ 8, L/ 4, 3L/ 8 across models in this campaign. BRACE (Full), our fixed-plan variant, selects the sender’s top-ranked tokens at fraction 0.15 and recom-putes them through full depth; it shares the token scorer with BRACE and omits the budgeted planner. Random and LayerBlock have representation and teacher-forced di-vergence results, but no generated answer results in the principal campaign. These controls are not reproductions of complete serving systems. A tuned fraction sweep, model-specific RelayCaching schedule, and KVCOMM execution are outside the available evidence. Repaired-message cells, total executed query rows, and transport bytes are separate accounts. Detection rows are not included in a method’s repaired-cell fraction; total query rows capture their execution cost. RelayCaching addition-ally communicates hidden states. For the design’s message cost, every cache-based segment pays its complete KV pay-load plus its chosen repair; a text segment pays full mes-sage prefill. A mixed text/cache prompt must therefore be priced per segment. The reported matched-distortion com-parison uses the replay’s summed message costs, with a common T EXT denominator. Whole-prefill affine terms and unchanged private context are not part of this ratio. The transport model uses bytes per second; bandwidth axes use bits per second. A 300 GB/s link is 2,400 Gb/s. Complete-cache costs are charged per receiver, with no mul-ticast discount. The report’s link prices use the recorded exposed-transfer and placement constants. System mi-crobenchmark projections below explicitly assume addi-tive transfer with no overlap; they are not measurements of distributed execution. 
+
+# G CORPUS AND MODEL COVERAGE 
+
+The shared corpus contains 120 GSM8K, 120 MMLU, 80 MATH, 120 HotpotQA, and 42 GAIA tasks. Of its 436 contexts, 349 contexts and 386 tasks form the training pool, with 87 contexts and 96 tasks held out. The online subset retains 80 held-out tasks. Message generation and receiver evaluation use the same source tasks across models, while tokenization changes message length and bucket member-ship. The nominal manifests contain 15,000 amplitude prompts, 3,000 profile prompts, 1,500 holdout prompts, and 600 on-line prompts. A few records are dropped for tokenization or context-window constraints; retained counts appear in Ta-ble 5. All five models have 495, 498, and 499 prompts in the context, task, and message-type holdouts. Their combined segment count is 1,921 per model. The profile splits contain 1,266–1,269 messages, typically with about three readers per message. Two-message prompts account for 155 online prompts per model. Observed training message-type shares are approximately 49% solutions, 21% critiques, and 15% each summaries and plans. These are the retained shares, rather than the nominal sampling weights. Online segments comprise about 50% solutions, 17% critiques, 15% summaries, 10% plans, and 8% verification. Length buckets are [0 , 96) , [96 , 192) , [192 , 384) , [384 , 768) ,and [768 , ∞) tokens. For Llama, the five profile buckets contain 153, 1,012, 1,921, 543, and 179 segments. The median message lengths across the five models are 245, 204, 183, 217, and 214 tokens. Profile message share averages 0.36–0.41, but varies substantially across tasks. On online HotpotQA prompts it is only 0.09–0.16, leaving much of the prefill outside the cache-bearing spans. Online MATH and GAIA have substantially larger shares. The full length, dataset, and message-type accounts are supplied in the ac-companying numerical tables. BRACE: Distortion-Budgeted KV-Cache Communication and Repair 
+
+Table 4. Models and retained online populations. bcell includes both keys and values in BF16. Amplitude A = D(ZERO ) and median message length n are measured on the profile split; message share is the mean fraction of receiver-prompt tokens belonging to reusable messages there. Qwen3-32B was run after the analysis rules had been fixed on the other four models. Model L/H KV /b cell (KiB) A: median / p90 Median n Message share (%) Prompts Llama-3.1-8B 32 / 8 / 4 0.499 / 0.64 245 41 596 Qwen2.5-7B 28 / 4 / 2 0.325 / 0.46 204 37 596 Qwen3-14B 40 / 8 / 4 0.493 / 0.78 183 36 596 Mistral-NeMo-12B 40 / 8 / 4 0.381 / 0.54 217 37 596 Qwen3-32B 64 / 8 / 4 0.623 / 1.34 214 39 593 
+
+Table 5. Retained stage populations. Holdout columns count prompts; the profile column distinguishes prompts from segments. Online message/task/context counts refer to the generated-outcome population. The first four models have 596 online prompts and 751 segments; Qwen3-32B has 593 and 748. Model Amplitude prompts Profile prompts / segments Holdout: context / task / type Online messages / tasks / contexts Llama-3.1-8B 14,959 2,996 / 3,808 495 / 498 / 499 250 / 80 / 87 Qwen2.5-7B 14,956 2,996 / 3,808 495 / 498 / 499 250 / 80 / 87 Qwen3-14B 14,935 2,990 / 3,799 495 / 498 / 499 250 / 80 / 87 Mistral-NeMo-12B 14,938 2,993 / 3,805 495 / 498 / 499 250 / 80 / 87 Qwen3-32B 14,941 2,996 / 3,808 495 / 498 / 499 249 / 80 / 87 
+
+Table 6. Sender checker accuracy by source dataset (percent, profile messages), retained sender truncation, and online T EXT cap-hit/unanswered rates. Sender generation is capped at 1,536 tokens; receiver generation at 512. Sender messages reaching the cap remain in the corpus. Unanswered includes cap hits and missing extracted answers, so its rate can exceed the cap-hit rate. Model GSM8K MMLU MATH HotpotQA GAIA Sender cut (%) TEXT cap / unanswered (%) Llama-3.1-8B 76 44 60 60 10 3.5 12.8 / 13.6 Qwen2.5-7B 41 53 62 52 7 1.3 5.5 / 5.9 Qwen3-14B 94 58 93 69 10 0.4 6.4 / 6.4 Mistral-NeMo-12B 82 43 68 59 12 0.0 2.5 / 2.7 Qwen3-32B 98 52 93 67 14 0.7 8.1 / 8.3 
+
+Distortion budgets are model-relative under the design’s normalization. Profile amplitude medians are 0.499, 0.325, 0.493, 0.381, and 0.623; 98.5%, 38.6%, 92.8%, 63.1%, and 99.6% of segments, respectively, have A > 0.35 . Thus, the same predicted cap makes full reuse feasible on many more Qwen2.5-7B reads than Qwen3 reads. Amplitude is not bounded by one: Qwen3-32B’s p90 is 1.34. Comparing models at a common numerical budget therefore requires their amplitude, realised distortion, and repair work together. 
+
+# H GENERATED OUTCOMES AND 
+
+# ROBUSTNESS 
+
+H.1 Complete Operating-Point Statistics 
+
+Table 7 reports absolute benchmark accuracies for Llama-3.1-8B, Qwen2.5-7B, Qwen3-14B, and Mistral-NeMo-12B. The Qwen3-32B comparison appears in Table 1 in the main text. Tables 8–12 report the principal generated operating points. Change and unanswered rates are percentages. KL 8 and change include every policy’s text exits and shared exe-cutions. The checker column follows the stored dataset checker: it is absolute accuracy for T EXT and a paired percentage-point difference for other methods. It is distinct from the answer-class rule; the conservative sensitivity fol-lows below. All intervals are task-cluster 95% intervals over 80 tasks and 596 prompts per model, or 593 on Qwen3-32B. The ranking advantage persists under broader output measures. EPIC’s whole-continuation KL divided by BRACE (Full)’s is 1.57, 2.05, 1.55, 1.48, and 1.36 across models. The corresponding argmax-disagreement ratios are 1.26, 1.37, 1.18, 1.22, and 1.14. CacheBlend’s ratios are 1.45–2.07 for whole-continuation KL on the first four models and 1.29 on Qwen3-32B. These robustness metrics compress the magnitude of the first-eight-token comparison, while retaining its ranking. They do not convert the fixed operating points into tuned baseline frontiers. 
+
+H.2 Answer Classes and Capped Responses 
+
+A generation is unanswered if it reaches the reader cap or has no extractable answer. Every other generation is repre-sented by its exact extracted string. Answer change counts BRACE: Distortion-Budgeted KV-Cache Communication and Repair 
+
+Table 7. Answer accuracy (%) for the other four models, with the same stored-checker convention as Table 1. Each model uses 596 receiver prompts over 80 tasks. Dataset populations are 163 GSM8K, 144 MMLU, 102 MATH, 130 HotpotQA, and 57 GAIA prompts. The final column reports the pooled paired difference from T EXT in percentage points with a task-cluster 95% interval. Differences are computed before rounding. BRACE uses the 300 GB/s link preset and includes text exits. Model Method GSM8K MMLU MATH HotpotQA GAIA Pooled ∆ vs TEXT [95% CI] Llama-3.1-8B TEXT 65.0 41.7 45.1 57.7 15.8 49.7 —ZERO 70.6 41.7 39.2 54.6 17.5 49.7 +0.0 [-4.1, +4.1] EPIC 70.6 39.6 43.1 56.9 15.8 50.2 +0.5 [-2.1, +2.9] CacheBlend 68.7 43.1 42.2 56.9 15.8 50.3 +0.7 [-2.2, +3.5] RelayCaching 68.1 39.6 41.2 59.2 15.8 49.7 +0.0 [-3.4, +3.3] BRACE (Full) 67.5 43.1 41.2 57.7 17.5 50.2 +0.5 [-1.9, +2.8] BRACE ( ¯ε = 0 .2) 65.6 42.4 44.1 53.1 14.0 48.7 -1.0 [-3.2, +1.3] BRACE ( ¯ε = 0 .1) 68.7 43.1 39.2 55.4 14.0 49.3 -0.3 [-2.6, +1.8] Qwen2.5-7B TEXT 17.2 51.4 29.4 70.8 26.3 40.1 —ZERO 19.6 50.0 30.4 66.2 17.5 38.8 -1.3 [-4.7, +1.8] EPIC 17.2 49.3 30.4 67.7 14.0 37.9 -2.2 [-5.5, +1.0] CacheBlend 18.4 51.4 31.4 69.2 17.5 39.6 -0.5 [-3.7, +2.6] RelayCaching 19.0 52.8 26.5 65.4 26.3 39.3 -0.8 [-3.7, +2.0] BRACE (Full) 17.2 52.1 28.4 65.4 24.6 38.8 -1.3 [-4.6, +1.8] BRACE ( ¯ε = 0 .2) 19.0 52.8 30.4 66.9 22.8 39.9 -0.2 [-3.5, +2.9] BRACE ( ¯ε = 0 .1) 17.8 54.2 29.4 70.8 28.1 41.1 +1.0 [-1.7, +3.6] Qwen3-14B TEXT 93.3 51.4 67.6 83.8 29.8 70.6 —ZERO 96.9 63.2 67.6 85.4 29.8 74.8 +4.2 [+1.1, +7.4] EPIC 96.9 56.2 68.6 85.4 28.1 73.2 +2.5 [-0.4, +5.6] CacheBlend 94.5 54.2 70.6 84.6 29.8 72.3 +1.7 [-0.8, +4.4] RelayCaching 95.1 52.8 63.7 82.3 24.6 70.0 -0.7 [-2.9, +1.4] BRACE (Full) 95.1 54.2 69.6 82.3 28.1 71.6 +1.0 [-0.9, +3.3] BRACE ( ¯ε = 0 .2) 94.5 53.5 67.6 84.6 29.8 71.6 +1.0 [-0.6, +2.8] BRACE ( ¯ε = 0 .1) 94.5 52.1 67.6 84.6 28.1 71.1 +0.5 [-1.0, +2.0] Mistral-NeMo-12B TEXT 66.3 37.5 35.3 73.8 33.3 52.5 —ZERO 62.0 57.6 39.2 76.2 21.1 56.2 +3.7 [-1.7, +9.8] EPIC 64.4 49.3 41.2 73.1 26.3 55.0 +2.5 [-2.0, +7.4] CacheBlend 65.6 46.5 40.2 74.6 29.8 55.2 +2.7 [-0.7, +6.2] RelayCaching 63.2 54.2 41.2 74.6 22.8 55.9 +3.4 [-1.6, +8.4] BRACE (Full) 64.4 42.4 41.2 73.8 31.6 54.0 +1.5 [-2.1, +5.1] BRACE ( ¯ε = 0 .2) 65.6 47.9 38.2 72.3 22.8 54.0 +1.5 [-2.7, +5.7] BRACE ( ¯ε = 0 .1) 67.5 37.5 37.3 74.6 29.8 53.0 +0.5 [-1.7, +2.9] 
+
+Table 8. Llama-3.1-8B generated outcomes. U is the unanswered percentage; checker accuracy on T EXT is absolute, with other rows expressed relative to it. Method κprompt KL 8 [95% CI] Change [95% CI] U Checker ∆ (pp) TEXT 1.000 0.000 [0.000, 0.000] 0.0 [0.0, 0.0] 13.6 49.7 ZERO 0.000 0.240 [0.218, 0.262] 36.6 [30.8, 42.8] 12.4 +0.0 [-4.1, +4.1] EPIC 0.153 0.087 [0.078, 0.097] 28.0 [22.6, 33.8] 10.1 +0.5 [-2.1, +2.9] CacheBlend 0.203 0.085 [0.075, 0.095] 26.7 [21.9, 32.0] 11.4 +0.7 [-2.2, +3.5] RelayCaching 0.355 0.113 [0.098, 0.128] 26.3 [21.6, 31.2] 12.2 +0.0 [-3.4, +3.3] BRACE (Full) 0.153 0.042 [0.036, 0.048] 23.5 [18.7, 28.4] 11.4 +0.5 [-1.9, +2.8] BRACE ( ¯ε = 0 .2) 0.212 0.034 [0.030, 0.040] 23.5 [18.4, 28.7] 10.9 -1.0 [-3.2, +1.3] BRACE ( ¯ε = 0 .1) 0.454 0.014 [0.011, 0.017] 16.4 [12.6, 20.8] 11.7 -0.3 [-2.6, +1.8] 
+
+unequal classes over all paired prompts. Two unanswered generations match, while a transition between an answered and unanswered generation counts as a change. This avoids silently discarding truncation, but it also means that format-ting can contribute to exact-string change. The earlier long-cap debate calibration observed terminating responses ending by about 1,462 tokens and a roughly 6% nonterminating tail. It motivated explicit truncation account-ing. That pilot does not imply that the campaign’s shorter 512-token cap captures every valid answer; the campaign therefore reports cap-hit and unanswered rates separately. Conditioning on both responses being answered lowers BRACE: Distortion-Budgeted KV-Cache Communication and Repair 
+
+Table 9. Qwen2.5-7B generated outcomes, with the same definitions as Table 8. Method κprompt KL 8 [95% CI] Change [95% CI] U Checker ∆ (pp) TEXT 1.000 0.000 [0.000, 0.000] 0.0 [0.0, 0.0] 5.9 40.1 ZERO 0.000 0.366 [0.319, 0.412] 34.9 [29.0, 40.6] 4.0 -1.3 [-4.7, +1.8] EPIC 0.153 0.180 [0.159, 0.202] 34.1 [28.3, 39.8] 3.7 -2.2 [-5.5, +1.0] CacheBlend 0.211 0.215 [0.187, 0.246] 37.4 [31.4, 43.0] 2.9 -0.5 [-3.7, +2.6] RelayCaching 0.359 0.138 [0.116, 0.160] 31.5 [25.5, 37.1] 4.4 -0.8 [-3.7, +2.0] BRACE (Full) 0.153 0.096 [0.083, 0.112] 33.9 [28.1, 39.2] 4.4 -1.3 [-4.6, +1.8] BRACE ( ¯ε = 0 .2) 0.083 0.200 [0.172, 0.226] 33.6 [27.9, 38.7] 5.0 -0.2 [-3.5, +2.9] BRACE ( ¯ε = 0 .1) 0.261 0.087 [0.071, 0.104] 31.4 [25.7, 37.1] 4.4 +1.0 [-1.7, +3.6] 
+
+Table 10. Qwen3-14B generated outcomes, with the same definitions as Table 8. Method κprompt KL 8 [95% CI] Change [95% CI] U Checker ∆ (pp) TEXT 1.000 0.000 [0.000, 0.000] 0.0 [0.0, 0.0] 6.4 70.6 ZERO 0.000 0.321 [0.281, 0.361] 18.0 [13.7, 22.6] 3.9 +4.2 [+1.1, +7.4] EPIC 0.153 0.171 [0.150, 0.193] 14.9 [10.8, 19.6] 4.2 +2.5 [-0.4, +5.6] CacheBlend 0.192 0.164 [0.141, 0.186] 14.8 [11.0, 18.8] 3.9 +1.7 [-0.8, +4.4] RelayCaching 0.350 0.084 [0.071, 0.097] 11.7 [8.2, 15.7] 6.0 -0.7 [-2.9, +1.4] BRACE (Full) 0.153 0.115 [0.095, 0.138] 12.9 [9.3, 16.8] 3.7 +1.0 [-0.9, +3.3] BRACE ( ¯ε = 0 .2) 0.364 0.054 [0.043, 0.067] 10.2 [7.3, 13.4] 5.2 +1.0 [-0.6, +2.8] BRACE ( ¯ε = 0 .1) 0.667 0.023 [0.017, 0.029] 5.5 [3.4, 8.1] 5.4 +0.5 [-1.0, +2.0] 
+
+Table 11. Mistral-NeMo-12B generated outcomes, with the same definitions as Table 8. Method κprompt KL 8 [95% CI] Change [95% CI] U Checker ∆ (pp) TEXT 1.000 0.000 [0.000, 0.000] 0.0 [0.0, 0.0] 2.7 52.5 ZERO 0.000 0.342 [0.307, 0.379] 42.1 [35.7, 48.5] 2.7 +3.7 [-1.7, +9.8] EPIC 0.154 0.123 [0.108, 0.140] 32.9 [27.8, 38.4] 2.9 +2.5 [-2.0, +7.4] CacheBlend 0.192 0.115 [0.101, 0.129] 31.9 [26.1, 37.6] 2.3 +2.7 [-0.7, +6.2] RelayCaching 0.351 0.240 [0.211, 0.271] 35.2 [28.8, 41.3] 2.9 +3.4 [-1.6, +8.4] BRACE (Full) 0.154 0.072 [0.062, 0.083] 26.3 [22.0, 31.5] 2.3 +1.5 [-2.1, +5.1] BRACE ( ¯ε = 0 .2) 0.186 0.095 [0.080, 0.113] 27.2 [22.5, 32.4] 2.2 +1.5 [-2.7, +5.7] BRACE ( ¯ε = 0 .1) 0.429 0.029 [0.023, 0.036] 18.3 [14.5, 22.7] 1.7 +0.5 [-1.7, +2.9] 
+
+Llama’s full-reuse change rate from 36.6% to 29.0%, and its budget-0.1 rate from 16.4% to 11.4%. The correspond-ing full-reuse rates become 33.0% on Qwen2.5-7B, 14.2% on Qwen3-14B, and 38.8% on Mistral-NeMo-12B. String normalization changes the all-prompt rate by at most about 2.4 percentage points. These alternatives preserve the broad ranking pattern. The both-answered population is outcome-dependent, so it is a sensitivity analysis rather than a replace-ment estimand. An executor can also produce an answer on a prompt for which T EXT was unanswered; this need not be an accuracy gain. Some stored checker outcomes mark a capped response correct. Consequently, the report’s accuracy values can-not be described as treating every unanswered response as wrong. Table 14 retains the stored values and separately applies that conservative rule. The latter changes T EXT 
+
+accuracy from 49.7% to 47.5% on Llama, 40.1% to 38.9% on Qwen2.5-7B, 70.6% to 69.5% on Qwen3-14B, 52.5% to 51.8% on Mistral-NeMo-12B, and 69.3% to 68.3% on Qwen3-32B. The paired BRACE-versus-T EXT intervals remain small relative to the variation in answer change. We do not infer application-quality improvement from either scoring convention. 
+
+H.3 Dataset and Sender-Answer Effects 
+
+Each dataset table reports absolute T EXT accuracy and paired checker-accuracy differences. Online dataset popula-tions are 163 GSM8K prompts over 21 tasks, 144 MMLU over 21, 102 MATH over 14, 130 HotpotQA over 18, and 57 GAIA over six. Qwen3-32B is missing three MMLU prompts. Bootstrap draws are clustered within each dataset’s own tasks. GAIA has too few task clusters for a useful in-terval comparison; its point estimates are retained without such an interpretation. A star marks a pointwise 95% inter-val excluding zero; a dagger marks a contrast surviving the report’s within-model Holm family. Pooled accuracy averages movements of different signs across datasets. Across the four exploratory models, the only repair-method dataset contrast that survives the report’s BRACE: Distortion-Budgeted KV-Cache Communication and Repair 
+
+Table 12. Qwen3-32B generated outcomes (evaluated last), with the same definitions as Table 8. Method κprompt KL 8 [95% CI] Change [95% CI] U Checker ∆ (pp) TEXT 1.000 0.000 [0.000, 0.000] 0.0 [0.0, 0.0] 8.3 69.3 ZERO 0.000 0.156 [0.143, 0.170] 18.7 [14.3, 23.7] 5.4 +2.5 [-0.3, +5.7] EPIC 0.153 0.081 [0.073, 0.089] 17.0 [12.3, 22.3] 5.1 +1.2 [-1.8, +4.3] CacheBlend 0.177 0.082 [0.074, 0.091] 16.9 [12.9, 21.2] 6.2 +0.8 [-2.2, +4.2] RelayCaching 0.337 0.080 [0.072, 0.088] 14.7 [10.4, 19.8] 6.7 +2.0 [-0.5, +4.9] BRACE (Full) 0.153 0.062 [0.054, 0.070] 13.0 [9.3, 17.3] 5.4 +0.8 [-1.2, +2.8] BRACE ( ¯ε = 0 .2) 0.551 0.018 [0.016, 0.021] 8.9 [5.8, 12.7] 8.1 -0.2 [-2.0, +1.6] BRACE ( ¯ε = 0 .1) 0.773 0.009 [0.007, 0.010] 5.7 [3.5, 8.2] 7.9 +0.0 [-1.2, +1.3] 
+
+Table 13. Answer-rule sensitivity. Both-answered change conditions on uncapped extracted answers from both methods; its paired denominator is printed. Normalised change uses the full own-class population after string normalization. The final column counts prompts answered only by T EXT , only by the compared method, or by neither. Intervals are task-cluster 95% intervals. Model Method Both answered [95% CI] Pairs Normalised change TEXT-only / method-only / neither Llama-3.1-8B ZERO 29.0 [22.9, 35.3] 479 34.2 36 / 43 / 38 Llama-3.1-8B EPIC 21.8 [16.8, 27.0] 496 26.3 19 / 40 / 41 Llama-3.1-8B CacheBlend 20.3 [15.9, 25.1] 492 25.2 23 / 36 / 45 Llama-3.1-8B RelayCaching 20.9 [16.4, 25.9] 492 24.2 23 / 31 / 50 Llama-3.1-8B BRACE (Full) 17.9 [13.3, 22.8] 496 21.8 19 / 32 / 49 Llama-3.1-8B BRACE ( ¯ε = 0 .2) 17.0 [12.4, 21.9] 495 22.1 20 / 36 / 45 Llama-3.1-8B BRACE ( ¯ε = 0 .1) 11.4 [7.9, 15.4] 500 15.6 15 / 26 / 55 Qwen2.5-7B ZERO 33.0 [26.9, 39.0] 554 34.1 7 / 18 / 17 Qwen2.5-7B EPIC 32.1 [26.1, 37.9] 555 33.2 6 / 19 / 16 Qwen2.5-7B CacheBlend 35.4 [28.9, 41.1] 557 36.7 4 / 22 / 13 Qwen2.5-7B RelayCaching 29.5 [23.1, 35.6] 553 30.7 8 / 17 / 18 Qwen2.5-7B BRACE (Full) 32.6 [26.5, 38.2] 555 33.6 6 / 15 / 20 Qwen2.5-7B BRACE ( ¯ε = 0 .2) 32.4 [26.3, 38.0] 553 32.7 8 / 13 / 22 Qwen2.5-7B BRACE ( ¯ε = 0 .1) 29.6 [23.7, 35.5] 554 30.5 7 / 16 / 19 Qwen3-14B ZERO 14.2 [10.3, 18.6] 551 17.1 7 / 22 / 16 Qwen3-14B EPIC 11.9 [8.0, 16.5] 553 14.1 5 / 18 / 20 Qwen3-14B CacheBlend 11.4 [8.0, 15.2] 553 13.4 5 / 20 / 18 Qwen3-14B RelayCaching 9.1 [6.0, 13.0] 549 11.2 9 / 11 / 27 Qwen3-14B BRACE (Full) 9.9 [6.9, 13.4] 555 12.1 3 / 19 / 19 Qwen3-14B BRACE ( ¯ε = 0 .2) 7.3 [4.6, 10.1] 551 9.7 7 / 14 / 24 Qwen3-14B BRACE ( ¯ε = 0 .1) 3.8 [2.0, 6.1] 555 5.5 3 / 9 / 29 Mistral-NeMo-12B ZERO 38.8 [32.4, 45.5] 564 41.4 16 / 16 / 0 Mistral-NeMo-12B EPIC 30.5 [25.1, 36.1] 568 32.4 12 / 11 / 5 Mistral-NeMo-12B CacheBlend 29.2 [23.5, 35.1] 569 31.5 11 / 13 / 3 Mistral-NeMo-12B RelayCaching 32.9 [26.7, 39.2] 568 35.1 12 / 11 / 5 Mistral-NeMo-12B BRACE (Full) 24.3 [19.9, 29.3] 572 26.2 8 / 10 / 6 Mistral-NeMo-12B BRACE ( ¯ε = 0 .2) 24.4 [19.9, 29.6] 570 26.8 10 / 13 / 3 Mistral-NeMo-12B BRACE ( ¯ε = 0 .1) 16.8 [13.0, 21.2] 577 18.3 3 / 9 / 7 Qwen3-32B ZERO 15.2 [11.6, 19.8] 538 17.9 6 / 23 / 26 Qwen3-32B EPIC 13.7 [9.5, 18.7] 540 15.5 4 / 23 / 26 Qwen3-32B CacheBlend 14.1 [10.8, 18.0] 538 15.5 6 / 18 / 31 Qwen3-32B RelayCaching 11.2 [7.7, 15.5] 535 13.7 9 / 18 / 31 Qwen3-32B BRACE (Full) 10.3 [7.2, 14.4] 542 12.3 2 / 19 / 30 Qwen3-32B BRACE ( ¯ε = 0 .2) 8.1 [5.0, 11.9] 540 8.1 4 / 5 / 44 Qwen3-32B BRACE ( ¯ε = 0 .1) 4.8 [2.8, 7.2] 541 4.9 3 / 5 / 44 
+
+within-model multiplicity correction is EPIC on Llama GSM8K. No individual dataset has established equivalence at the pooled five-point margin. The complete per-dataset, per-message-type, and sender-conditioned statistics remain in the accompanying numerical tables. Across-read divergence increases through the lower-distortion region on Llama, Qwen2.5-7B, and Mistral-NeMo-12B, but saturates or decreases in the upper bins. Both Qwen3 models have weak pooled trends despite use-ful within-prompt plan ordering (Figure 10a). The profile BRACE: Distortion-Budgeted KV-Cache Communication and Repair 
+
+Table 14. Checker and truncation sensitivity. Stored accuracy reproduces the report’s dataset-checker outcomes. Cap-wrong accuracy additionally requires an uncapped extractable answer. The count column identifies stored-correct responses removed by that rule. The final column gives its paired difference from the corresponding cap-wrong T EXT baseline, with a task-cluster 95% interval. These sensitivity calculations use the same frozen execution records. Model Method Stored (%) Cap-wrong (%) Correct cap/no-answer Cap-wrong ∆ vs TEXT [95% CI] Llama-3.1-8B TEXT 49.7 47.5 13 —Llama-3.1-8B ZERO 49.7 47.5 13 +0.0 [-3.9, +4.2] Llama-3.1-8B EPIC 50.2 48.7 9 +1.2 [-1.3, +3.6] Llama-3.1-8B CacheBlend 50.3 48.5 11 +1.0 [-2.0, +4.0] Llama-3.1-8B RelayCaching 49.7 47.5 13 +0.0 [-2.6, +2.7] Llama-3.1-8B BRACE (Full) 50.2 48.0 13 +0.5 [-1.9, +2.9] Llama-3.1-8B BRACE ( ¯ε = 0 .2) 48.7 46.8 11 -0.7 [-3.3, +2.0] Llama-3.1-8B BRACE ( ¯ε = 0 .1) 49.3 47.8 9 +0.3 [-1.8, +2.4] Qwen2.5-7B TEXT 40.1 38.9 7 —Qwen2.5-7B ZERO 38.8 38.4 2 -0.5 [-3.9, +2.7] Qwen2.5-7B EPIC 37.9 37.1 5 -1.8 [-5.2, +1.4] Qwen2.5-7B CacheBlend 39.6 38.9 4 +0.0 [-3.3, +3.3] Qwen2.5-7B RelayCaching 39.3 38.8 3 -0.2 [-2.9, +2.5] Qwen2.5-7B BRACE (Full) 38.8 37.9 5 -1.0 [-4.3, +2.1] Qwen2.5-7B BRACE ( ¯ε = 0 .2) 39.9 39.4 3 +0.5 [-2.8, +3.7] Qwen2.5-7B BRACE ( ¯ε = 0 .1) 41.1 40.4 4 +1.5 [-1.1, +4.2] Qwen3-14B TEXT 70.6 69.5 7 —Qwen3-14B ZERO 74.8 74.3 3 +4.9 [+2.0, +7.9] Qwen3-14B EPIC 73.2 72.3 5 +2.9 [+0.0, +5.8] Qwen3-14B CacheBlend 72.3 71.0 8 +1.5 [-1.0, +4.2] Qwen3-14B RelayCaching 70.0 69.0 6 -0.5 [-2.6, +1.5] Qwen3-14B BRACE (Full) 71.6 70.6 6 +1.2 [-0.6, +3.1] Qwen3-14B BRACE ( ¯ε = 0 .2) 71.6 70.8 5 +1.3 [-0.3, +3.1] Qwen3-14B BRACE ( ¯ε = 0 .1) 71.1 70.0 7 +0.5 [-1.0, +2.0] Mistral-NeMo-12B TEXT 52.5 51.8 4 —Mistral-NeMo-12B ZERO 56.2 56.0 1 +4.2 [-1.5, +10.4] Mistral-NeMo-12B EPIC 55.0 54.7 2 +2.9 [-1.8, +7.8] Mistral-NeMo-12B CacheBlend 55.2 55.2 0 +3.4 [+0.0, +6.9] Mistral-NeMo-12B RelayCaching 55.9 55.5 2 +3.7 [-1.2, +8.8] Mistral-NeMo-12B BRACE (Full) 54.0 53.7 2 +1.8 [-1.8, +5.4] Mistral-NeMo-12B BRACE ( ¯ε = 0 .2) 54.0 53.9 1 +2.0 [-2.2, +6.3] Mistral-NeMo-12B BRACE ( ¯ε = 0 .1) 53.0 52.7 2 +0.8 [-1.4, +3.3] Qwen3-32B TEXT 69.3 68.3 6 —Qwen3-32B ZERO 71.8 71.2 4 +2.9 [+0.3, +5.7] Qwen3-32B EPIC 70.5 70.0 3 +1.7 [-1.0, +4.7] Qwen3-32B CacheBlend 70.2 69.1 6 +0.8 [-1.8, +3.8] Qwen3-32B RelayCaching 71.3 70.2 7 +1.9 [-0.3, +4.3] Qwen3-32B BRACE (Full) 70.2 69.5 4 +1.2 [-0.6, +2.9] Qwen3-32B BRACE ( ¯ε = 0 .2) 69.1 68.1 6 -0.2 [-2.0, +1.6] Qwen3-32B BRACE ( ¯ε = 0 .1) 69.3 68.3 6 +0.0 [-1.5, +1.4] 
+
+key-norm generations give the same qualitative distinction: pooled ρ(D, KL 8) is 0.63, 0.38, 0.18, 0.38, and 0.11. This profile population contains 643 single-message prompts and seven non-text plans per model. It differs from the online scorer-plan population used in the main text. Amplitude-stratified correlations remain low on the Qwen3 models, so a heavy amplitude tail alone does not explain their weak pooled relationship. Answer-change correlations are weaker still. We leave this model dependence as an empirical limit of translating representation error into output error. 
+
+# I CONTROLLER AND ALLOCATION 
+
+# DIAGNOSTICS 
+
+I.1 Online Queues and Lookup Replay 
+
+Online runs initialize six separate queues per model, one per part, variant, link, and budget. Each receiver prompt selects all its segments at the current queue value and then updates once. Link replay uses one continuous queue over the ordered concatenation of those parts. It uses the same predictions but has a different queue history. The reported data do not include a controller rerun on the single-message BRACE: Distortion-Budgeted KV-Cache Communication and Repair 
+
+Table 15. Llama-3.1-8B checker accuracy by dataset: T EXT absolute percent; other rows are differences in points. Intervals are pointwise task-cluster 95% intervals. GAIA entries are point estimates only. Method GSM8K MMLU MATH HotpotQA GAIA TEXT 65.0 % 41.7 % 45.1 % 57.7 % 15.8 % ZERO +5.5 [+0.5, +11.3] ∗ +0.0 [-9.1, +11.4] -5.9 [-14.8, +3.8] -3.1 [-12.9, +9.1] +1.8 EPIC +5.5 [+2.3, +9.5] † -2.1 [-8.5, +3.3] -2.0 [-9.7, +6.2] -0.8 [-4.8, +4.3] +0.0 CacheBlend +3.7 [+0.0, +8.8] +1.4 [-4.1, +7.2] -2.9 [-11.1, +5.4] -0.8 [-6.7, +5.5] +0.0 RelayCaching +3.1 [-1.7, +9.1] -2.1 [-8.5, +4.5] -3.9 [-16.7, +6.2] +1.5 [-4.4, +9.9] +0.0 BRACE (Full) +2.5 [-1.4, +6.8] +1.4 [-3.3, +5.8] -3.9 [-11.1, +3.6] +0.0 [-3.9, +5.2] +1.8 BRACE ( ¯ε = 0 .2) +0.6 [-3.7, +5.1] +0.7 [-3.1, +4.3] -1.0 [-8.5, +8.6] -4.6 [-7.6, -1.4] ∗ -1.8 BRACE ( ¯ε = 0 .1) +3.7 [+1.1, +7.4] ∗ +1.4 [-2.2, +4.0] -5.9 [-13.1, +2.0] -2.3 [-6.1, +1.6] -1.8 
+
+Table 16. Qwen2.5-7B checker accuracy by dataset; definitions follow Table 15. Method GSM8K MMLU MATH HotpotQA GAIA TEXT 17.2 % 51.4 % 29.4 % 70.8 % 26.3 % ZERO +2.5 [-1.7, +7.6] -1.4 [-9.0, +5.2] +1.0 [-3.6, +5.6] -4.6 [-12.0, +3.7] -8.8 EPIC +0.0 [-5.2, +6.3] -2.1 [-7.8, +3.4] +1.0 [-4.6, +7.3] -3.1 [-11.4, +4.6] -12.3 CacheBlend +1.2 [-3.1, +6.3] +0.0 [-6.7, +6.8] +2.0 [-4.9, +8.8] -1.5 [-10.3, +7.5] -8.8 RelayCaching +1.8 [-2.2, +6.2] +1.4 [-4.0, +5.8] -2.9 [-9.2, +2.2] -5.4 [-12.7, +2.7] +0.0 BRACE (Full) +0.0 [-4.5, +5.1] +0.7 [-5.7, +6.1] -1.0 [-7.3, +6.0] -5.4 [-14.2, +3.8] -1.8 BRACE ( ¯ε = 0 .2) +1.8 [-2.6, +7.3] +1.4 [-4.9, +7.8] +1.0 [-4.2, +6.4] -3.8 [-12.6, +5.6] -3.5 BRACE ( ¯ε = 0 .1) +0.6 [-3.8, +5.5] +2.8 [-1.1, +7.4] +0.0 [-8.1, +6.9] +0.0 [-8.5, +8.0] +1.8 
+
+Table 17. Qwen3-14B checker accuracy by dataset; definitions follow Table 15. Method GSM8K MMLU MATH HotpotQA GAIA TEXT 93.3 % 51.4 % 67.6 % 83.8 % 29.8 % ZERO +3.7 [+1.1, +6.4] ∗ +11.8 [+4.4, +19.6] † +0.0 [-10.3, +11.9] +1.5 [-2.9, +7.1] +0.0 EPIC +3.7 [+1.1, +6.4] ∗ +4.9 [-2.3, +11.8] +1.0 [-7.7, +11.8] +1.5 [-2.0, +6.8] -1.8 CacheBlend +1.2 [-1.5, +4.1] +2.8 [-2.3, +7.6] +2.9 [-5.1, +13.3] +0.8 [-3.5, +6.3] +0.0 RelayCaching +1.8 [-0.8, +4.8] +1.4 [-2.8, +5.4] -3.9 [-10.4, +2.5] -1.5 [-5.8, +1.6] -5.3 BRACE (Full) +1.8 [-1.2, +5.1] +2.8 [-0.8, +6.8] +2.0 [-5.1, +11.8] -1.5 [-4.0, +0.0] -1.8 BRACE ( ¯ε = 0 .2) +1.2 [-0.9, +3.8] +2.1 [-1.4, +5.7] +0.0 [-5.2, +5.9] +0.8 [-2.1, +4.4] +0.0 BRACE ( ¯ε = 0 .1) +1.2 [-1.0, +3.9] +0.7 [-2.3, +3.7] +0.0 [-5.7, +5.2] +0.8 [+0.0, +2.5] -1.8 
+
+subset. Filtering online decisions to single-message prompts therefore provides a selected-population calibration check, not a replay of the single-message traffic stream. Table 20 reports predictions, lookup responses, and cap exceedances together. The largest online positive absolute budget excess is approximately 0.019, on Mistral-NeMo-12B at budget 0.3; the largest relative excess is 10.3%, on Qwen2.5-7B at budget 0.1. Those maxima occur in different cells. Qwen3-32B remains below its nominal allowance at every budget, so describing all cells as matching the budget within a symmetric relative error would obscure this slack. At budget 0.2, observed post-update queue maxima are 1.24, 0.68, 1.71, 1.20, and 1.29; means are 0.62, 0.29, 0.67, 0.52, and 0.38. The corresponding stored weights W are 15.48, 17.67, 12.39, 12.39, and 7.74. Continuous replay maxima are 1.25, 0.71, 1.72, 1.23, and 1.29. These are finite traces, each online part having at most 100 prompts, rather than a stability proof or a measured analytic backlog bound. The deterministic result in Appendix E addresses a different, explicitly specified event schedule. The all-single-message ratios in Table 21 range from 0.85 to 1.04. They differ from the approximately unbiased full-corpus ratios because the selected populations differ. This variation, together with the within-bin errors, is relevant to the conditional-calibration assumption: an aggregate ratio near one is not sufficient evidence that every selected-action subgroup is calibrated. 
+
+I.2 Fixed-Plan Mixtures and Policy Variants 
+
+For every fixed plan we form its mean table distortion and summed message cost on common coverage, including inte-ger token rounding. The lower convex hull permits mixtures independent of read identity. Its interpolation matches dis-tortion in expectation. This hindsight comparator is not the optimal causal policy in the cost theorem and does not sat-isfy an imposed per-read cap. Conversely, BRACE respects BRACE: Distortion-Budgeted KV-Cache Communication and Repair 
+
+Table 18. Mistral-NeMo-12B checker accuracy by dataset; definitions follow Table 15. Method GSM8K MMLU MATH HotpotQA GAIA TEXT 66.3 % 37.5 % 35.3 % 73.8 % 33.3 % ZERO -4.3 [-10.9, +2.7] +20.1 [+6.0, +35.2] ∗ +3.9 [-3.3, +12.3] +2.3 [-5.0, +11.0] -12.3 EPIC -1.8 [-5.5, +2.8] +11.8 [-0.9, +26.2] +5.9 [-1.2, +14.9] -0.8 [-7.4, +6.7] -7.0 CacheBlend -0.6 [-3.9, +3.3] +9.0 [+0.0, +18.1] +4.9 [-1.0, +12.5] +0.8 [-6.0, +7.8] -3.5 RelayCaching -3.1 [-7.5, +1.3] +16.7 [+3.3, +31.6] ∗ +5.9 [+1.1, +12.0] ∗ +0.8 [-6.4, +7.1] -10.5 BRACE (Full) -1.8 [-5.9, +2.1] +4.9 [-4.5, +15.0] +5.9 [-1.0, +14.5] +0.0 [-7.7, +7.2] -1.8 BRACE ( ¯ε = 0 .2) -0.6 [-4.0, +2.9] +10.4 [+0.0, +20.8] +2.9 [-7.1, +12.9] -1.5 [-6.7, +3.8] -10.5 BRACE ( ¯ε = 0 .1) +1.2 [-1.8, +4.8] +0.0 [-6.7, +7.4] +2.0 [-3.2, +7.7] +0.8 [+0.0, +2.3] -3.5 
+
+Table 19. Qwen3-32B checker accuracy by dataset; definitions follow Table 15. The MMLU population is 141 prompts. Method GSM8K MMLU MATH HotpotQA GAIA TEXT 96.3 % 42.6 % 63.7 % 82.3 % 38.6 % ZERO +1.8 [-1.2, +6.6] +3.5 [-5.4, +11.8] +4.9 [-2.4, +13.3] +3.8 [+0.8, +8.0] ∗ -5.3 EPIC +1.2 [-2.9, +6.4] +6.4 [-0.9, +13.6] +2.9 [-5.4, +11.4] -1.5 [-4.7, +1.4] -8.8 CacheBlend +1.2 [-2.9, +6.4] +2.8 [-5.4, +11.7] +2.9 [-7.0, +14.6] +0.0 [-2.0, +2.3] -7.0 RelayCaching +0.0 [-1.9, +1.6] +4.3 [-3.1, +11.6] +7.8 [+0.0, +17.9] +0.0 [-2.0, +2.3] -3.5 BRACE (Full) +0.6 [-2.8, +3.3] +2.1 [-3.3, +7.0] +2.9 [-2.6, +9.3] +0.0 [-2.4, +2.0] -3.5 BRACE ( ¯ε = 0 .2) -0.6 [-2.1, +0.0] +2.8 [-2.2, +8.0] -2.0 [-8.1, +3.0] -0.8 [-3.3, +1.8] -1.8 BRACE ( ¯ε = 0 .1) +0.6 [+0.0, +1.7] +0.7 [-2.6, +4.7] -2.0 [-5.7, +0.0] +0.0 [-2.0, +2.3] +0.0 0.25 0.50 0.75 1.00 1.25 1.50 
+
+Executed single-message distortion Dexec 
+
+> 10 −1
+> First-eight-token KL
+
+(a) Output divergence across reads    
+
+> Fit Context Task Type 0.700 0.725 0.750 0.775 0.800 0.825 0.850
+> Median score correlation  ρ
+
+(b) Ranking on held-out splits 
+
+> Llama-3.1-8B Qwen2.5-7B Qwen3-14B Mistral-NeMo-12B Qwen3-32B
+
+Figure 10. Executed distortion versus output KL 8 and scorer-rank correlation across five models. 
+
+a predicted cap and faces a finite action grid. Their dif-ference combines allocation, cap restrictions, profile error, and available rungs. A matched-cap comparator would be needed to isolate those effects completely. Giving the planner the true amplitude changes replay dis-tortion at budget 0.2 from 0.204 to 0.202 on Llama-3.1-8B, 0.212 to 0.206 on Qwen2.5-7B, 0.201 to 0.190 on Qwen3-14B, 0.207 to 0.200 on Mistral-NeMo-12B, and 0.179 to 0.205 on Qwen3-32B. This is a conservative prediction error: the deployed predictor buys extra repair and leaves the bud-get slack. The virtual queue regulates predicted spending; it does not remove this bias. The recorded recomputation-priced and cap-only variants are included in the accompany-ing full ablation table. Loose budgets expose the full-reuse option: Qwen2.5-7B routes approximately 69% of segments to Z ERO at budget BRACE: Distortion-Budgeted KV-Cache Communication and Repair 
+
+Table 20. Budget and realised-tail diagnostics. Online columns use 751 segments (748 on Qwen3-32B); replay is the full-corpus continuous lookup replay. v is the percentage exceeding the predicted cap 0.35 in table-realised distortion, shown for all segments and for single-message prompts. Only the online mean has a task-cluster 95% interval; replay columns are descriptive aggregate results. Model ¯ε Mean ˆD Online Dtab [95% CI] Replay v, all (%) v, single (%) Llama-3.1-8B 0.1 0.104 0.107 [0.096, 0.120] 0.103 2.1 1.6 Llama-3.1-8B 0.2 0.206 0.209 [0.195, 0.225] 0.204 11.1 8.2 Llama-3.1-8B 0.3 0.305 0.313 [0.298, 0.329] 0.309 34.8 28.3 Qwen2.5-7B 0.1 0.102 0.110 [0.102, 0.119] 0.108 1.5 1.4 Qwen2.5-7B 0.2 0.202 0.215 [0.204, 0.226] 0.212 8.5 7.0 Qwen2.5-7B 0.3 0.300 0.311 [0.299, 0.323] 0.311 30.0 29.3 Qwen3-14B 0.1 0.102 0.108 [0.088, 0.131] 0.106 6.1 4.8 Qwen3-14B 0.2 0.205 0.204 [0.174, 0.237] 0.201 9.7 7.7 Qwen3-14B 0.3 0.293 0.290 [0.259, 0.324] 0.289 18.6 13.2 Mistral-NeMo-12B 0.1 0.103 0.106 [0.095, 0.118] 0.102 2.7 1.6 Mistral-NeMo-12B 0.2 0.204 0.212 [0.197, 0.227] 0.207 12.8 9.3 Mistral-NeMo-12B 0.3 0.304 0.319 [0.303, 0.335] 0.315 34.8 32.4 Qwen3-32B 0.1 0.090 0.088 [0.076, 0.101] 0.088 8.0 6.2 Qwen3-32B 0.2 0.179 0.180 [0.156, 0.203] 0.179 17.4 13.2 Qwen3-32B 0.3 0.218 0.214 [0.186, 0.241] 0.214 21.1 16.4 
+
+Table 21. Executed calibration on single-message prompts under the existing online queue history. All-single-message columns retain text/zero aliases; physical-only columns retain only original repair executions. Ratios are ratios of summed distortions, not means of per-prompt ratios. Joining execution with the selected lookup confirms Dexec = Dtab to numerical tolerance on this population. No controller is rerun for this table. Model ¯ε All single-message Physical repair ∑︁ Dexec /∑︁ ˆD, all Physical only Llama-3.1-8B 0.1 441 322 0.964 0.964 Llama-3.1-8B 0.2 441 389 0.961 0.957 Qwen2.5-7B 0.1 441 380 1.042 1.033 Qwen2.5-7B 0.2 441 347 1.044 1.028 Qwen3-14B 0.1 441 202 0.879 0.878 Qwen3-14B 0.2 441 278 0.849 0.821 Mistral-NeMo-12B 0.1 441 336 0.932 0.932 Mistral-NeMo-12B 0.2 441 398 0.987 0.981 Qwen3-32B 0.1 438 139 0.863 0.863 Qwen3-32B 0.2 438 185 0.904 0.914 
+
+0.3. The two-search planner agrees with the recorded brute-force plan on 99.8–100% of ordinary budgeted decisions. Llama’s cap-only agreement is lower, about 84%, where zero-price ties can select different plan identifiers. Plan agreement alone does not quantify objective regret. A complete integer-grid regret distribution, restricted-depth controller compar-ison, cap sweep, control-weight and ordering sweeps, and sender-keyed replay are not present in the frozen report. We therefore draw no additional conclusions from those planned analyses. 
+
+# J REPAIR STRUCTURE AND EXECUTION 
+
+# CONSISTENCY 
+
+J.1 Depth Profiles and Length Buckets 
+
+A shallow execution leaves the full-reuse contribution of every deeper layer unchanged; this follows directly from causal slicing. Length bucketing changes the response on Llama-3.1-8B. At full depth and fraction 0.2, residuals across its five buckets are 0.575, 0.423, 0.365, 0.313, and 0.309. For Qwen3-14B they are 0.488, 0.481, 0.498, 0.502, and 0.542. A fixed fraction of a short message selects fewer absolute tokens and provides fewer positions over which to concentrate the repair budget. The Llama-3.1-8B trend does not imply that longer messages have smaller absolute distortion; it concerns the fraction of their amplitude remaining. The longest Qwen3-14B bucket has only 77 segments and should be interpreted with that sample size. The population statistic matters most on Qwen3-14B: its full-depth Φ(0 .2) is 0.493 as a ratio of sums, 0.461 as a per-segment mean, and 0.484 under the reported winsorisation. The maximum split-half difference is 0.208 there, versus approximately 0.02–0.05 elsewhere. We use the design’s ratio of sums consistently while retaining this sensitivity. BRACE: Distortion-Budgeted KV-Cache Communication and Repair 
+
+Table 22. Profile aggregation sensitivity at fraction 0.2. Full-depth columns compare the ratio of sums, mean per-segment ratio, and an amplitude-winsorised calculation at p99. Split-half is the largest absolute profile difference in the reported diagnostic. Model Φ: sums Read mean Winsorised Split-half max |∆Φ |                    
+
+> Llama-3.1-8B 0.381 0.375 0.378 0.018 Qwen2.5-7B 0.334 0.323 0.330 0.041 Qwen3-14B 0.493 0.461 0.484 0.208 Mistral-NeMo-12B 0.440 0.421 0.435 0.027 Qwen3-32B 0.504 0.516 0.518 0.047
+
+Table 23. Full-depth residual decomposition at scorer fraction 0.2. All columns are ratios of sums over profile segments. R/ (A − S)
+
+measures the fraction of the selected tokens’ original full-reuse distortion retained after recomputation; R/D is their contribution to the final residual. Model S/A R/A D/A R/ (A − S) (%) R/D (%) Llama-3.1-8B 0.222 0.158 0.381 20.4 41.6 Qwen2.5-7B 0.224 0.111 0.334 14.2 33.1 Qwen3-14B 0.208 0.285 0.493 36.0 57.7 Mistral-NeMo-12B 0.219 0.221 0.440 28.3 50.2 Qwen3-32B 0.171 0.333 0.504 40.2 66.1 
+
+A stable pooled transfer statistic does not imply uniform per-read or split-half stability. 
+
+J.2 Residuals on Recomputed Cells 
+
+For a full-depth plan, partition distortion into cells left stale, 
+
+S, and recomputed cells, R. Then D = S + R. The stale contribution is exactly the full-reuse distortion mass outside the selected token set. The excess of the measured resid-ual over that mass belongs to recomputed cells; their prior hidden states have already mixed fresh and stale context. This gives a direct physical interpretation of why capturing 78–83% of amplitude at fraction 0.2 does not remove that same percentage of distortion. At fraction 0.2, recomputed cells retain 14–40% of their original full-reuse distortion and contribute 33–66% of the final residual across the five models. On Qwen3-14B and Qwen3-32B, they account for more than half of that resid-ual. Their hidden states attend to still-stale KV entries, so selecting high-error tokens does not necessarily remove their original error. This dependency motivates BRACE’s executed-repair profile rather than subtracting selected to-ken scores. The decomposition describes the measured plans, not a lower bound for every scorer or repair scheme: a different selection changes both stale predecessors and recomputed hidden states. Raw partial repair occasionally increases distortion relative to full reuse. The fraction of profile (segment, plan) rows with D > 1.05 A is 0.001%, 0.002%, 0.081%, 0.343%, and 0.164% across models, with maximum ratios 1.08, 1.17, 2.11, 2.19, and 2.09. These rows span the scorer and key-
+
+Table 24. Direct checks of Equation (13). Each check compares an explicit partial-depth execution with the layer-composed result using the same token set and reference quantities. Errors are at floating-point round-off; the number of direct checks is printed per model. Model Direct checks Max relative error Same repair set (%) Llama-3.1-8B 7616 4.7e-16 100 Qwen2.5-7B 7616 4.4e-16 100 Qwen3-14B 7598 4.4e-16 100 Mistral-NeMo-12B 7610 4.4e-16 100 Qwen3-32B 7616 4.4e-16 100 
+
+norm grids; a segment can contribute multiple rows. No such increase occurs for complete recomputation. Mono-tonicity is therefore imposed on the fitted population profile and is not a property claimed for every individual execution. 
+
+J.3 Causal Slicing and Multi-Message Interaction 
+
+Table 24 validates the executor identity. Its maximum rela-tive discrepancy is below 5 × 10 −16 across 7,598–7,616 di-rect checks per model. It does not imply that one segment’s profile is unaffected by another segment’s plan. Those are different execution comparisons. The interaction ratio has median one in every cell, but its up-per tail is model- and budget-dependent (Table 25). At bud-get 0.1, 18.9% of eligible Qwen3-14B prompts and 32.5% of eligible Qwen3-32B prompts exceed the lookup sum by more than 25%. The corresponding rates at budget 0.2 are 8.2% and 24.4%. BRACE (Full)’s matching fixed-plan ex-ecution agrees with its own lookup by construction. That control checks bookkeeping; it is not independent evidence that mixed plans compose. These measurements delimit the full-corpus surrogate cost comparison. 
+
+# K PREDICTION AND HELD -O UT 
+
+# GENERALIZATION 
+
+K.1 Shared Ranking and Profile Transfer 
+
+Table 26 and Figure 10(b) separate two reasons a sender can rank once. First, different readers of a message largely agree on which tokens carry full-reuse distortion. Second, the learned sender score maintains its correlation on con-texts, tasks, and the unseen verification type. The key-norm baseline is less consistent, with fit medians 0.58, 0.33, 0.24, 0.49, and 0.11. The scorer’s inputs mix content statistics with structural features. Permutation importance is dominated by an early-group key norm on Llama-3.1-8B (0.53). On the other four models, message length has importance 0.37, 0.49, 0.21, and 0.52, with relative position contributing 0.28, 0.19, 0.20, and 0.19. Norm and attention statistics also contribute. Im-portance under correlated features is not causal attribution, BRACE: Distortion-Budgeted KV-Cache Communication and Repair                                                                                             
+
+> Table 25. Two-message interactions under online NVLink plans. Each budget group prints the eligible prompt count, percentage with ∑︁
+> Dexec /∑︁ Dtab >1.25 , and p90 of that ratio. Prompts whose segments both use T EXT have zero lookup distortion and are excluded from the ratio denominator. There are 155 two-message prompts per model before that exclusion. Model n(0.1) >1.25 (%) p90 ratio n(0.2) >1.25 (%) p90 ratio Llama-3.1-8B 145 4.8 1.13 155 1.3 1.04 Qwen2.5-7B 153 7.2 1.18 155 0.0 1.05 Qwen3-14B 90 18.9 1.45 146 8.2 1.11 Mistral-NeMo-12B 139 9.4 1.18 155 5.8 1.07 Qwen3-32B 77 32.5 2.00 119 24.4 1.78
+> Table 26. Transfer diagnostics. Shared order is the mean Spearman correlation of true token distortion between readers of the same profile message. Scorer columns are median within-segment correlations with true token distortion; key norm is the profile-fit median. The final column is the largest pooled scorer-profile log transfer error across the three holdouts, not a per-plan worst-case error. Model Shared order Scorer fit Context Task Type Key norm fit Max |log(Φ held /Φfit )|
+> Llama-3.1-8B 0.990 0.799 0.804 0.800 0.815 0.577 0.014 Qwen2.5-7B 0.960 0.774 0.769 0.771 0.774 0.329 0.007 Qwen3-14B 0.985 0.791 0.785 0.781 0.784 0.236 0.004 Mistral-NeMo-12B 0.983 0.807 0.808 0.809 0.799 0.492 0.008 Qwen3-32B 0.981 0.760 0.751 0.757 0.773 0.107 0.004
+
+so we do not ascribe all ranking gains to a particular sender statistic. Pooled scorer-profile transfer log errors are at most 0.014, 0.007, 0.004, 0.008, and 0.004 on the five models. The corresponding mean per-read absolute log discrepancies are approximately 0.09–0.10, 0.06–0.07, 0.04–0.05, 0.07–0.08, and 0.04. These summaries pool the profiled nonzero plans. They support stability of the aggregate response over the tested shifts; they do not bound every plan or read. Holdouts are drawn within this task and context construction. 
+
+K.2 Amplitude and Selected-Action Calibration 
+
+Giving the predictor true amplitude reduces plan-level mean absolute log error from 0.18/0.21/0.27/0.23/0.26 to 0.08/0.06/0.04/0.07/0.04. The remaining profile error is smaller than the amplitude error. With deployed predictions, median relative plan error is 0.14–0.22 and p90 is 0.37–0.64. Thus, approximately unbiased aggregate calibration coexists with substantial pointwise uncertainty. On selected online non-text segments at budget 0.2, aggregate Dtab / ˆD ratios are 1.02, 1.06, 0.99, 1.04, and 1.00. Selected-action deciles vary more: Qwen3-14B ranges from about 0.77 to 1.50, while Qwen3-32B ranges from 0.79 to 1.36. Text segments are excluded from these nonzero ratios but remain in budget means and output statistics. These diagnostics identify where a realised contract needs further support. A queue driven by predictions cannot observe and compensate for a biased Dtab − ˆD residual. The conditional expectation assumption in Appendix E is stronger than agreement of these pooled ratios. Our empiri-cal claim is the measured finite-population tracking in the stated stream setting. 
+
+# L RUNTIME , T RANSPORT , AND RESOURCE 
+
+# ACCOUNTING 
+
+L.1 Message Cells and Whole-Prompt Work 
+
+The distinction between prompt-weighted and aggregate work is material. Long messages can receive more repair than short ones. For Qwen3-14B at budget 0.2, the mean message-cell fraction is about 0.364, while the aggregate fraction is about 0.497. The appropriate estimator therefore depends on whether the question concerns a typical prompt or total recomputation. Query-row counts additionally in-clude private context and baseline detection work. They count executed token–layer units; attention over longer key sequences can still cost more per unit. 
+
+L.2 Receiver Timing and Hardware 
+
+On Llama-3.1-8B, physical budget-0.2 repair prefills aver-age 44.7 ms on 537 prompts, versus 59.7 ms for T EXT on those same prompts; the paired ratio is 0.748 with interval 
+
+[0 .691 , 0.803] . Across the five models, paired prefill-time ratios of physical repair executions to T EXT range from 0.75 to 0.90. These timing rows exclude plans served by another physical execution, including T EXT exits, and therefore describe the repair subpopulation rather than whole-policy latency. The all-prompt T EXT mean is 60.7 ms and is not the denominator of that paired ratio. At budget 0.1, the phys-ical repair row contains 467 prompts and averages 48.5 ms; its paired T EXT mean is 64.1 ms. This illustrates why un-conditional means from different physical subsets cannot BRACE: Distortion-Budgeted KV-Cache Communication and Repair 
+
+Table 27. Computation accounting on online receiver prompts. κprompt is the mean message-cell fraction; κagg is the ratio of summed repaired cells to summed message cells. Mean row ratio averages each prompt’s query-row ratio to T EXT ; summed row ratio divides total query rows by total T EXT query rows. Policy rows include aliases and text exits. These work quantities do not use measured timing. Model Method κprompt κagg Mean row ratio Summed row ratio Llama-3.1-8B TEXT 1.000 1.000 1.000 1.000 Llama-3.1-8B ZERO 0.000 0.000 0.587 0.604 Llama-3.1-8B EPIC 0.153 0.151 0.650 0.664 Llama-3.1-8B CacheBlend 0.203 0.203 0.671 0.684 Llama-3.1-8B RelayCaching 0.355 0.353 0.733 0.744 Llama-3.1-8B BRACE (Full) 0.153 0.151 0.650 0.664 Llama-3.1-8B BRACE ( ¯ε = 0 .2) 0.212 0.152 0.659 0.664 Llama-3.1-8B BRACE ( ¯ε = 0 .1) 0.454 0.330 0.744 0.735 Qwen2.5-7B TEXT 1.000 1.000 1.000 1.000 Qwen2.5-7B ZERO 0.000 0.000 0.627 0.681 Qwen2.5-7B EPIC 0.153 0.152 0.683 0.729 Qwen2.5-7B CacheBlend 0.211 0.211 0.705 0.748 Qwen2.5-7B RelayCaching 0.359 0.357 0.760 0.795 Qwen2.5-7B BRACE (Full) 0.153 0.152 0.683 0.729 Qwen2.5-7B BRACE ( ¯ε = 0 .2) 0.083 0.049 0.648 0.697 Qwen2.5-7B BRACE ( ¯ε = 0 .1) 0.261 0.167 0.695 0.734 Qwen3-14B TEXT 1.000 1.000 1.000 1.000 Qwen3-14B ZERO 0.000 0.000 0.643 0.692 Qwen3-14B EPIC 0.153 0.152 0.697 0.739 Qwen3-14B CacheBlend 0.192 0.192 0.711 0.752 Qwen3-14B RelayCaching 0.350 0.348 0.767 0.799 Qwen3-14B BRACE (Full) 0.153 0.152 0.697 0.739 Qwen3-14B BRACE ( ¯ε = 0 .2) 0.364 0.336 0.757 0.796 Qwen3-14B BRACE ( ¯ε = 0 .1) 0.667 0.596 0.861 0.876 Mistral-NeMo-12B TEXT 1.000 1.000 1.000 1.000 Mistral-NeMo-12B ZERO 0.000 0.000 0.629 0.692 Mistral-NeMo-12B EPIC 0.154 0.152 0.685 0.739 Mistral-NeMo-12B CacheBlend 0.192 0.192 0.700 0.751 Mistral-NeMo-12B RelayCaching 0.351 0.348 0.758 0.799 Mistral-NeMo-12B BRACE (Full) 0.154 0.152 0.685 0.739 Mistral-NeMo-12B BRACE ( ¯ε = 0 .2) 0.186 0.127 0.679 0.731 Mistral-NeMo-12B BRACE ( ¯ε = 0 .1) 0.429 0.331 0.756 0.794 Qwen3-32B TEXT 1.000 1.000 1.000 1.000 Qwen3-32B ZERO 0.000 0.000 0.614 0.654 Qwen3-32B EPIC 0.153 0.152 0.673 0.707 Qwen3-32B CacheBlend 0.177 0.177 0.682 0.715 Qwen3-32B RelayCaching 0.337 0.335 0.743 0.770 Qwen3-32B BRACE (Full) 0.153 0.152 0.673 0.707 Qwen3-32B BRACE ( ¯ε = 0 .2) 0.551 0.638 0.841 0.875 Qwen3-32B BRACE ( ¯ε = 0 .1) 0.773 0.790 0.913 0.927 
+
+substitute for a policy-wide timing comparison. Whole-prefill affine fits on uncontended physical executions use query rows, prompt tokens, and an intercept. Row slopes are 1.64, 3.69, 2.89, 1.68, and 3.48 μs; prompt-token coefficients are 14.3, 19.0, 2.1, 7.9, and 45.7 μs. Inter-cepts are −5.7, −4.2, +14 .8, +19 .7, and −37 .7 ms, with 
+
+R2 = 0 .92 , 0.95 , 0.91 , 0.91 , 0.69 . These are descriptive fits over observed prompt lengths. Structured residuals and the weaker Qwen3-32B fit preclude treating the coefficients as universal kernel constants or extrapolating negative inter-cepts to short prompts. Repricing an existing decision with these fits does not reoptimize it. 
+
+# M WORKLOAD -L EVEL EXECUTION COST 
+
+M.1 Microbenchmark Protocol 
+
+The independent runtime experiment uses Llama-3.1-8B with a static KV cache, CUDA graphs, and HF SDPA. Each configuration runs one process on one H200; the reported campaign merges configuration partitions executed on inter-active H200 allocations. There are 20 tasks per configura-tion, with fixed 400-token private contexts and 250-token messages. The grid varies agents N ∈ { 3, 5, 8}, rounds 
+
+R ∈ { 2, 3, 4}, and whether agents execute separately or as one batch per round. Prefix-cached T EXT is the comparison BRACE: Distortion-Budgeted KV-Cache Communication and Repair 
+
+Table 28. Physical receiver-prefill timing in the eager quality campaign. Times are measured means/medians in milliseconds; ratios divide summed method time by summed T EXT time on the same physical prompts. Llama-3.1-8B and Qwen3-32B use H200 and Qwen2.5-7B uses A100, one process per GPU on all six parts. Qwen3-14B uses the uncontended H100 part p3 (99 prompts); Mistral-NeMo-12B uses p1 and p5 (199 prompts). Other H100 parts shared GPUs and are excluded. A BRACE row’s smaller denominator is the physically executed repair subpopulation, not the full policy. Model Method Physical prompts Mean ms Median ms Paired time / TEXT Llama-3.1-8B TEXT 596 60.7 38.7 1.000 Llama-3.1-8B ZERO 596 44.8 28.5 0.738 Llama-3.1-8B EPIC 596 45.4 27.7 0.748 Llama-3.1-8B CacheBlend 596 49.1 30.8 0.809 Llama-3.1-8B RelayCaching 596 53.9 35.6 0.889 Llama-3.1-8B BRACE (Full) 596 45.7 28.0 0.753 Llama-3.1-8B BRACE ( ¯ε = 0 .2) 537 44.7 28.0 0.748 Llama-3.1-8B BRACE ( ¯ε = 0 .1) 467 48.5 31.2 0.757 Qwen2.5-7B TEXT 596 104.0 71.7 1.000 Qwen2.5-7B ZERO 596 80.9 46.8 0.778 Qwen2.5-7B EPIC 596 83.5 49.5 0.803 Qwen2.5-7B CacheBlend 596 87.2 53.9 0.839 Qwen2.5-7B RelayCaching 596 92.6 60.4 0.890 Qwen2.5-7B BRACE (Full) 596 83.8 49.9 0.806 Qwen2.5-7B BRACE ( ¯ε = 0 .2) 490 85.6 48.8 0.810 Qwen2.5-7B BRACE ( ¯ε = 0 .1) 533 82.6 50.6 0.790 Qwen3-14B TEXT 99 107.0 65.4 1.000 Qwen3-14B ZERO 99 94.2 67.1 0.881 Qwen3-14B EPIC 99 91.7 62.3 0.857 Qwen3-14B CacheBlend 99 97.0 66.1 0.907 Qwen3-14B RelayCaching 99 105.2 75.1 0.983 Qwen3-14B BRACE (Full) 99 91.9 62.6 0.859 Qwen3-14B BRACE ( ¯ε = 0 .2) 65 89.4 63.2 0.867 Qwen3-14B BRACE ( ¯ε = 0 .1) 51 100.5 64.0 0.873 Mistral-NeMo-12B TEXT 199 83.6 56.0 1.000 Mistral-NeMo-12B ZERO 199 78.4 56.4 0.937 Mistral-NeMo-12B EPIC 199 74.5 51.2 0.890 Mistral-NeMo-12B CacheBlend 199 79.1 56.5 0.946 Mistral-NeMo-12B RelayCaching 199 85.0 62.6 1.016 Mistral-NeMo-12B BRACE (Full) 199 74.7 51.2 0.893 Mistral-NeMo-12B BRACE ( ¯ε = 0 .2) 183 73.6 52.5 0.898 Mistral-NeMo-12B BRACE ( ¯ε = 0 .1) 162 69.8 51.2 0.892 Qwen3-32B TEXT 593 216.3 135.0 1.000 Qwen3-32B ZERO 593 167.4 88.0 0.774 Qwen3-32B EPIC 593 160.6 93.9 0.743 Qwen3-32B CacheBlend 593 164.5 96.6 0.761 Qwen3-32B RelayCaching 593 175.9 105.3 0.813 Qwen3-32B BRACE (Full) 593 161.1 94.3 0.745 Qwen3-32B BRACE ( ¯ε = 0 .2) 267 186.8 105.5 0.874 Qwen3-32B BRACE ( ¯ε = 0 .1) 216 188.6 110.3 0.819 
+
+baseline. A no-prefix-cache text arm provides context but is not used to compute reuse speedups. Fixed-κ arms recompute a contiguous content-independent block of peer-message tokens. They test execution cost and do not run the learned ranking, amplitude predictor, or virtual queue. Sender KV content is used only to exer-cise placement and attention; no generated answer accuracy is assigned to these arms. An executor consistency gate compares graph and eager logits and a 12-token greedy con-tinuation. The run excludes two duplicate configuration groups and one incomplete group when merging partitions, as recorded in the experiment log. At three agents, the task-level prefill-plus-merge cost de-creases from 219 to 148 ms with fixed κ = 0 .2 when agents run separately, and from 177 to 97 ms when a round is batched. At eight agents, the batched costs are 1,499 ms for T EXT , 543 ms for fixed κ = 0 .2, and 292 ms for Z ERO .At four rounds and eight agents, the corresponding batched times are 2,592, 879, and 426 ms. Early private-context prefill is included in these task totals, which is why their BRACE: Distortion-Budgeted KV-Cache Communication and Repair                                                                             
+
+> Table 29. Runtime microbenchmark at three rounds. Values are medians over 20 tasks per configuration on one H200, one process. Prefill includes cache merge. Fixed repair blocks are execution-cost arms, not BRACE policy executions. Network transfer and sender-side instrumentation are excluded. Regime Agents Arm Prefill + merge (ms/task) Separate 3TEXT + prefix cache 218.7 Separate 3Fixed κ= 0 .2148.5 Separate 3ZERO 142.8 Separate 5TEXT + prefix cache 586.3 Separate 5Fixed κ= 0 .2292.8 Separate 5ZERO 264.6 Separate 8TEXT + prefix cache 1583.6 Separate 8Fixed κ= 0 .2670.9 Separate 8ZERO 524.8 Batched 3TEXT + prefix cache 176.7 Batched 3Fixed κ= 0 .297.0 Batched 3ZERO 85.8 Batched 5TEXT + prefix cache 520.9 Batched 5Fixed κ= 0 .2219.0 Batched 5ZERO 152.5 Batched 8TEXT + prefix cache 1499.4 Batched 8Fixed κ= 0 .2543.4 Batched 8ZERO 291.5
+
+speedups differ from a later round’s per-agent speedup. 
+
+M.2 Decode, Concurrency, and Residency 
+
+The runtime experiment holds generation lengths fixed. De-code is measured for every arm on the first two tasks; later nonreference-arm decode costs are taken from the corre-sponding text arm after the consistency check. Thus, the experiment measures prefill and merge directly, while its full-task account isolates their effect under a shared decode cost. The decode path incurs dense-mask and KV-head repli-cation overhead; its measured cost is not a hardware lower bound or a production flash-decode result. Resident KV capacity is largely unchanged because the re-ceiver still attends to complete histories. Reuse changes where the KV is produced, not the number of resident atten-tion positions. The reported sender-KV lifetime extension is approximately 14–35 ms at three agents and up to 0.21 s in the eight-agent, four-round separate-agent setting. Energy differences are below 1% in the representative configura-tions; energy combines NVML readings with the shared decode accounting. These measurements support no energy-or memory-saving claim. 
+
+M.3 Complete-Cache and Stale-Only Transport 
+
+The original microbenchmark transports only KV rows that remain stale. At three agents, three rounds, full reuse there-fore moves 12 peer-message payloads, or 375 MiB per task. Fixed κ = 0 .2 moves about 80% of those bytes. In contrast, the design in Section 2.5 transfers complete message caches for every cache-based plan. The two payload rules are dis-tinct; assigning the stale-only speedup to the complete-cache policy would underprice partial repair. Table 30 preserves the original stale-only measurements and explicitly reprices complete-cache transfer. For fixed κ =0.2, the crossover rises from 35.9 to 44.8 Gb/s; 100 Gb/s speedup decreases from 1.41 × to 1.33 ×. Complete-page placement could add further cost beyond the measured stale-row merge. The main figure accordingly labels this as a compute-plus-transport projection rather than an integrated policy measurement. The report also measures prefill curves for all five models on an A100, with new-token counts 15, 55, 115, 255, 515, and 1,030, batch sizes one and eight, and seven repetitions. Its per-model stale-only projections interpolate at each model’s mean executed repair fraction and scale merge by KV bytes. Their fast-link speedups are 2.3, 2.8, 2.0, 2.4, and 1.7 ×.These are interpolated fixed-work projections, not measured runs of each model’s adaptive decisions. Recorded link experiments include PCIe measurements and H100 point-to-point NVLink near 128 GB/s; the 394 GB/s H200 value comes from an earlier transfer measurement. Nominal link presets, earlier measured channels, and contemporaneous re-ceiver timings are identified separately in the accompanying data. 
+
+M.4 Loaded Prefill-Pool Protocol 
+
+We replay 127 held-out, single-message GSM8K reads from 21 tasks with Llama-3.1-8B in a prefill-pool harness. Prefix-cached T EXT and BRACE share Poisson arrivals across seven load levels and three seeds. Goodput counts SLO-meeting requests per second; each run fixes its TTFT SLO at three times its unloaded T EXT median (128.5 ms on the primary A100 run). BRACE’s prediction, complete-KV transfer, and repair are timed; sender scoring and later de-coding are outside the receiver pool, which serves one prefill at a time. Beyond the primary A100 run, a same-GPU A100 run gives 1.26 × and 2.02 × goodput at 0.7 and 0.85 times its T EXT capacity. Extreme ratios beyond T EXT ’s capacity reflect queue buildup, not proportional per-request speedup. The A100 runs shared a node; request-bootstrap intervals do not cap-ture queue dependence. Continuous batching and full-task throughput are not measured. 
+
+# N PILOT STUDIES INFORMING THE 
+
+# DESIGN 
+
+Pilot results establish the earlier motivation and compare candidate signals. Each setting below has its own model, population, generation cap, and selector target. They are not pooled with the five-model campaign, and their accuracy BRACE: Distortion-Budgeted KV-Cache Communication and Repair                                    
+
+> Table 30. Communication sensitivity for one receiver of two 250-token Llama messages. Compute is measured prefill plus stale-row merge on the H200 graph path. The original stale-only payload is compared with the design’s 62.5 MiB complete payload. Crossover and 100 Gb/s speedup use additive payload/bandwidth, with text transport included and no overlap or RTT. Full-cache rows are recalculations of transport, not new full-page placement timings. Arm Compute (ms) Stale KV (MiB) Full KV (MiB) Crossover stale/full (Gb/s) 100 GbE speedup stale/full ZERO 13.21 62.5 62.5 41.0 / 41.0 1.41 / 1.41
+> κ= 0 .113.80 56.3 62.5 38.7 / 43.0 1.40 / 1.36
+> κ= 0 .214.29 50.0 62.5 35.9 / 44.8 1.41 / 1.33
+> κ= 0 .35 15.25 40.5 62.5 31.6 / 48.8 1.39 / 1.27
+> κ= 0 .51 18.45 30.5 62.5 33.9 / 69.6 1.24 / 1.10
+
+numbers do not describe its message corpus. The initial de-bate pilot used a first-order-damage-trained scorer; Figure 1 uses the BRACE scorer. The campaign uses the normalized read-weighted value-error target of Section 2.4. 
+
+N.1 Choosing Read-Weighted Value Distortion Setting. Llama-3.1-8B, three-agent GSM8K debate, 300 receiver executions (273 scored), 270,630 tokens, and a 1,536-token generation cap. The study compares token-level signals against first-order output damage under full reuse. Within-receiver Spearman correlation is 0.755 for attention-weighted value deviation, 0.67 for attention alone, 0.60 for squared value shift, 0.59 for key cosine deviation, 0.53 for squared key shift, and 0.56 for key norm. The value-deviation correlation remains 0.44 after controlling for at-tention. Sender-side prediction reaches 0.796 correlation for the value-deviation target, compared with 0.711 for first-order damage. These results motivate a target that com-bines representation change with the reader’s attention and is learnable from sender features. Summing raw representation distortion across receivers does not predict output KL well in that pilot ( ρ = 0 .02 ), while summed absolute first-order damage reaches 0.76. This distinction motivated a normalized read contract and direct validation of its relationship to outputs, rather than interpret-ing raw cache distance as task damage. 
+
+N.2 Why Context Distance Was Considered Setting. Llama-8B, 300 messages, twelve strongly dis-tinct persona contexts, 90,210 message tokens; the target is unweighted, position-independent key shift, not the cam-paign’s read-weighted value distortion. Between-message and context-pair effects explain approxi-mately 52% and 32% of log-shift variation. A sensitivity-and-distance regression gives coefficients about 1.02 and 1.03 with R2 = 0 .68 . A boosted model using measured sen-sitivity achieves R2 = 0 .83 and ρ = 0 .88 ; using predicted sensitivity gives R2 = 0 .75 and ρ = 0 .82 , with leave-one-context-out median ρ = 0 .78 . These results support that pilot target under its persona variation. They do not estab-lish amplitude predictability for Equation (2), whose target and context construction differ from this pilot. 
+
+N.3 Token Selection and Accuracy in Debate Setting. Llama-8B, three-agent GSM8K debate on 300 questions, 900 second-round receivers, 1,536-token cap, with capped responses treated as unanswered. The princi-pal sensitivity pilot uses a first-order-damage-trained sender scorer; P7b and P8b use the BRACE scorer. The pilot re-pairs through stopping layer 18 (zero-indexed), unless a full-depth arm is explicitly identified. Its cache spans include the reader’s own prior answer as well as peer messages. The damage-trained ranked tenth yields 77.4% accuracy versus 77.7% for T EXT and 70.9% for full reuse. Its paired difference from T EXT is approximately −0.2 points 
+
+[−2.7, 2.2] ; answer change decreases from 25.8% to 17.7%. These are the pilot numbers used for the selection-rule com-parisons in the introduction. The held-out question subset gives −0.3 points [−3.5, 2.8] , whose interval is not con-tained in that pilot’s three-point equivalence margin. The BRACE scorer at fraction 0.1 yields 77.3% accuracy and 18.6% answer change. Its paired accuracy difference from T EXT is −0.3 points [−2.7, 2.0] , within this pilot’s three-point equivalence margin. Figure 1 uses this operating point, and Figure 11 shows its fraction curve separately. In the original contexts it reaches 74.6%, 75.6%, 77.3%, and 77.9% at fractions 0.02, 0.05, 0.10, and 0.20, versus 77.7% for T EXT . The agreement between the two selectors supports sender-side selection. At fraction 0.1 in the sensitivity pilot, raw key norm achieves 76.6%, prefix selection 73.7%, random selection 71.4– 72.6% across two seeds, and the lowest-ranked selection 70.7–71.1%, close to full reuse. Ranked minus key norm is 
+
++0 .9 points [−1.1, 3.0] , but reduces answer change by 2.8 points [0 .7, 5.0] . Random selection first enters the pilot’s three-point margin at approximately half the tokens. This supports selection as the important small-budget choice; it does not establish that the trained scorer always improves BRACE: Distortion-Budgeted KV-Cache Communication and Repair 0 10 20 30 40 50 
+
+Recomputed tokens (%) 
+
+> 68 70 72 74 76 78 80 82
+> Reader accuracy (%)
+
+(a) Original debate contexts      
+
+> Random (sibling campaign) TEXT Value-error-trained scorer
+> 010 20 30 40 50
+
+Recomputed tokens (%) 
+
+> 65 70 75 80
+> Reader accuracy (%)
+
+(b) Twelve-persona contexts  
+
+> Random (sibling campaign) TEXT Value-error-trained scorer
+> Figure 11. Debate-pilot accuracy versus repair fraction in the original and twelve-persona context pools.
+
+task accuracy over key norm. Full reuse breaks 110 previously correct answers and fixes 49, giving a net loss of 61. Of the broken answers, 63 terminate with an incorrect answer and 47 are runaway responses. The net loss can also be partitioned into 48 capped and 13 terminating-wrong outcomes, or by matched answer flows into 33 runaway and 28 silent net losses. These are gross-transition and net-category counts, respectively; using the 63/110 fraction to characterize the entire net loss would mix denominators. Accuracy falls for all three debate roles under full reuse. This is the accuracy-sensitive setting behind the motivation; its result is not transferred to the campaign where pooled accuracy behaves differently. 
+
+N.4 Token Patterns and Receiver-Side Baselines Setting. Token-level studies use 120 Llama-8B GSM8K receivers (83,175 tokens), 90 MMLU-8B receivers, and 45 Qwen2.5-7B receivers, with 256-token caps and teacher-forced damage labels. The corrected baseline accuracy comparison instead uses 300 GSM8K receivers and a 1,536-token cap. The most damaging tenth of tokens contains 55%, 76%, and 57% of first-order damage in the three token-level cells. The first position decile is enriched, as are line starts; the reader’s own prior answer has 1.5–2.6 times the per-token damage of peer messages. Key-norm correlations with dam-age are 0.52, 0.41, and 0.50, compared with approximately 0.32–0.38 for influence alone. Combining features raises sender-only predictive performance. These short-cap stud-ies support representation and ranking observations; their accuracy measurements are not compared with the corrected long-cap debate. In the 300-receiver long-cap baseline study, a sender-ranked tenth matches the reported 74.3% full-prefill accuracy and prefills 2.56 × faster in the eager loop; a receiver layer-8 probe gives 2.04 ×. RelayCaching’s reimplemented devi-ation/influence rule selects about 31% of tokens, yields 75.3%, and prefills 1.89 × faster than full prefill. Its hidden-state transport is not charged in that pilot timing. The cor-responding ranked-versus-relay prefill ratio is about 1.36 ×,with no resolved accuracy difference. These are mechanism reimplementations under a common loop, not measurements of the external systems’ complete runtimes. Early studies also show a model-dependent value-cosine valley, in the middle layers of Llama and deeper in Qwen2.5. Their token-agreement and query-row evidence motivated profiling repair depth rather than fixing one schedule for ev-ery model. The full campaign’s fixed RelayCaching sched-ule therefore remains a comparison limitation. 
+
+N.5 Risk Prediction and Earlier Sharing Studies Setting. The risk study uses Llama-8B debate, 900 re-ceivers (833 scored), 222 pre-transfer features, and teacher-forced divergence at thirteen repair rungs. Earlier prompt-sharing and degradation-prediction studies additionally cover Llama-8B/70B and Qwen agentic task cells; their populations, targets, and caps differ from the main cam-paign. Content features predict per-receiver KL with correlation 0.50–0.55, whereas receiver-state features give 0.07–0.13. KL itself has answer-change AUROC only 0.45–0.55 across rungs. Receiver-state signals can predict answer changes with AUROC 0.70–0.82 without predicting KL compara-bly well. Per-receiver Lagrangian allocation reduces the BRACE: Distortion-Budgeted KV-Cache Communication and Repair 
+
+threshold-exceedance tail by 10–30% but changes mean error by only 3–4%. This motivates keeping representation distortion and answer-level risk as separate quantities. Earlier layer-sharing experiments found that layer depth ex-plains much of transferability, with strong direction depen-dence across donor and receiver prompts. Layer-block shar-ing on real prompts produced only 1.05–1.18 × fair speedups at quarter-depth coverage, and some apparent answer res-cues were consistent with persona leakage. In static-persona prediction, persona-pair identity accounted for much of the apparent predictive power. Heterogeneous donor quality supplied useful routing signal in some agentic cells, includ-ing a ten-point BFCL improvement, but did not provide a general answer-risk model. These studies motivated the larger context pool, held-out contexts, and a representation-level contract. They do not provide an additional application test of the current planner.

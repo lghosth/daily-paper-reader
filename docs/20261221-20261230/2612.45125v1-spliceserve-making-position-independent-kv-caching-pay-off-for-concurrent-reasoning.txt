@@ -1,0 +1,493 @@
+Title: SpliceServe: Making Position-Independent KV Caching Pay Off for Concurrent Reasoning
+
+URL Source: https://arxiv.org/pdf/2612.45125v1
+
+Published Time: Tue, 29 Dec 2026 07:49:41 GMT
+
+Number of Pages: 15
+
+Markdown Content:
+# SpliceServe: Making Position-Independent KV Caching Pay Off for Concurrent Reasoning 
+
+Shuxiao Xie 1,2,3* Shuyang Xie 4* Dezhi Ran 6,2† Wei Yang 1,2,3 Tao Xie 1,2,3,5† 
+
+> 1
+
+College of Computer Science and Artificial Intelligence, Fudan University, Shanghai, China 
+
+> 2
+
+Beijing Tongming Lake Information Technology Application Innovation Center, Beijing, China 
+
+> 3
+
+Institute of Systems for Advanced Computing, Fudan University, Shanghai, China 
+
+> 4
+
+Harbin Institute of Technology, Harbin, China 5School of Computer Science, Peking University, Beijing, China 
+
+> 6
+
+Gaoling School of Artificial Intelligence, Renmin University of China, Beijing, China 
+
+## Abstract 
+
+Retrieved documents recur across reasoning requests in changing combinations and orders, so a prefix cache misses most reuse. Under concurrent long reasoning, batching amor-tizes decoding but not repeated prefill, which often domi-nates GPU time. Position-independent caching (PIC) reuses each document’s key–value (KV) cache anywhere, recom-puting selected tokens to repair cross-document attention. Yet tested PIC servers target short-output latency and can stall concurrent decoding for over a second. We present SpliceServe, a PIC serving system that turns saved prefill into higher throughput while keeping decoding responsive. Rather than splitting repairs into token chunks that re-read weights, it slices them into layer groups inter-leaved with decode steps. Single-GPU replicas share host-memory KV caches so each document is precomputed once per node. From one model–GPU timing profile, its controller weighs repair cost against prefill savings to choose PIC or prefix caching and adapts recomputation to live load. With precomputed caches across five reasoning models (8B–235B) on NVIDIA H20 GPUs, SpliceServe delivers 1.60–3.00 × the throughput of SGLang’s host-memory prefix cache on dense models and 1.19–1.43 × on mixture-of-experts models. Across 17 model–workload settings, the 90th percentile of each re-quest’s longest decode pause remains 0.109–0.223 s, while an existing training-free rule keeps answer quality comparable to full prefill. On three-paper QA, shrinking SGLang’s warm-cache prefill chunks toward comparable pauses widens the five-model throughput lead from 1.29–2.58 × to 1.33–2.83 ×.
+
+## 1 Introduction 
+
+In multi-document question answering (QA) and passage re-trieval, the same retrieved documents recur across requests in changing combinations and orders. Because reasoning models generate long outputs before answering, earlier re-quests keep decoding as new prompts arrive. A serving sys-   
+
+> *Equal contribution.
+> †Correspondence to dezhiran@pku.edu.cn and taoxie@pku.edu.cn .Tao Xie is also affiliated with the Key Laboratory of High Confidence Soft-ware Technologies (Peking University), Ministry of Education, China, the Shanghai Institute of Systems for Open Computing, China, and the School of Computer Science and Engineering, Southeast University, China.
+
+tem must turn this document recurrence into higher through-put on the same GPUs while keeping decoding responsive and answer quality comparable to full prefill. Prefix caches like SGLang’s radix cache [62] and vLLM’s prefix sharing [15] reuse only an identical leading token sequence, missing shared documents past the first differing token. In our replay of RAGPulse [48], 97.5% of passage references repeat earlier ones, yet even the better of two prompt layouts misses 68.6% under an unlimited prefix cache. Recomputing missed documents looks affordable when one reasoning request spends most of its time decoding, but concurrency flips that balance. On Qwen3-8B serving three QASPER papers [4] (three-paper QA) on an NVIDIA H20 GPU, estimated prefill share with SGLang’s preloaded HiCache [51] climbs from 30% at one request in flight to 82% at 32 (Figure 1). Batching spreads decode weight reads across active requests, whereas each long prefill remains compute-bound on uncached documents. Chunked prefill [2] and prefill–decode disaggregation [32, 34, 63] shorten decode stalls but keep this repeated prefill. Position-independent caching (PIC) [11, 58] avoids most repeated prefill by caching each document’s key–value (KV) state independently for reuse after any prefix, then recomput-ing selected tokens to repair cross-document attention. Yet tested PIC servers target first-token latency on short outputs, 
+
+Figure 1. Prefill exceeds half of estimated GPU time at four requests in flight (preloaded HiCache, Qwen3-8B, H20, three-paper QA). We fit decode time to full-prefill runs at each load. 
+
+> 1arXiv:2612.45125v1 [cs.DC] 28 Dec 2026
+
+Figure 2. SpliceServe on one node: it reuses leading document 𝐴 as an exact prefix, loads non-leading 𝐵 from shared host memory, and repairs a per-request copy of 𝐵 for this question and its instructions (suffix) between decode steps ( 𝐷 ). At arrival, SpliceServe sets a minimum fraction 𝜙 0 of 𝐵 ’s tokens to recompute; at repair start, live load sets the actual fraction 𝜙 ≥ 𝜙 0.not concurrent long reasoning. At 16 concurrent three-paper QA requests on one H20, single-node Nebula [21] exhausts KV slots on Qwen3-30B-A3B. On Qwen3-8B, CacheBlend in LMCache [17, 58] and DARIC [47] lose accuracy against vLLM full prefill: CacheBlend stalls decoding for 1.81 s at p90 (90th percentile of each request’s longest decode gap), while heavier repair narrows DARIC’s accuracy gap at lower throughput and pushes p90 past 1 s (§2.2). Prior work [50] showed cache errors lengthen reasoning outputs and assembled a training-free repair rule closing most of the accuracy gap, evaluated synchronously from host memory on one GPU without prefix caching. SpliceServe adopts this rule as a swappable default (Figure 2), addressing three concurrent PIC serving challenges: sharing document caches across GPUs in bounded host memory, preventing repairs from stalling decoding without losing efficiency, and adapting PIC use and repair effort to shifting load. First, the storage layer (§4) prefills each document whole into stored chunks and keeps a second, non-leading copy only for its first chunk. Because later chunks retain their document’s context, one entry serves both exact-prefix and PIC paths, cutting Qwen3-8B QASPER host storage to 0.59 ×
+
+versus separate copies (§8.5). To shrink host memory and avoid duplicate storage and compilation, single-GPU replicas share 4-bit integer (INT4) entries in a fixed, node-wide page-locked pool. Second, the execution layer (§5) slices non-leading 𝐵 ’s repair into layer groups interleaved with decode steps and runs repair phases directly in SGLang’s KV pool with fused kernels, without copying the multi-layer KV cache out of the pool. Because both selection and sparse recomputation scan nearly the full cached context, token chunking reloads weights and rescans cached KV per chunk, whereas slicing by layers visits each layer once per pass, extending layer-grouped execution [16] beyond MoE weight reuse. At 16 three-paper QA requests on H20, slicing cuts Qwen3-8B’s p90 decode pause from 1.105 s to 0.109 s at roughly 3% throughput cost, while unfused kernels reduce 8B and 70B throughput to 0.72–0.78 × (§8.5). Third, the controller (§6) decides when PIC beats prefix caching and how much to recompute without per-workload tuning, using one timing profile per configuration. At ar-rival, it chooses PIC only when predicted prefill savings and expected future reuse outweigh repair and added decoding overhead. Unlike CacheSmith [26], which adapts recompu-tation to first-token deadlines, SpliceServe sets 𝐵 ’s repair fraction at repair start, spending spare capacity when idle and holding the minimum safe fraction when others decode or wait. With precomputed caches on H20s (five models, 8B–235B), SpliceServe delivers 1.60–3.00 × the throughput of SGLang’s faster HiCache policy on dense models and 1.19–1.43 × on mixture-of-experts (MoE) models. Across all 17 H20 settings (QASPER, MultiHop-RAG, and QuALITY), p90 decode pause remains 0.109–0.223 s with answer quality comparable to full prefill. On three-paper QA, shrinking HiCache’s prefill chunks toward comparable pauses widens the five-model throughput lead from 1.29–2.58 × to 1.33–2.83 ×. On eight 
+
+> 2
+
+Figure 3. Non-prefix prefill bottlenecks: (a) RAGPulse unlimited prefix misses; (b) warm HiCache chunks (log latency, 8B, H20, 3-paper QASPER, 𝑐 =16); (c) PIC servers (8B LMCache/DARIC; 30B-A3B Nebula CB=CacheBlend, caps 4/6, Table 3). H20s sharing one host store, colocated 8B replicas reach 1.30– 1.66 × HiCache’s throughput at similar host memory and, on three-paper QA, 1.65–1.71 × HiCache with a 6:2 prefill– decode split. Throughput gains also hold on faster NVIDIA H200 GPUs, where 8B and 70B reach 1.32–2.89 × HiCache across six QASPER settings. 
+
+## 2 Background and Motivation 
+
+2.1 Repeated Prefill Under Concurrency 
+
+Consider a prompt with retrieved documents 𝐴 and 𝐵 fol-lowed by a question suffix (question and instructions). Even when both documents are cached, a prefix cache reuses KV entries only up to the first differing token, so changing combi-nations or orders force it to prefill 𝐵 again. In RAGPulse [48], 97.5% of passage references repeat earlier passages, yet an unlimited prefix cache misses nearly all of them behind vary-ing system prompts (Figure 3(a)). Even when passages lead, it still misses over two-thirds of references and nearly a third of input tokens. On three-paper QASPER with Qwen3-8B, warm HiCache [51] reuses roughly the leading paper alone (Figure 3(b)). Recomputing 𝐵 looks cheap for a single long-output rea-soning request, yet concurrency overturns that picture. Un-der iteration-level batching [60], each decode step amortizes model-weight reads across the batch while scanning every active request’s KV cache. Higher concurrency therefore amortizes the fixed weight read across requests, whereas each uncached document’s prefill stays compute-bound [2]. As Figure 1 shows on Qwen3-8B, amortized decode time drops elevenfold from 1 to 32 requests in flight while esti-mated prefill stays flat and passes half of GPU time by four requests. Long prefills also stall concurrent decoders, measured by 
+
+p90 decode pause (the 90th percentile of each request’s longest inter-token gap). Existing serving remedies shorten stalls without eliminating repeated prefill. Chunked prefill inter-leaves bounded prefill chunks with decode steps [2], yet switching SGLang on Qwen3-8B to smaller mixed chunks shifts delay onto arriving requests: Figure 3(b) shows p90 pause dropping from over 4 s to near 0.1 s only as mean time to first token (TTFT) spikes and throughput falls, while prompt reuse stays flat. Prefill–decode disaggregation iso-lates the two phases onto dedicated GPUs [32, 34, 63], yet still spends capacity re-prefilling missed documents: on eight H20s, a 6:2 HiCache split cuts pauses without raising through-put over colocated HiCache (Table 5, §8.6). 
+
+2.2 Position-Independent Caching and Its Serving Limits 
+
+Position-independent caching (PIC) [11, 58] avoids prefill-ing 𝐵 again by compiling each document’s KV cache inde-pendently and reusing it after any prefix. Because 𝐵 was compiled without 𝐴 in view, however, reusing its cache di-rectly loses cross-document attention from 𝐵 to 𝐴 . Selective recomputation recovers this attention by rerunning a scat-tered subset of 𝐵 ’s tokens with 𝐴 present, choosing tokens by position [11, 47], KV deviation [58], or question atten-tion [46, 50]. SpliceServe adopts a prior training-free repair rule [50] as its swappable default. Offline, that rule approximates mid-prompt context by compiling each chunk behind prompt template 𝑇 and a fixed placeholder filler, then dropping the filler’s KV entries [11, 64]. At serving time, it repairs 𝐵 in four phases. Assembly places 𝐵 ’s cached KV entries after 𝐴 
+
+and updates their rotary position embeddings (RoPE) [38] to the new positions. Selection adapts ProphetKV [46], run-ning the question suffix across all layers over the assembled context to rank 𝐵 ’s tokens by head- and layer-averaged at-tention and pick a top fraction 𝜙 . Recomputation reruns those selected tokens across all layers so they attend causally to 
+
+𝐴 and earlier tokens of 𝐵 . Adjustment shifts each affected chunk’s unselected KV entries by the selected entries’ per-layer mean KV changes (half-weighted for keys), adapting AgentKVShift [30]. Because selection and sparse recompu-tation traverse every layer and scan nearly the full cached 
+
+> 3
+
+context, repairing 𝐵 still stalls active decoders when run whole; moreover, because selection ran over the unrepaired context, the suffix must be prefilled again afterward (§3). Tested PIC servers raise throughput under concurrent rea-soning, yet struggle to hold accuracy, responsiveness, and capacity together (Figure 3(c), Table 3): each loses over 0.10 F1 against own-engine full prefill, and all but DARIC’s light-est budget stall decoding past 1 s at p90. Raising DARIC’s recomputation budget [47] from 32 to 680 average tokens per segment narrows its accuracy gap at the cost of 30% lower throughput and second-scale pauses (§8.4), while single-node Nebula [21] on Qwen3-30B-A3B exhausts KV slots at 16 re-quests in flight and still stalls once capped. An accurate repair rule alone therefore does not solve concurrent reason-ing: the serving runtime must turn saved prefill into higher throughput while keeping decoding responsive and memory bounded. 
+
+## 3 Overview 
+
+SpliceServe meets these serving requirements with three layers spanning a front end, an SGLang plugin (§7), and a shared host-memory store (Figure 2). The storage layer (§4) spans the host store and plugin to share compact document caches across single-GPU replicas while isolating per-request repairs on GPU. The execution layer (§5) runs inside the plugin to slice repairs by layer between decode steps, while the control layer (§6) spans the front end and plugin to decide when PIC pays off and how much to recompute. Consider our running prompt of documents 𝐴 and 𝐵 fol-lowed by a question suffix (Figure 2, step 1). The front end checks which documents are cached and chooses PIC over SGLang’s exact-prefix path only when predicted savings out-weigh repair and added decoding costs, setting a minimum recomputation fraction 𝜙 0 for 𝐵 (2). If SGLang’s GPU radix cache already holds the full document context, the plugin skips repair (3). Otherwise, when a planned repair starts, it chooses the actual fraction 𝜙 ≥ 𝜙 0 from current load (4). The plugin reuses 𝐴 ’s exact prefix in place, loads 𝐵 from the host store into request-private GPU memory to isolate the repair from other prompts, and slices selection and re-computation by layer between decode steps (5). Once repair finishes, SGLang prefills the question suffix over the repaired context and decodes normally (6). 
+
+## 4 State and Storage Layer 
+
+A document can lead one prompt and follow other docu-ments in the next. The storage layer serves both roles from a single compact, bounded host store shared across single-GPU replicas, while isolating request-specific repairs on GPU. 
+
+4.1 Shared and Private KV State 
+
+SpliceServe separates KV state into three logical roles, ad-mitting only exact prefixes into SGLang’s shared radix tree. 
+
+Figure 4. Precompiling shares 𝐵 2, . . . , 𝐵 𝑘 across exact and PIC paths, using 𝑘 + 1 objects instead of 2 𝑘 .
+
+Exact prefix entries. Entries computed from the identical leading token history qualify as exact prefixes regardless of host-memory quantization. SGLang tracks exact prefixes in its GPU radix tree, while SpliceServe’s host store also caches leading-document chunks for direct reuse without repair. 
+
+Chunk bases. Compiling 𝐵 after 𝐴 couples 𝐵 ’s KV entries to 𝐴 . SpliceServe therefore compiles each reusable chunk without preceding retrieved documents and stores its values alongside unrotated keys before RoPE as a chunk base . As in prior pre-RoPE caches [1, 6, 45, 49], these keys rotate to any prompt position at load time, leaving cross-document attention for selective recomputation. 
+
+Private repaired entries. Because token selection and ad-justment depend on preceding documents and the arriving suffix, repaired entries belong to one request. SpliceServe writes them into request-private GPU slots outside SGLang’s radix tree and frees those slots upon completion. 
+
+4.2 Compact Host Storage Storing later chunks once. We split documents into chunks targeting 1,024 tokens, so storing separate exact entries and chunk bases would require 2 𝑘 objects for a 𝑘 -chunk docu-ment 𝐵 = (𝐵 1, 𝐵 2, . . . , 𝐵 𝑘 ). While the original rule compiles each chunk in isolation behind template 𝑇 and a placeholder filler (§2.2), a chunk base only needs to exclude other re-trieved documents, not earlier chunks of its own document. Prefilling 𝐵 whole behind 𝑇 therefore gives 𝐵 2, . . . , 𝐵 𝑘 their real in-document context and yields exact entries that also serve as valid whole-document bases , leaving only 𝐵 1 to need a separate filler-conditioned base (Figure 4). When whole-document prefill creates a later chunk’s exact entry and no base exists yet, SpliceServe indexes that single host object un-der both lookup keys and reclaims both references together on eviction. 
+
+INT4 arenas. SpliceServe further shrinks host memory by compressing both exact entries and chunk bases into asym-metric INT4 inside a fixed-budget arena of pre-allocated page-locked slabs. Following KVQuant [10] and KIVI-style INT4 PIC caching [23, 50], it quantizes unrotated keys in 32-token per-channel groups and values per token per head, retaining full-precision scales and minima. 
+
+> 4
+
+4.3 Node-Wide Store Sharing 
+
+Single-GPU replicas on a node share one host store instead of compiling and storing the corpus per GPU. In SpliceServe’s primary deployment, one replica precompiles the corpus as in §4.2 and atomically publishes an index once host transfers finish. Peer replicas then map the shared slabs without copy-ing and treat the store as read-only (§8.1 reports compilation cost). Under tensor parallelism (TP), each rank keeps its own KV heads in per-rank storage instead. When a store starts empty, exact-prefix requests capture leading documents while non-leading documents selected for caching (§6.2) compile without preceding documents under whole-object least-recently-used (LRU) eviction. In writable node-shared stores, two rules keep concurrent reads and updates safe: new entries become visible only after their host copy commits, and acquiring a ready entry atomically pins it against eviction until its GPU transfer finishes. 
+
+4.4 Placement and Data Movement 
+
+The plugin asynchronously stages host INT4 chunks into temporary per-request GPU buffers for assembly and writes newly compiled entries back to host memory. Unshared single-replica stores also support an optional local NVMe spillover tier with asynchronous prefetching so memory-resident repairs can advance past ones awaiting disk reads. On GPU, shared radix pages and in-flight private repair slots compete within SGLang’s 8-bit floating-point (FP8) KV pool, so each in-flight repair reduces the KV memory available to active decoders. 
+
+## 5 Execution Layer 
+
+Running a repair whole stalls active decoders, whereas in-terleaving it with decode steps keeps its private KV slots occupied in SGLang’s FP8 pool. The execution layer turns re-pairs into short, memory-safe decode pauses while running all four phases (§2.2) in place at near-unsliced efficiency. 
+
+5.1 Slicing Repairs by Layer 
+
+Chunked prefill [2] bounds decode stalls by advancing a con-tiguous token chunk through all layers. For PIC, chunking query tokens wastes work because queries share most of the cached context: every suffix token attends to all cached tokens, and selected tokens near the end of 𝐵 attend to all of 𝐴 and nearly all of 𝐵 . Each query chunk therefore reloads layer weights, rescans cached KV, multiplies TP collectives, and shrinks MoE expert batches, while splitting selection along context keys would require checkpointing and merg-ing partial softmax states across pauses. SpliceServe slices along transformer layers instead: each selection slice advances all suffix tokens through a contigu-ous layer group, and each recomputation slice does the same for all selected tokens. Layer slicing performs the same per-layer work as an unsliced pass, visiting each layer once with 
+
+Figure 5. Select ( 𝑠 𝑖 ) and Recomp ( 𝑟 𝑖 ) visit each layer once per pass, yielding to decode steps ( 𝐷 ; 𝐷 ∗ adds prefill). all queries together instead of repeating weight reads and context scans across query chunks. Layered Prefill [16] simi-larly groups layers for MoE prefill to amortize expert-weight reloads; for PIC, layer slicing also benefits dense models be-cause those weight reads and context scans do not depend on experts. 
+
+5.2 Scheduling Around Decode Steps 
+
+The plugin runs at most one repair slice per scheduling round before returning control to SGLang for a decode step, a plain prefill chunk, or both (Figure 5). Only selection and recom-putation need slicing; assembly and adjustment each com-plete in one round. Suspended repairs retain their KV slots, inter-layer activations, and accumulated selection scores on GPU to resume at the next layer group. Host-resident repairs queue in arrival order, and waiting repairs can batch their selection slices before recomputing separately. 
+
+Sizing slices. Given a repair-time estimate from the control layer (§6), the plugin divides it by layer count to pick the largest recomputation slice fitting a configurable pause target (100 ms in our evaluation), at least one layer. Because fixed per-layer overheads—suffix projections, kernel launches, and MoE or TP synchronization—dominate selection, the plugin times the first selection layer on GPU and chooses how many remaining layers fit in the initial and subsequent selection slices to match a recomputation slice’s estimated duration. Since every slice runs at least one layer and can accompany a plain prefill chunk before decoding, the target guides sched-uling rather than hard-capping every pause. 
+
+Memory protection and whole-repair execution. Be-cause a suspended repair holds its full cached context across pauses, the plugin defers new repairs during active chun-ked prefill (protecting that prefill’s remaining chunks) and starts one only when free KV—after evicting unlocked prefix pages—covers that context, SGLang’s decode-growth reser-vation, and a safety margin. Without active local decoders, as on disaggregated prefill servers [34, 63] or idle colocated 
+
+> 5
+
+ones, the plugin runs repairs whole without yielding or re-serving decode memory (§8.6). 
+
+5.3 In-Pool Fused Repair Kernels 
+
+SpliceServe runs all four phases over SGLang’s FP8 KV pool using fused Triton [41] kernels, FlashAttention-3 [36], and PyTorch FlexAttention [5], keeping two memory and com-pute properties: single-layer scratch buffers avoid copying the multi-layer KV cache, and sorted-block sparse atten-tion avoids materializing full score matrices. During assem-bly, fused kernels dequantize staged INT4 document chunks (§4.4) layer by layer into scratch buffers, rotate keys in place, and write FP8 entries to assigned pool slots. During selection, each layer gathers its assembled context once: FlashAttention-3 evaluates causal suffix attention and returns per-query log-sum-exp normalizers, which a fused kernel reuses tile by tile over gathered keys to accumulate attention scores without storing a full score matrix; this unrepaired suffix KV is then discarded. During recomputation, each layer projects new KV for the selected tokens. Under the default rule, a fused kernel com-putes per-chunk, per-head mean KV deltas against old pool entries (reversing RoPE on keys so deltas average coherently), and the plugin then overwrites the selected slots in place before attention so later positions see earlier updates. To compute causal attention efficiently over scattered positions, SpliceServe groups sorted selected indices into fixed-size blocks: for a block starting at position 𝑏 , FlashAttention-3 attends densely to the shared prefix before 𝑏 , FlexAttention attends causally to positions 𝑏 through each query 𝑗 , and a fused kernel merges both outputs via their log-sum-exp normalizers. After the final recomputation slice, the default rule runs one fused in-place pass over unselected FP8 slots in affected document chunks, adding each layer’s mean value delta and rotating its half-weighted mean key delta to every position. SGLang then prefills the question suffix over the repaired private slots before normal decoding begins. 
+
+## 6 Control Layer and Throughput Model 
+
+Even when sliced across layers, a repair consumes GPU time, makes the request wait across decode steps, and can lengthen reasoning outputs [50]. SpliceServe therefore controls PIC at two points from one timing profile per serving configuration (Algorithm 1): at arrival, the front end decides whether PIC is worthwhile and sets a minimum recomputation fraction 
+
+𝜙 0; when repair starts, the plugin picks the final fraction 
+
+𝜙 ≥ 𝜙 0 from live load. Offline, the same cost terms explain how prefill savings translate into steady-state throughput. 
+
+6.1 Timing Profile and Cost Model 
+
+Before deployment, we profile each serving configuration once on synthetic documents to fit four least-squares timing 
+
+Algorithm 1 Arrival routing and repair-start control.                                                                                      
+
+> 1: procedure OnArrival(prompt, 𝑅 , ˆ 𝐾 , store)
+> 2: plan ←ExactPrefix
+> 3: if non-leading docs ∧ ≤ 50% tok in <256-tok docs then
+> 4: docs ←non-leading docs ⊲all, or stored +new
+> 5: if docs ≠∅then
+> 6: Set 𝜙 0; compute 𝐺 via (2) and 𝜃 ⊲+admit if new
+> 7: if 𝐺 ≤𝜃 and new docs admitted then
+> 8: Drop new docs; re-evaluate if docs ≠∅
+> 9: if docs ≠∅and 𝐺 >𝜃 then
+> 10: plan ←PIC (docs , 𝜙 0,𝑇 rep )
+> 11: if online reordering enabled then
+> 12: Use reordered ExactPrefix if plain fallback or cheaper
+> 13: return plan
+> 14: procedure OnRepairStart(plan, decoders, queued, disagg)
+> 15: idle ← ¬ disagg ∧ ( decoders +queued =0)
+> 16: 𝜙 ←40% if idle else plan .𝜙 0
+> 17: return (𝜙, plan .𝑇 rep (𝜙 )) ⊲execution (§5.2)
+
+models: decode, prefill, repair, and host-store writes. For a decode step over 𝐾 active KV tokens across the running batch, 
+
+𝑇 dec (𝐾 ) = 𝑑 0 + 𝑑 1𝐾, (1) separating fixed weight reads 𝑑 0 from linear KV reads 𝑑 1𝐾 
+
+(§2.1). At runtime, the plugin samples decode-only rounds free of repair and store activity, and the front end periodically refits 𝑑 0 and 𝑑 1.The other three fits estimate single-request prefill time 𝑇 pre 
+
+from cached and uncached token counts, host-store write time, and total repair GPU time 𝑇 rep (𝜙 ) with an empirical relative error allowance 𝜖 rep . Here 𝑇 rep (𝜙 ) takes context, un-cached leading-prefix, and repairable token counts at fraction 
+
+𝜙 . By default, colocated servers also use 𝑇 pre and 𝑑 0 at startup to size plain prefill chunks targeting 𝑇 pre + 𝑑 0 ≤ 𝜏 (100 ms in our evaluation, §5.2). Finally, we measure how repair changes each model’s mean output length on held-out MuSiQue [42], averaging the token difference from full prefill at 20%, 30%, and 40% repair into one fraction-independent constant Δout .
+
+6.2 Routing and Admission at Arrival 
+
+When a prompt arrives, OnArrival (Algorithm 1) defaults to exact-prefix execution and switches to PIC only when selective recomputation is well-suited and predicted to pay off (including expected future reuse online). Because short passages offer limited prefill savings and we assign higher repair floors to mid-document excerpts and YaRN-extended contexts [33], the front end skips PIC when no non-leading documents exist or over half their tokens lie in passages under 256 tokens. Over the non-leading documents to repair (all when precompiled, or cached plus newly admitted on-line), 𝜙 0 starts at 20%, rises to 40% if mid-document excerpts exceed half those tokens, and enforces any higher profile floor (up to 40%) under RoPE extension. 
+
+> 6
+
+With those candidates and 𝜙 0, the front end compares PIC against exact-prefix execution across concurrent requests. Because prefill and repair occupy the shared GPU, the arrival model treats the 𝑅 in-flight requests as concurrent decoders: it counts saved pre-decode time toward all 𝑅 + 1 requests, while assuming those 𝑅 requests keep decoding between slices so only the arriving request waits. For a prompt of length 𝐿 with ˆ 𝐾 tracked prompt tokens across the 𝑅 requests (approximating active KV length), total latency saved across all 𝑅 + 1 requests at 𝜙 0 (before online admission terms) is 
+
+𝐺 = (𝑅 + 1)(︁ 𝑆 − 𝑇 rep (𝜙 0))︁ − 𝑊 sl − 𝐶 out . (2) Here 𝑆 is avoided prefill time from 𝑇 pre : plain prefill past the exact prefix minus post-repair prefill of the suffix and any unrepaired documents. When 𝑅 > 0, interleaved decode steps delay only the arriving request by 𝑊 sl = 𝑚 sl 𝑇 dec ( ˆ𝐾 ),where 𝑚 sl is the profile’s median slice count estimated from profiled repair times and 𝜏 (zero when 𝑅 = 0). Finally, Δout 
+
+changes decode latency by 𝐶 out = Δout (︁ 𝑇 dec ( ˆ𝐾 + 𝐿 ) + 𝑅 𝑑 1𝐿 )︁ :each output-token shift adds (or removes) one decode step for the arriving request and, via its 𝐿 KV tokens in the batch, shifts each shared step by 𝑑 1𝐿 for all 𝑅 concurrent requests. To absorb repair-time error, PIC requires 𝐺 > 𝜃 = 𝜖 rep (𝑅 +
+
+1)𝑇 rep (𝜙 0).When a store starts empty (§4.3), repairing an uncached non-leading document requires compiling and writing it first, trading GPU work now for future reuse estimated from recent cache retention and PIC-use rates. The front end pro-visionally admits one only when no compilation of it is al-ready in flight and its current and expected future reuse covers compilation and write costs; once evictions begin, a recency filter also requires repeated recent sightings so one-shot documents do not thrash the store. Whereas pre-compiled serving preserves prompt order, online partial-hit requests place unadmitted documents after repaired ones and prefill them alongside the question suffix. Because cur-rent savings are already in (2), the front end adds (𝑅 + 1)
+
+times the net future payoff (expected future savings minus compilation-and-write costs) to 𝐺 for newly admitted doc-uments; if admitting them leaves 𝐺 ≤ 𝜃 , OnArrival drops them and retries on stored documents alone before falling back to exact-prefix execution. Finally, when a workload allows reordering retrieved doc-uments (such as the mixed stream in §8.5), the front end eval-uates a cache-aware exact-prefix order against the chosen plan, adopting it on plain fallbacks and replacing a planned repair or cached leading-document path whenever reorder-ing is strictly cheaper. 
+
+6.3 Choosing the Fraction at Repair Start 
+
+Server load can change while a repair queues, so the plugin waits until repair starts to pick the final fraction 𝜙 ≥ 𝜙 0
+
+(OnRepairStart, Algorithm 1). Recomputing above 𝜙 0 re-freshes more cross-document tokens at higher GPU time 
+
+𝑇 rep (𝜙 ) without reducing predicted decode work (fixed Δout ), slowing active decoders and queued repairs or host-store prefix loads under contention while delaying none of them when idle. A colocated server therefore uses 40% when idle (no active decoders and no queued repairs or host-store prefix loads) and keeps 𝜙 = 𝜙 0 under contention—as does a dis-aggregated prefill server, which continuously feeds remote decoders. Execution then uses 𝑇 rep (𝜙 ) to size recomputation slices when slicing is active (§5.2). 
+
+6.4 Offline Closed-Loop Throughput Model 
+
+The same cost terms explain steady-state throughput un-der closed-loop, colocated serving with 𝑁 concurrent re-quests, given observed prompt lengths 𝐿 𝑖 , output lengths 
+
+𝑔 𝑖 , exact-prefix coverage, and repair fractions (bars denote means). Each request spends pre-decode GPU time 𝑤 𝑖 on uncached prefill under exact-prefix reuse, or on estimated repair plus remaining prefill under precompiled PIC. After the first token, decoding runs 𝑔 𝑖 − 1 steps at approximate midpoint length ℎ𝑖 = 𝐿 𝑖 + 𝑔 𝑖 /2; sharing fixed weight reads 
+
+𝑑 0 across decode batch B gives amortized decode GPU time 
+
+𝐷 𝑖 (B) = (𝑔 𝑖 − 1)( 𝑑 0/B + 𝑑 1ℎ𝑖 ), so throughput is the recip-rocal of mean GPU time per request: 
+
+𝑋 (B) = 1
+
+𝑤 + 𝐷 (B) . (3) While a sliced repair yields to decoders, it uses no GPU time yet keeps that request outside B. Slicing toward target 
+
+𝜏 interleaves roughly 𝑤 rep /𝜏 decode steps per request, each taking 𝑇 dec (B ¯ℎ) from (1), where 𝑤 rep is mean repair GPU time across all requests (zero when not repaired). Ignoring pre-decode queueing, Little’s law multiplies 𝑋 (B) by mean in-service non-decoding time ( 𝑤 plus slice wait) to estimate requests outside B; subtracting from 𝑁 (at least one) couples 
+
+𝑋 (B) and B as an approximate fixed point: 
+
+B = max (︃ 1, 𝑁 − 𝑋 (B) (︃ 𝑤 + 𝑤 rep 
+
+𝑇 dec (B ¯ℎ)
+
+𝜏 )︃)︃ . (4) Higher concurrency 𝑁 enlarges B and shrinks per-request weight reads 𝑑 0/B , raising baseline prefill share (§2.1), while cutting pre-decode work can enlarge B further. Conversely, low concurrency, high prefix coverage, or smaller pre-decode savings narrow the throughput gain, and longer outputs can erase it, mirroring (2). 
+
+## 7 Implementation 
+
+We implement SpliceServe in roughly 7,000 lines of Python and Triton as an SGLang [62] plugin paired with a light-weight front end and shared-memory coordinator. The plu-gin hooks SGLang’s radix cache and scheduler, synchro-nizing repair slices with SGLang’s CUDA forward stream between decode steps; repairs and SGLang’s NVIDIA XQA decode backend operate over the same unmodified FP8 KV 
+
+> 7
+
+Table 1. Workloads by role (Q = question, opt = options, EM = exact match, MC = multiple-choice).                          
+
+> Workload Input Role / query Metric
+> QASPER [4] 2–12 papers Main (title+Q) Token F1 MultiHop [40] 6 articles Main (query) EM / yes-no QuALITY [31] 3 articles Main (title+Q+opt) MC acc. QASPER pass. 16 passages Quality control Token F1 Mixed 1–32 docs 4-class (incl. [57]) F1 / task score MuSiQue [42] Held-out QA Calibration Δout (tokens) AgentX [35] Coding turns Overhead TTFT / ITL
+
+pool. In disaggregated deployments, only prefill servers load the plugin and host store, leaving decode servers stock. Under tensor parallelism, the plugin relies on SGLang’s consistent per-rank queues, batch state, and KV allocator to agree on free KV capacity, repair-start fraction, and re-computation slice boundaries. Where decisions depend on per-rank state, TP all-reduce averages locally aggregated selection scores and first-layer selection time so all ranks select the same positions and selection slice boundaries. 
+
+## 8 Evaluation 
+
+Can SpliceServe turn non-prefix reuse into higher concurrent throughput without stalling active decoders or degrading an-swer quality? We test whether document reordering, smaller prefill chunks, or prefill–decode disaggregation close the gap for SGLang, then compare against released PIC servers and swap alternative repair rules on our runtime. 
+
+8.1 Experimental Setup Platforms and models. We run an SGLang 0.5.11 fork on eight 96 GB H20 GPUs per node, and public SGLang 0.5.21 on four 141 GB H200 GPUs. On H20 8B three-paper and 70B five-paper QASPER, standalone baseline throughput matches within about 2% between versions. We evaluate five dense and MoE reasoning models: Qwen3-8B, Qwen3-32B, Qwen3-30B-A3B, Qwen3-235B-A22B-FP8, and DeepSeek-R1-Distill-Llama-70B [9, 54]. Table 2 lists each model’s tensor-parallel (TP) degree. 
+
+Workloads. Table 1 groups our workloads by role, and pri-mary QA traces run 400 reasoning questions at temperature 0.6, top-𝑝 0.95, top-𝑘 20, and a 6,144-token cap. Because QASPER and QuALITY BM25 queries include the source title, plus answer options on QuALITY, the source document usually ranks first. Section 8.4 therefore also tests queries whose evidence lies solely in repaired documents. 
+
+Baselines and configuration. We compare across three baseline families. In SGLang [62], we test full prefill , warm HiCache [51] preloaded in retrieval order, and cache-aware HiCache started empty with CacheWeaver-style greedy re-ordering [39], alongside pause-tuned chunked prefill (§8.3) and disaggregation (§8.6). We run four released systems in 
+
+Table 2. H20 throughput (req/s, 16 in flight; Task lists doc count). Gain divides by the faster HiCache; Δscore pools four samples vs. full prefill ( ‡ significant).                                                                                                 
+
+> Model/TP Task Warm Aware Ours Gain Δscore
+> Dense
+> 8B/1 QASPER 3 0.493 0.461 0.984 2.00 ×−0.011 QASPER 5 0.270 0.291 0.673 2.31 ×−0.004 MultiHop 6 0.453 0.520 0.862 1.66 ×−0.002 QuALITY 3 0.459 0.477 0.763 1.60 ×+0.003 32B/2 QASPER 3 0.246 0.234 0.568 2.31 ×−0.012 MultiHop 6 0.239 0.281 0.534 1.90 ×−0.005 QuALITY 3 0.256 0.261 0.548 2.10 ×−0.004 70B/4 QASPER 3 0.267 0.244 0.688 2.58 ×−0.009 QASPER 5 0.128 0.146 0.437 3.00 ×−0.005 MultiHop 6 0.255 0.303 0.673 2.23 ×−0.004 QuALITY 3 0.263 0.266 0.625 2.35 ×+0.005
+> Mixture of experts
+> 30B-A3B/1 QASPER 3 0.682 0.662 0.880 1.29 ×−0.002 MultiHop 6 0.547 0.607 0.726 1.20 ×−0.007 QuALITY 3 0.549 0.534 0.654 1.19 ×+0.020 ‡
+> 235B/8 QASPER 3 0.798 0.701 1.143 1.43 ×+0.007 MultiHop 6 0.741 0.878 1.084 1.23 ×−0.015 QuALITY 3 0.948 0.954 1.142 1.20 ×+0.009
+
+their own engines: LMCache [17, 58], DARIC [47], single-node Nebula [21], and ContextPilot [13]. Finally, we evalu-ate ProphetKV-, EPIC-, and CacheBlend-style repair rules on SpliceServe (§8.4). Unless noted, we divide SpliceServe’s throughput by the faster tested HiCache baseline and com-pare quality against full prefill. Primary closed-loop runs hold 16 requests in flight over a precompiled INT4 store. One-time store compilation is excluded from timed serving and takes 75.5–1723.7 s across the 17 H20 settings, or 1.30–2.27 × warm preloading. Each main H20 cell compares systems in one session under a single SpliceServe configuration: the default rule [50], a 100 ms pause target, a 20%–40% repair-fraction range, and one per-model timing profile with live decode refitting (§6.1). H200 fits local profiles, while † in Figures 6 and 9 marks per-task profiles. 
+
+Metrics. Throughput measures completed requests per sec-ond over one timed trace per system after trimming the first and last 20 completions. Responsiveness tracks TTFT and p90 decode pause (§2.1). Main H20 quality pools four Splice-Serve samples per question against multi-sample full prefill, whereas H200 uses one sample per system. A ‡ marks dif-ferences whose paired 95% percentile-bootstrap confidence interval over questions excludes zero. Unmarked differences are not significant and do not establish equivalence. 
+
+> 8
+
+Figure 6. QASPER speedups on H20 † (per-task profiles) and H200 (16 in flight unless noted). (c) Uses H200’s best tested HiCache (W warm, A cache-aware; W only on 8B 3p,c=32 & 70B 3p; A only on 8p ∗, where ∗ uses 160 req.). 
+
+8.2 Throughput Across Models and GPUs 
+
+SpliceServe beats both HiCache policies across all 17 H20 settings (Table 2), delivering 1.60–3.00 × throughput on dense models and 1.19–1.43 × on MoE. Neither prefix policy domi-nates: warm HiCache leads on all five three-paper QASPER cells, whereas cache-aware reordering leads on 11 of the other 12. Our throughput model (§6.4) attributes the smaller MoE gains to two estimated effects. MoE models remove a smaller fraction of pre-decode work, and 30B-A3B spends only 44.3%–61.2% of estimated baseline GPU time on prefill versus 62.3%–93.0% on dense models and 235B. Evaluated offline on observed lengths, cache hits, and repair fractions with each model’s synthetic profile, (3)–(4) achieve 5.0% median absolute relative error (16.2% max) on 36 unseen H20 runs and 3.7% median error on 126 calibration runs. Speedups climb with concurrency and context length on both GPU generations because batching amortizes decode weight reads while longer prompts enlarge repeated prefill (Figure 6(a,b)). Across all six matched H200 settings (Fig-ure 6(c)), SpliceServe delivers 1.32–2.89 × the throughput of the best tested prefix cache. Relative margins narrow from 2.03–3.28 × on H20 in every pair because faster prefill com-pute on our H200 stack speeds up the prefix baselines more than SpliceServe. 
+
+8.3 Decode Pauses and Latency Targets 
+
+Layer slicing keeps decoding responsive across the main H20 grid, holding full-trace p90 pauses to 0.109–0.223 s across all 17 settings. By contrast, default chunked prefill stalls Qwen3-8B for 4.394 s at p90 (§2.1). In the steady-state H200 window, p90 pauses stay 0.10–0.14 s at 16 in flight. 
+
+Figure 7. Warm HiCache chunks tuned toward SpliceServe’s p90 pauses on H20 three-paper QASPER (16 in flight). Bar labels show each model’s peak gain. Shrinking warm HiCache’s chunks approaches Splice-Serve’s pauses only by giving up throughput and, on dense models, TTFT (Figure 7). Across eight same-session pairs spanning all five models at 100 and 150 ms targets, Splice-Serve’s throughput lead widens from 1.29–2.58 × under de-fault chunks (Table 2) to 1.33–2.83 × overall. Across the five pairs matched within 20 ms, the lead spans 1.33–2.52 ×. On dense models, sub-1K chunks scatter uncached papers across dozens of rounds, raising warm-cache mean TTFT to 3.94– 41.08 s versus 0.80–2.79 s for SpliceServe. Only 30B-A3B, whose light MoE prefills tolerate kilotoken chunks, lets warm HiCache keep slightly lower TTFT. Under open Poisson arrivals, SpliceServe passes joint la-tency SLOs at far higher offered rates (Figure 8). Baselines (and H200 servers) use 2,048-token prefill chunks, and H200 evaluates the steady-state middle 200 requests per seed; a rate passes on a seed when at least 90% of requests meet both a 5 s TTFT bound and the pause bound. With a 1 s pause bound on H20 8B, SpliceServe passes through the highest tested 0.90 req/s, whereas both prefix baselines peak at 0.20 req/s. Tightening the pause bound to 0.2 s still leaves SpliceServe passing through 0.90 req/s, while neither prefix baseline passes at any tested rate. On H200 under the 1 s bound, SpliceServe passes through 2.2 req/s on 8B versus 1.2 req/s for both prefix caches. On H200 70B, it sustains 1.4– 1.7 req/s across seeds versus 0.55 req/s for warm HiCache. At very long contexts under closed-loop saturation, se-rializing sliced repairs trades first-token queuing wait for throughput. In a separate 160-question H20 70B eight-paper sweep, SpliceServe reaches 3.23 × prefix throughput while mean TTFT rises to 50.39 s versus 17.20 s for cache-aware HiCache. At 12 papers under an 86K-token cap, throughput 
+
+> 9
+
+Figure 8. Mean TTFT under Poisson arrivals on three-paper QASPER (240 req./seed). Rings mark SpliceServe’s highest rate with ≥90% passing 5 s TTFT and 1 s pause on both seeds. 
+
+Table 3. Concurrent PIC servers on one H20 (three-paper QASPER, 𝑐 =16 unless noted). Rate uses own-engine full pre-fill (FP); rust marks p90 > 1 s or > 0.10 F1 loss.                               
+
+> System Setting Rate vs. own FP p90 (s) ΔF1
+> Released PIC servers (1 sample/question per arm)
+> LMCache 8B CacheBlend, 15% 1.94 ×1.81 −0.104 ‡
+> DARIC 8B 32 avg. tok/seg 3.25 ×0.22 −0.201 ‡
+> 680 avg. tok/seg 2.28 ×1.27 −0.113 ‡
+> Nebula A3B CacheBlend, cap 4 1.06 ×1.88 −0.126 ‡
+> EPIC, cap 6 1.25 ×1.83 −0.128 ‡
+> SpliceServe on SGLang (rate/pause timed; ΔF1 from Table 2)
+> SpliceServe 8B Elastic 20–40% 2.68 ×0.109 −0.011 SpliceServe A3B Elastic 20–40% 1.62 ×0.208 −0.002
+> LMCache and DARIC run on vLLM; Nebula uses an SGLang fork without chunked prefill (rate vs. uncapped, F1 vs. capped FP).
+
+reaches 3.36 ×, with no significant four-run F1 difference in either setting. 
+
+8.4 Answer Quality and Released Systems 
+
+Across all 17 main H20 settings, the default rule keeps answer quality comparable to full prefill, spanning −0.015 to +0.020 ‡
+
+with no significant loss (Table 2). All six H200 settings like-wise show no significant F1 difference against full prefill. Consistent with prior work [50], output length rises signif-icantly in 4 of 17 H20 settings, up to +87 ‡ tokens on 235B QuALITY. Arrival routing (§6.2) prices this extra decoding explicitly, and all reported speedups absorb it. Released concurrent PIC servers instead incur substantial F1 losses or long decode pauses (Table 3). Every released configuration in Table 3 drops over 0.10 F1 against own-engine full prefill, and every setting except DARIC’s 32-token budget pushes p90 pauses past 1 s. Single-node Nebula also exhausts KV slots at 16 in flight unless capped. On the same task, SpliceServe keeps pauses short on both 8B and 30B-A3B with no significant F1 loss over four samples (Tables 2 and 3). Online ContextPilot reordering [13] matches cache-aware HiCache’s throughput (0.99 ×), whereas its reordered prompts shift full-prefill F1 by −0.018 ‡ relative to retrieval order. Controlled swaps on SpliceServe’s runtime separate the repair rule from the serving stack (Table 4(a,b)). All four rules more than double same-node full-prefill throughput on 8B three-paper QA. EPIC-style runs fastest yet loses the most F1, whereas the default rule [50] at fixed 20% repair (18 samples/question) limits the shift to −0.011 ‡. Through INT4 storage and fused kernels, recomputing every stored non-prefix token shows no significant loss on QASPER or QASPER 16-passage QA, whereas 40% selective repair incurs small significant shifts (Table 4(b)). We swap QASPER’s first two papers to test queries whose evidence lies solely in repaired documents (Table 4(c)). At 20% repair, those 351 repaired-only queries show no signif-icant F1 difference against swapped full prefill. The same holds for task score across all five models on 85 repaired-only MultiHop-RAG queries. In the original order, however, repaired distractors shift leading-only QASPER queries by 
+
+−0.013 ‡.
+
+8.5 Contributions of Each Layer Execution. Layer slicing cuts 8B p90 pause tenfold, from 1.105 s to 0.109 s, at roughly 3% throughput cost (Figure 9(a)). Disabling fused kernels cuts 8B and 70B throughput to 0.72– 0.78 × sliced SpliceServe, while disabling exact prefix reuse reduces both to 0.84 ×.
+
+Storage. INT4 reduces QuALITY host memory by 3.04 × ver-sus BF16, while sharing later chunks across exact and PIC paths cuts QASPER storage to 0.59 × with no significant F1 loss. At 20% repair without an exact prefix, whole-document bases also lift F1 over isolated chunk bases (Table 4(c)). Start-ing from an empty store (Figure 9(b)), backing 40 GiB of host RAM with 160 GiB of NVMe lifts second-pass throughput 
+
+> 10
+
+Figure 9. Per-layer ablations on H20 (16 in flight unless noted; three-paper QASPER in (a)–(c); † per-task profiles, with No exact using fixed control). Panel (b) uses a single-replica store (+NVMe vs. host-only; no-filter vs. filter-on), (c) sweeps Poisson rates, and (d) uses cache-aware HiCache ( ‡ HotpotQA drop vs. full prefill). 
+
+Table 4. Quality controls on SpliceServe’s H20 runtime (8B unless noted; rust > 0.10 F1 loss). Tput uses same-node FP; 
+
+ΔF1 uses same-order FP unless (c) names another reference.                                           
+
+> (a) Repair rule Budget Samp. Tput ΔF1 Default 20% 18 2.65 ×−0.011 ‡
+> ProphetKV-style 20% 62.22 ×−0.160 ‡
+> CacheBlend-style 20% 62.21 ×−0.210 ‡
+> EPIC-style 32 tok/chk 33.19 ×−0.244 ‡
+> (b) Serving path Model 100% rep. 40% rep.
+> 3-paper QASPER 8B −0.0044 −0.0075 ‡
+> QASPER 16-pass. 8B −0.008 −0.018 ‡
+> QASPER 16-pass. 70B/TP4 0.000 −0.019 ‡
+> (c) At 20% repair Compared with ΔF1
+> Evidence location
+> Leading paper full prefill (349/400) −0.013 ‡
+> Repaired, swapped full, swapped (351/400) −0.001
+> Cache representation
+> Whole-doc bases isolated bases (no prefix) +0.020 ‡
+> No exact prefix exact-prefix (whole-doc) −0.003
+> (a) Three-paper QASPER (18 FP samples/question). (c) Bases row omits exact prefix in both arms.
+
+over the trace to 1.59 ×. Conversely, disabling recency filter-ing at 200 GiB lets one-shot documents thrash the pool to 0.76 ×.
+
+Control. Load-elastic sizing raises repair from 20% to 40% only when idle (Figure 9(c)). On 8B, 40% usage falls mono-tonically from 92/100 at 0.05 req/s to 1/400 at saturation. At saturation, elastic control matches fixed 20% at 0.999 ×
+
+throughput and beats fixed 40% by 1.307 × with no significant F1 difference. Arrival routing protects latency and quality on mixed traf-fic (Figure 9(d)). Starting from an empty store, we mix 1,600 requests from MultiHop-RAG, single- and three-paper QA, and 32-paragraph HotpotQA [57]. Using online admission and optional prefix reordering (§6.2), SpliceServe matches cache-aware HiCache at 0.96–1.03 × throughput without sig-nificant score loss while cutting p90 pause from 2.514–4.094 s to 0.258–0.273 s. Always repairing slows both models and shifts HotpotQA F1 against full prefill by −0.049 ‡ on 8B and 
+
+−0.052 ‡ on 30B-A3B, while fixed token-count and admission-threshold rules on 8B drop to 0.88 ×. On prefix-dominated AgentX coding turns [27, 35] without document boundaries, SpliceServe routes all 121 matched turns to HiCache with 0 repairs, incurring no significant TTFT cost and median inter-token latencies within 1 ms across rounded concurrency bins 1–3. 
+
+8.6 Sharing and Disaggregation on Eight GPUs 
+
+Sharing one precompiled host store scales SpliceServe across eight colocated H20 replicas under round-robin routing over two consecutive passes of each trace (Table 5). At 128 Qwen3-8B requests in flight, SpliceServe delivers 1.30–1.66 × the throughput of cache-aware HiCache behind SGLang’s cache-aware router across both passes of QASPER and MultiHop-RAG. The shared store’s 330 and 120 GiB capacity limits on QASPER and MultiHop-RAG roughly match SGLang’s 8 × 41 and 8 × 15 GB per-replica HiCache settings. Colocated SpliceServe holds p90 pauses to at most 0.12 s versus over 9 s for HiCache, with no significant score difference. On QASPER, colocation also beats prefill–decode disag-gregation [34, 63] even when SpliceServe accelerates the prefill pool. Splitting HiCache 6:2 curbs pauses without rais-ing throughput (§2.1). Adding whole repairs on the six prefill GPUs lifts 6:2 throughput to 1.17–1.32 × split HiCache and roughly halves mean TTFT. Avoiding static partitions and cross-GPU KV transfers lets colocated SpliceServe beat 6:2 HiCache by 1.65–1.71 × and outperform disaggregated Splice-Serve in both rate and TTFT. 
+
+> 11
+
+Table 5. Eight H20s, 8B at 128 in flight (rust: TTFT or p90 
+
+> 5 s). No Δscore vs. block ref. is significant.                                                                    
+
+> System Pass Rate TTFT p90 Δscore
+> (req/s) (s) (s) pooled
+> QASPER, colocated (two passes) HiCache 14.21 3.89 13.89
+> 24.67 2.54 16.42 ref.
+> SpliceServe 16.96 1.31 0.12 27.56 0.70 0.11 −0.003
+> QASPER, split (prefill:decode GPUs) HiCache 6:2 14.08 20.73 0.22 24.59 17.76 0.21 ref. SpliceServe 6:2 15.38 9.04 0.19 25.37 10.48 0.13 −0.002 SpliceServe 5:3 15.00 14.85 0.23 24.85 16.45 0.17 −0.004
+> MultiHop-RAG, colocated (two passes) HiCache 14.81 2.64 10.60
+> 25.10 1.70 9.29 ref.
+> SpliceServe 16.56 1.00 0.12 26.63 0.69 0.11 −0.007
+
+## 9 Related Work 
+
+Exact prefix caching and reordering. Tiered KV stor-age [7, 17] extends GPU prefix caches [15, 62] into host and cluster memory, as in Strata [52] and SGLang’s HiCache [51]. LMetric [61] balances uncached prefill against batch size across replicas, while CacheSched [12] schedules requests by predicted tier-dependent prefill cost. To raise prefix hits, RAGCache [14] reorders queued requests over a prefix tree, whereas ContextPilot [13] and CacheWeaver [39] reorder documents within prompts. SpliceServe takes exact prefix hits first and repairs recurring documents past the first mis-match without requiring reordering. 
+
+Prefill–decode scheduling and disaggregation. Iteration-level batching in Orca [60] shares GPU execution between arriving prompts and active decoders, including the thinking and answering phases that PASCAL [3] schedules separately. DistServe [63], Splitwise [32], and Mooncake [34] isolate prefill and decoding on separate GPUs. On colocated GPUs, Sarathi-Serve [2] interleaves token chunks with decoding, while Layered Prefill [16] groups MoE prefill by layer to limit expert-weight reloads. Rather than scheduling or isolating repeated prefill, SpliceServe slices selection and sparse re-computation by layer around decoding, avoiding repeated context scans on dense and MoE models (§5.1). 
+
+PIC repair and representation. Prompt Cache [8] reuses modular KV caches without repair. Block-Attention [25] and TurboRAG [24] fine-tune models for independent blocks, while CacheWeave [29] fine-tunes the backbone and trains a block selector. Training-free methods keep weights fixed: RedKnot [20] proposes head-aware recomputation along-side SegPagedAttention, whereas token selectors use bound-aries [11], KV deviation [58], or question attention [44, 46]; HYPIC [22] combines state composition with boundary re-pair for hybrid attention. AgentKVShift [30] propagates residual shifts from probe recomputations. KVCOMM [59] estimates corrections across communicating agents, while KVLite [37] recomputes critical heads in agent workflows. Compilation can drop a placeholder filler [11, 64] or retrieved neighbors [44], or keep multiple in-context versions [1]. Prior work stores unrotated keys before RoPE for reposition-ing [1, 6, 28, 45, 49, 56]. CacheGen [19] compresses streamed KV, while CatKV [53] compresses remote PIC stores for vLLM. AgentKVShift [30] evaluates reuse across bit widths, while KVBoost [43] proposes low-bit chunks. Prior work [50] linked longer reasoning to cache errors and ran a training-free rule synchronously on one SGLang GPU from host INT4 caches under concurrent load without prefix caching. Splice-Serve adopts that rule and INT4 chunk format as its swap-pable default (Table 4(a)), adding whole-document chunk sharing across exact and PIC paths in one node-wide arena (§4). 
+
+Concurrent PIC serving and control. Tessera [6] manages demand-driven RDMA caches, while Nebula [21] schedules disaggregated prefill workers using a cluster-wide cache map and completion-time model. On one node, LMCache runs CacheBlend on vLLM [17, 58], DARIC [47] combines GPU prefix hits with pinned host and disk chunks, and CacheS-lide [18] targets order-preserving agent shifts. MiniPIC [28] interleaves span prefills with vLLM decode steps, whereas KVShare [55] recomputes reused tokens during decoding, roughly doubling time per output token over full prefill. CacheSmith [26] batches repairs across requests and adapts recomputation to load for first-token SLOs. CacheWeave-Serve [29] targets TTFT and mean-TPOT goodput, though a low average can still mask isolated long pauses during reasoning. SpliceServe instead slices repairs by layer around live decoding, weighs saved prefill against repair and extra decoding at arrival, and sets the repair fraction from live load at repair start. 
+
+## 10 Conclusion 
+
+When retrieved documents recur under concurrent reason-ing, batching amortizes decoding and turns repeated non-prefix prefill into a primary throughput bottleneck. Splice-Serve converts position-independent caching into higher end-to-end throughput by sharing compact document caches across replicas, slicing repairs by layer around active de-coding, and adapting repair decisions to live load. Across our main H20 and H200 evaluations, SpliceServe delivers higher throughput than SGLang’s HiCache with short de-code pauses and answer quality comparable to full prefill. 
+
+> 12
+
+## References 
+
+[1] Shubham Agarwal, Sai Sundaresan, Subrata Mitra, Debabrata Mahapa-tra, Archit Gupta, Rounak Sharma, Nirmal Joshua Kapu, Tong Yu, and Shiv Saini. 2025. Cache-Craft: Managing Chunk-Caches for Efficient Retrieval-Augmented Generation. Proceedings of the ACM on Manage-ment of Data 3, 3, Article 136 (June 2025), 28 pages. arXiv:2502.15734 doi: 10.1145/3725273 
+
+[2] Amey Agrawal, Nitin Kedia, Ashish Panwar, Jayashree Mohan, Nipun Kwatra, Bhargav Gulavani, Alexey Tumanov, and Ramachandran Ram-jee. 2024. Taming Throughput-Latency Tradeoff in LLM Inference with Sarathi-Serve. In 18th USENIX Symposium on Operating Systems Design and Implementation (OSDI 2024) . USENIX Association, Santa Clara, CA, 117–134. arXiv:2403.02310 https://www.usenix.org/confe rence/osdi24/presentation/agrawal 
+
+[3] Eunyeong Cho, Jehyeon Bang, Ranggi Hwang, and Minsoo Rhu. 2026. PASCAL: A Phase-Aware Scheduling Algorithm for Serving Reasoning-based Large Language Models. In 2026 IEEE International Symposium on High Performance Computer Architecture (HPCA 2026) .IEEE, 1–16. arXiv:2602.11530 doi: 10.1109/HPCA68181.2026.11408493 
+
+[4] Pradeep Dasigi, Kyle Lo, Iz Beltagy, Arman Cohan, Noah A. Smith, and Matt Gardner. 2021. A Dataset of Information-Seeking Questions and Answers Anchored in Research Papers. In Proceedings of the 2021 Conference of the North American Chapter of the Association for Com-putational Linguistics: Human Language Technologies (NAACL-HLT 2021) . Association for Computational Linguistics, Online, 4599–4610. arXiv:2105.03011 doi: 10.18653/v1/2021.naacl-main.365 
+
+[5] Juechu Dong, Boyuan Feng, Driss Guessous, Yanbo Liang, and Horace He. 2025. FlexAttention: A Programming Model for Generating Fused Attention Variants. In Proceedings of Machine Learning and Systems (MLSys 2025) , Vol. 7. MLSys, 16 pages. arXiv:2412.05496 https://proc eedings.mlsys.org/paper_files/paper/2025/hash/61a9278dfef5f871b5 e472389f8d6fa1-Abstract-Conference.html 
+
+[6] Fei Fang, Chung-Hsiang Lo, Yi Liu, Yifan Hua, and Chen Qian. 2026. Tessera: Demand-Driven KV Cache Management for Retrieval-Augmented LLM Serving. arXiv:2609.32999 [7] Bin Gao, Zhuomin He, Puru Sharma, Qingxuan Kang, Djordje Jevdjic, Junbo Deng, Xingkun Yang, Zhou Yu, and Pengfei Zuo. 2024. Cost-Efficient Large Language Model Serving for Multi-turn Conversations with CachedAttention. In 2024 USENIX Annual Technical Conference (USENIX ATC 2024) . USENIX Association, Santa Clara, CA, 111–126. arXiv:2403.19708 https://www.usenix.org/conference/atc24/presenta tion/gao-bin-cost 
+
+[8] In Gim, Guojun Chen, Seung-seob Lee, Nikhil Sarda, Anurag Khan-delwal, and Lin Zhong. 2024. Prompt Cache: Modular Attention Reuse for Low-Latency Inference. In Proceedings of Machine Learning and Systems (MLSys 2024) , Vol. 6. MLSys, 325–338. arXiv:2311.04934 
+
+https://proceedings.mlsys.org/paper_files/paper/2024/hash/a66caa 1703fe34705a4368c3014c1966-Abstract-Conference.html 
+
+[9] Daya Guo et al. 2025. DeepSeek-R1 Incentivizes Reasoning in LLMs Through Reinforcement Learning. Nature 645, 8081 (2025), 633–638. arXiv:2501.12948 doi: 10.1038/s41586-025-09422-z 
+
+[10] Coleman Hooper, Sehoon Kim, Hiva Mohammadzadeh, Michael W. Mahoney, Yakun Sophia Shao, Kurt Keutzer, and Amir Gholami. 2024. KVQuant: Towards 10 Million Context Length LLM Inference with KV Cache Quantization. In Advances in Neural Information Process-ing Systems 37 (NeurIPS 2024) . Curran Associates, Inc., 1270–1303. arXiv:2401.18079 doi: 10.52202/079017-0040 
+
+[11] Junhao Hu, Wenrui Huang, Weidong Wang, Haoyi Wang, Tiancheng Hu, Qin Zhang, Hao Feng, Xusheng Chen, Yizhou Shan, and Tao Xie. 2025. EPIC: Efficient Position-Independent Caching for Serving Large Language Models. In Proceedings of the 42nd International Conference on Machine Learning (ICML 2025) (Proceedings of Machine Learning Research, Vol. 267) . PMLR, 24391–24402. arXiv:2410.15332 https: //proceedings.mlr.press/v267/hu25j.html 
+
+[12] Rilin Huang, Junyi Shu, Yaofeng Tu, and Xin Jin. 2026. CacheSched: Efficient LLM Request Scheduling for Hierarchical Prefix Caching. In Proceedings of the 2026 ACM SIGOPS Annual Technical Conference (SIGOPS ATC 2026) . ACM, New York, NY, USA, 16–31. doi: 10.1145/38 28523.3857048 
+
+[13] Yinsicheng Jiang, Yeqi Huang, Liang Cheng, Cheng Deng, Xuan Sun, and Luo Mai. 2026. ContextPilot: Fast Long-Context Inference via Context Reuse. In Proceedings of Machine Learning and Systems (MLSys 2026) , Vol. 8. MLSys, 1639–1655. arXiv:2511.03475 https://proceeding s.mlsys.org/paper_files/paper/2026/hash/b0131b6ee02a00b03fc332 0176fec8f5-Abstract-Conference.html 
+
+[14] Chao Jin, Zili Zhang, Xuanlin Jiang, Fangyue Liu, Shufan Liu, Xuanzhe Liu, and Xin Jin. 2026. RAGCache: Efficient Knowledge Caching for Retrieval-Augmented Generation. ACM Transactions on Computer Systems 44, 1, Article 2 (Feb. 2026), 27 pages. arXiv:2404.12457 doi: 10 .1145/3768628 
+
+[15] Woosuk Kwon, Zhuohan Li, Siyuan Zhuang, Ying Sheng, Lianmin Zheng, Cody Hao Yu, Joseph E. Gonzalez, Hao Zhang, and Ion Stoica. 2023. Efficient Memory Management for Large Language Model Serving with PagedAttention. In Proceedings of the 29th Symposium on Operating Systems Principles (SOSP 2023) . ACM, New York, NY, USA, 611–626. arXiv:2309.06180 doi: 10.1145/3600006.3613165 
+
+[16] Gunjun Lee, Jiwon Kim, Jaiyoung Park, Younjoo Lee, and Jung Ho Ahn. 2026. From Tokens to Layers: Redefining Stall-Free Scheduling for MoE Serving with Layered Prefill. In Proceedings of Machine Learning and Systems (MLSys 2026) , Vol. 8. MLSys, 398–421. arXiv:2510.08055 
+
+https://proceedings.mlsys.org/paper_files/paper/2026/hash/c0f460 c6d63599ea870ba9db63dc96a9-Abstract-Conference.html 
+
+[17] Yuhan Liu, Yihua Cheng, Jiayi Yao, Yuwei An, Xiaokun Chen, Shaot-ing Feng, Yuyang Huang, Samuel Shen, Rui Zhang, Kuntai Du, and Junchen Jiang. 2025. LMCache: An Efficient KV Cache Layer for Enterprise-Scale LLM Inference. arXiv:2510.09665 [18] Yang Liu, Yunfei Gu, Liqiang Zhang, Chentao Wu, Guangtao Xue, Jie Li, Minyi Guo, Junhao Hu, and Jie Meng. 2026. CacheSlide: Unlocking Cross Position-Aware KV Cache Reuse for Accelerating LLM Serving. In 24th USENIX Conference on File and Storage Technologies (FAST 2026) .USENIX Association, Santa Clara, CA, 83–99. doi: 10.69025/fast.2026.1 19199 
+
+[19] Yuhan Liu, Hanchen Li, Yihua Cheng, Siddhant Ray, Yuyang Huang, Qizheng Zhang, Kuntai Du, Jiayi Yao, Shan Lu, Ganesh Anantha-narayanan, Michael Maire, Henry Hoffmann, Ari Holtzman, and Junchen Jiang. 2024. CacheGen: KV Cache Compression and Stream-ing for Fast Large Language Model Serving. In Proceedings of the ACM SIGCOMM 2024 Conference . ACM, New York, NY, USA, 38–56. arXiv:2310.07240 doi: 10.1145/3651890.3672274 
+
+[20] Yang Liu, Zhaokai Luo, Huayi Jin, Ruozhou He, Chenchen Hong, Zhiyong Wang, Boyu Wang, Guanjie Chen, Yifei Liu, Tao Xie, and Junhao Hu. 2026. RedKnot: Efficient Long-Context LLM Serving with Head-Aware KV Reuse and SegPagedAttention. arXiv:2606.06256 [21] Yifei Liu, Junbin Pan, Junhao Hu, Yang Liu, Junyi Chen, Juntong Wu, Chen Chen, Haiyuan Zhao, Xiaoxu Chen, and Weihang Chen. 2026. Nebula: Distributed Position-Independent Caching for LLM Serving. arXiv:2611.09474 [22] Yifei Liu, Juntong Wu, Yang Liu, Junhao Hu, Minghao Li, Xiaoxu Chen, and Weihang Chen. 2026. HYPIC: Position-Independent Caching for Hybrid-Attention LLM Serving. In Proceedings of the 2026 ACM SIGOPS Annual Technical Conference (SIGOPS ATC 2026) . ACM, New York, NY, USA, 1990–2005. arXiv:2607.01299 doi: 10.1145/3828523.3857127 
+
+[23] Zirui Liu, Jiayi Yuan, Hongye Jin, Shaochen Zhong, Zhaozhuo Xu, Vladimir Braverman, Beidi Chen, and Xia Hu. 2024. KIVI: A Tuning-Free Asymmetric 2bit Quantization for KV Cache. In Proceedings of the 41st International Conference on Machine Learning (ICML 2024) (Proceedings of Machine Learning Research, Vol. 235) . PMLR, 32332– 32344. arXiv:2402.02750 https://proceedings.mlr.press/v235/liu24bz.h 
+
+> 13
+
+tml 
+
+[24] Songshuo Lu, Hua Wang, Yutian Rong, Zhi Chen, and Yaohua Tang. 2025. TurboRAG: Accelerating Retrieval-Augmented Generation with Precomputed KV Caches for Chunked Text. In Proceedings of the 2025 Conference on Empirical Methods in Natural Language Processing (EMNLP 2025) . Association for Computational Linguistics, Suzhou, China, 6588–6601. arXiv:2410.07590 doi: 10.18653/v1/2025.emnlp-main.334 
+
+[25] Dongyang Ma, Yan Wang, and Tian Lan. 2025. Block-Attention for Efficient Prefilling. In The Thirteenth International Conference on Learning Representations (ICLR 2025) . 63774–63788. arXiv:2409.15355 
+
+https://proceedings.iclr.cc/paper_files/paper/2025/hash/a030373175 60b8c5f2fb4b6466d4c439-Abstract-Conference.html 
+
+[26] Xinyue Ma, Damin Lee, Aashaka Shah, and Myeongjae Jeon. 2026. CacheSmith: Accurate RAG Serving under Latency SLOs with Adap-tive KV Reuse. arXiv:2610.18925 [27] NVIDIA Inc. 2026. AIPerf. GitHub source, version 0.14.0, commit 
+
+c13b282 . https://github.com/ai-dynamo/aiperf/commit/c13b282cec0 6a7118ccfd18279d925f54bc7bbc1 Accessed 2026-12-24. [28] Nathan Ordonez and Thomas Parnell. 2026. MiniPIC: Flexible Position-Independent Caching in <100LOC. In Advances in Neural Information Processing Systems (NeurIPS 2026) . arXiv:2606.13126 [29] Yueyang Pan, Qianchao Zhu, Yuliang Liu, Teng Ma, and Sanidhya Kashyap. 2026. CacheWeave: Learning to Recompute for Efficient Position-Independent KV Caching. arXiv:2611.01735 [30] Nilesh Prasad Pandey, Jason Kong, Lanxiang Hu, Quanling Zhao, Yujie Zhao, Onat Gungor, Hao Zhang, and Tajana Rosing. 2026. Agen-tKVShift: Efficient KV Cache Reuse for Agentic Memory Systems. In Advances in Neural Information Processing Systems (NeurIPS 2026) .arXiv:2607.21604 [31] Richard Yuanzhe Pang, Alicia Parrish, Nitish Joshi, Nikita Nangia, Jason Phang, Angelica Chen, Vishakh Padmakumar, Johnny Ma, Jana Thompson, He He, and Samuel R. Bowman. 2022. QuALITY: Ques-tion Answering with Long Input Texts, Yes!. In Proceedings of the 2022 Conference of the North American Chapter of the Association for Compu-tational Linguistics: Human Language Technologies (NAACL-HLT 2022) .Association for Computational Linguistics, Seattle, WA, 5336–5358. arXiv:2112.08608 doi: 10.18653/v1/2022.naacl-main.391 
+
+[32] Pratyush Patel, Esha Choukse, Chaojie Zhang, Aashaka Shah, Íñigo Goiri, Saeed Maleki, and Ricardo Bianchini. 2024. Splitwise: Efficient Generative LLM Inference Using Phase Splitting. In Proceedings of the 51st Annual International Symposium on Computer Architecture (ISCA 2024) . IEEE, 118–132. arXiv:2311.18677 doi: 10.1109/ISCA59077.2024.0 0019 
+
+[33] Bowen Peng, Jeffrey Quesnelle, Honglu Fan, and Enrico Shippole. 2024. YaRN: Efficient Context Window Extension of Large Language Models. In The Twelfth International Conference on Learning Representations (ICLR 2024) . 31932–31951. arXiv:2309.00071 https://proceedings.iclr.c c/paper_files/paper/2024/hash/874a4d89f2d04b4bcf9a2c19545cf040-Abstract-Conference.html 
+
+[34] Ruoyu Qin, Zheming Li, Weiran He, Jialei Cui, Heyi Tang, Feng Ren, Teng Ma, Shangming Cai, Yineng Zhang, Mingxing Zhang, Yongwei Wu, Weimin Zheng, and Xinran Xu. 2026. Mooncake: A KVCache-centric Disaggregated Architecture for LLM Serving. 
+
+ACM Transactions on Storage 22, 4 (2026), 1–38. arXiv:2407.00079 doi: 10.1145/3773772 Extended from USENIX FAST 2025. [35] SemiAnalysis. 2026. AgentX – InferenceXv3: Does the CUDA Moat Hold Up in Agentic Inferencing? SemiAnalysis InferenceX. https: //inferencex.semianalysis.com/blog/agentx-inferencexv3-does-cuda-moat Accessed 2026-12-24. [36] Jay Shah, Ganesh Bikshandi, Ying Zhang, Vijay Thakkar, Pradeep Ramani, and Tri Dao. 2024. FlashAttention-3: Fast and Accurate Attention with Asynchrony and Low-precision. In Advances in Neural Information Processing Systems 37 (NeurIPS 2024) . Curran Associates, Inc., 68658–68685. arXiv:2407.08608 doi: 10.52202/079017-2193 
+
+[37] Jiaqi Si and Dezun Dong. 2026. KVLite: Efficient LLM Agent Sched-uling via Head-Aware KV Sharing. In Proceedings of the 2026 ACM SIGOPS Annual Technical Conference (SIGOPS ATC 2026) . ACM, New York, NY, USA, 32–49. doi: 10.1145/3828523.3857081 
+
+[38] Jianlin Su, Murtadha Ahmed, Yu Lu, Shengfeng Pan, Wen Bo, and Yun-feng Liu. 2024. RoFormer: Enhanced Transformer with Rotary Position Embedding. Neurocomputing 568 (2024), 127063. arXiv:2104.09864 doi: 10.1016/j.neucom.2023.127063 
+
+[39] Kaizhen Tan, Rong Gu, and Mingyuan Li. 2026. CacheWeaver: Cache-Aware Evidence Ordering for Efficient Grounded RAG Inference. In 
+
+Proceedings of the 1st Workshop on Grounding Language Models: Learn-ing Faithfully and Efficiently (GroundLM 2026) . Association for Com-putational Linguistics, Budapest, Hungary, 161–170. arXiv:2606.19667 doi: 10.18653/2026.groundlm-1.13 
+
+[40] Yixuan Tang and Yi Yang. 2024. MultiHop-RAG: Benchmark-ing Retrieval-Augmented Generation for Multi-Hop Queries. In 
+
+First Conference on Language Modeling (COLM 2024) . 4169–4184. arXiv:2401.15391 doi: 10.52202/087200-0171 
+
+[41] Philippe Tillet, H. T. Kung, and David Cox. 2019. Triton: An Intermedi-ate Language and Compiler for Tiled Neural Network Computations. In Proceedings of the 3rd ACM SIGPLAN International Workshop on Machine Learning and Programming Languages (MAPL 2019) . ACM, New York, NY, USA, 10–19. doi: 10.1145/3315508.3329973 
+
+[42] Harsh Trivedi, Niranjan Balasubramanian, Tushar Khot, and Ashish Sabharwal. 2022. MuSiQue: Multihop Questions via Single-hop Ques-tion Composition. Transactions of the Association for Computational Linguistics 10 (2022), 539–554. arXiv:2108.00573 doi: 10.1162/tacl_a_0 0475 
+
+[43] Srihari Unnikrishnan. 2026. KVBoost: Chunk-Level Key-Value Cache Reuse with Deviation-Guided Recomputation for Efficient Large Lan-guage Model Inference. arXiv:2608.21362 [44] Jiahao Wang, Weiyu Xie, Mingxing Zhang, Boxin Zhang, Jianwei Dong, Yuening Zhu, Chen Lin, Jingqi Tang, Yaochen Han, Zhiyuan Ai, Xianglin Chen, Yongwei Wu, and Congfeng Jiang. 2026. From Prefix Cache to Fusion RAG Cache: Accelerating LLM Inference in Retrieval-Augmented Generation. Proceedings of the ACM on Management of Data 4, 1, Article 41 (Feb. 2026), 28 pages. arXiv:2601.12904 doi: 10.114 5/3786655 
+
+[45] Qian Wang, Zahra Yousefijamarani, Morgan Lindsay Heisler, Rongzhi Gu, Xiaolong Bai, Yizhou Shan, Wei Zhang, Lan Wang, Ying Xiong, Yong Zhang, and Zhenan Fan. 2025. MEPIC: Memory Efficient Position Independent Caching for LLM Serving. arXiv:2512.16822 [46] Shihao Wang, Jiahao Chen, Yanqi Pan, Hao Huang, Yichen Hao, Xi-angyu Zou, Wen Xia, Chongyang Qiu, Wentao Zhang, and Pengfei Wang. 2026. ProphetKV: User-Query-Driven Selective Recompu-tation for Efficient KV Cache Reuse in Retrieval-Augmented Gen-eration. In Proceedings of the 43rd International Conference on Ma-chine Learning (ICML 2026) (Proceedings of Machine Learning Re-search, Vol. 306) . PMLR, 125415–125434. arXiv:2602.02579 https: //proceedings.mlr.press/v306/wang26y.html 
+
+[47] Weikang Wang, Haiyang Liu, Xin Zhou, Jun Liu, and Weifeng Zhang. 2026. DARIC: A Position-Independent KV Cache Reuse System with Distribution-Aware Recomputation. Proceedings of the ACM on Man-agement of Data 4, 6, Article 389 (Dec. 2026), 26 pages. arXiv:2611.09109 doi: 10.1145/3857217 
+
+[48] Zhengchao Wang, Yitao Hu, Zhuxuan Chang, Jianing Ye, Guotao Yang, Tianhao Lai, Jiazheng Yu, Zhixin Zhao, Liang Zheng, Youpeng Deng, Sheng Chen, and Keqiu Li. 2026. RAGPulse: A Real-World RAG Workload Capturing Authentic Temporal Reuse Patterns for Efficient Serving. In Findings of the Association for Computational Linguistics: EMNLP 2026 . Association for Computational Linguistics, Budapest, Hungary, 7065–7076. doi: 10.18653/2026.findings-emnlp.335 Trace dataset at https://github.com/flashserve/RAGPulse , rev. 7da286be. 
+
+> 14
+
+[49] Haocheng Xia, Mihir Pamnani, Hanxi Fang, Supawit Chockchowwat, and Yongjoo Park. 2026. LazyAttention: Efficient Retrieval-Augmented Generation with Deferred Positional Encoding. In Proceedings of the 43rd International Conference on Machine Learning (ICML 2026) (Pro-ceedings of Machine Learning Research, Vol. 306) . PMLR, 138219–138238. arXiv:2606.04302 https://proceedings.mlr.press/v306/xia26f.html 
+
+[50] Shuxiao Xie, Shuyang Xie, Dezhi Ran, Wei Yang, and Tao Xie. 2026. Fast to Start, Slow to Finish: Revisiting Position-Independent Caching for Reasoning Models. arXiv:2611.41720 [51] Zhiqiang Xie. 2025. SGLang HiCache: Fast Hierarchical KV Caching with Your Favorite Storage Backends. LMSYS Org blog. https: //lmsys.org/blog/2025-09-10-sglang-hicache/ Accessed 2026-12-24. [52] Zhiqiang Xie, Ziyi Xu, Mark Zhao, Yuwei An, Vikram Sharma Mailthody, Scott Mahlke, Michael Garland, and Christos Kozyrakis. 2026. Strata: Hierarchical Context Caching for Long Context Language Model Serving. In 20th USENIX Symposium on Operating Systems De-sign and Implementation (OSDI 2026) . USENIX Association, Seattle, WA, 1–16. arXiv:2508.18572 https://www.usenix.org/conference/osdi 26/presentation/xie-zhiqiang 
+
+[53] Jie Xu, Renjie Liu, Yi Li, and Bo Tang. 2026. CatKV: Accelerating Position-Independent Caching with Context-Adaptive KV Cache Com-pression. Proceedings of the ACM on Management of Data 4, 4, Article 266 (Sept. 2026), 27 pages. doi: 10.1145/3837104 
+
+[54] An Yang et al. 2025. Qwen3 Technical Report. arXiv:2505.09388 [55] Huan Yang, Renji Zhang, Mingzhe Huang, Weijun Wang, Yin Tang, Yuanchun Li, Yunxin Liu, and Deyu Zhang. 2025. KVShare: An LLM Service System with Efficient and Effective Multi-Tenant KV Cache Reuse. arXiv:2503.16525 [56] Jingbo Yang, Bairu Hou, Wei Wei, Yujia Bao, and Shiyu Chang. 2025. KVLink: Accelerating Large Language Models via Efficient KV Cache Reuse. In Advances in Neural Information Processing Sys-tems 38 (NeurIPS 2025) . Curran Associates, Inc., 133797–133824. arXiv:2502.16002 doi: 10.52202/085713-4461 
+
+[57] Zhilin Yang, Peng Qi, Saizheng Zhang, Yoshua Bengio, William W. Cohen, Ruslan Salakhutdinov, and Christopher D. Manning. 2018. HotpotQA: A Dataset for Diverse, Explainable Multi-hop Question Answering. In Proceedings of the 2018 Conference on Empirical Methods in Natural Language Processing (EMNLP 2018) . Association for Compu-tational Linguistics, Brussels, Belgium, 2369–2380. arXiv:1809.09600 doi: 10.18653/v1/d18-1259 
+
+[58] Jiayi Yao, Hanchen Li, Yuhan Liu, Siddhant Ray, Yihua Cheng, Qizheng Zhang, Kuntai Du, Shan Lu, and Junchen Jiang. 2025. CacheBlend: Fast Large Language Model Serving for RAG with Cached Knowl-edge Fusion. In Proceedings of the Twentieth European Conference on Computer Systems (EuroSys 2025) . ACM, New York, NY, USA, 94–109. arXiv:2405.16444 doi: 10.1145/3689031.3696098 
+
+[59] Hancheng Ye, Zhengqi Gao, Mingyuan Ma, Qinsi Wang, Yuzhe Fu, Ming-Yu Chung, Yueqian Lin, Zhijian Liu, Jianyi Zhang, Danyang Zhuo, and Yiran Chen. 2025. KVCOMM: Online Cross-context KV-cache Communication for Efficient LLM-based Multi-agent Systems. In Advances in Neural Information Processing Systems 38 (NeurIPS 2025) .Curran Associates, Inc., 17882–17928. arXiv:2510.12872 doi: 10.52202 /085713-0605 
+
+[60] Gyeong-In Yu, Joo Seong Jeong, Geon-Woo Kim, Soojeong Kim, and Byung-Gon Chun. 2022. Orca: A Distributed Serving System for Transformer-Based Generative Models. In 16th USENIX Symposium on Operating Systems Design and Implementation (OSDI 2022) . USENIX Association, Carlsbad, CA, 521–538. https://www.usenix.org/confere nce/osdi22/presentation/yu 
+
+[61] Dingyan Zhang, Jinbo Han, Kaixi Zhang, Xingda Wei, Sijie Shen, Chenguang Fang, Wenyuan Yu, Jingren Zhou, and Rong Chen. 2026. Simple Is Better: Multiplication May Be All You Need for LLM Request Scheduling. In 20th USENIX Symposium on Operating Systems Design and Implementation (OSDI 2026) . USENIX Association, Seattle, WA, 55–73. arXiv:2603.15202 https://www.usenix.org/conference/osdi26 /presentation/zhang-dingyan 
+
+[62] Lianmin Zheng, Liangsheng Yin, Zhiqiang Xie, Chuyue Sun, Jeff Huang, Cody Hao Yu, Shiyi Cao, Christos Kozyrakis, Ion Stoica, Joseph E. Gonzalez, Clark Barrett, and Ying Sheng. 2024. SGLang: Effi-cient Execution of Structured Language Model Programs. In Advances in Neural Information Processing Systems 37 (NeurIPS 2024) . Curran Associates, Inc., 62557–62583. arXiv:2312.07104 doi: 10.52202/079017-2000 
+
+[63] Yinmin Zhong, Shengyu Liu, Junda Chen, Jianbo Hu, Yibo Zhu, Xu-anzhe Liu, Xin Jin, and Hao Zhang. 2024. DistServe: Disaggregating Prefill and Decoding for Goodput-optimized Large Language Model Serving. In 18th USENIX Symposium on Operating Systems Design and Implementation (OSDI 2024) . USENIX Association, Santa Clara, CA, 193–210. arXiv:2401.09670 https://www.usenix.org/conference/osdi 24/presentation/zhong-yinmin 
+
+[64] Yi Zhong, Jinlong Pang, Cheng-Wei Ching, Chaeeun Kim, Rui Zhang, Chen Qian, and Liting Hu. 2026. Construct Before You Repair: Sur-rogate Contexts for Non-Prefix KV Cache Reuse. Accepted at The Fifteenth International Conference on Learning Representations (ICLR 2027). arXiv:2612.32638

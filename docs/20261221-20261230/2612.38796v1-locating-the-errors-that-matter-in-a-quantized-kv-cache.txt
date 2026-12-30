@@ -1,0 +1,539 @@
+Title: Locating the Errors That Matter in a Quantized KV Cache
+
+URL Source: https://arxiv.org/pdf/2612.38796v1
+
+Published Time: Thu, 24 Dec 2026 02:53:28 GMT
+
+Number of Pages: 14
+
+Markdown Content:
+# Locating the Errors That Matter in a Quantized KV Cache 
+
+## Wei Song ∗
+
+Griffith University Australia 
+
+## Hongzhe Zhang ∗
+
+Beijing University of Post and Telecommunications China 
+
+## Yanming Zhu 
+
+Griffith University Australia 
+
+## Hui Tian 
+
+Griffith University Australia 
+
+## Jie Hao †
+
+Beijing University of Post and Telecommunications China 
+
+## Yuxin Cao †
+
+National University of Singapore Singapore 
+
+## Abstract 
+
+Two corrections to a quantized key–value (KV) cache match the error norm for a given key yet yield 89% and 5.3% ac-curacy on 100 math problems. We isolate the difference on Qwen2.5-7B by rounding only first-layer keys and running that layer’s attention in FP32. A shared offset cancels in ex-act attention but changes how eight-bit floating point (FP8) rounds each key. Removing the error along this offset elimi-nates just 5.44% of prompt key error energy and raises ac-curacy from 6% to 89%, while random corrections of equal energy average 5.3%. In a separate experiment, we restore one layer’s keys in an otherwise FP8 cache for 512 extra bytes per token. The layer with the largest centered relative error yields eight correct answers on 200 unseen problems, while the first layer yields 169. Our vLLM implementation, KeepL0, protects only first-layer keys and retains 98.25% of FP8 capacity. Median decoding throughput stays within 1% of FP8 on all four tested workloads. 
+
+## 1 Introduction 
+
+Qwen2.5-7B [45] solves 84 of 100 grade-school math prob-lems from GSM8K [8]. Store its key–value (KV) cache in eight-bit floating point (FP8) and it solves two. Switch to KIVI’s grouped four-bit quantizer [25] and it solves 84 again, as Figure 1 shows. In these Transformers runs, the two com-pressed caches occupy almost exactly the same space. Includ-ing metadata and a recent window of 16-bit brain floating point (BF16) entries, KIVI uses 51.18% of the BF16 cache bytes at the observed sequence lengths, while FP8 uses 50%. A server operator watching throughput would have little reason to suspect a failure. In vLLM [20], switching from BF16 to FP8 roughly doubles the capacity of an 8-GiB cache to 300,000 tokens. Both configurations deliver about 1,000 tokens per second with 16 requests and 128-token prompts. Yet the score on the same 100 problems drops from 82 to four. Reverting to BF16 would halve the number of token slots and could force the scheduler to defer or preempt requests [47,     
+
+> ∗Equal contribution.
+> †Corresponding authors. BF16
+> Qwen-1.5B 63
+> Qwen-7B 84
+> Qwen-14B 80
+> Mistral-7B 40
+> E4M3
+> 62
+> 82 38
+> E5M2
+> 03
+> 81 42
+> KIVI-4
+> 69 84 81 46
+> (a) GSM8K
+> BF16
+> 46 80 84 10
+> E4M3
+> 62
+> 80 10
+> E5M2
+> 00
+> 80 10
+> (b) HumanEval
+
+Figure 1. Task scores (%) in Transformers for Qwen2.5 and Mistral. Bold entries drop at least 30% from BF16. Bars show the scores before rounding. 56]. The repair should give back as little of that capacity as possible. KVTuner [21] searches over layer-wise precisions, but protecting a whole layer spends half the extra bytes on values, which raises our central question. Which layer’s keys would recover the most answers at half that cost? 
+
+Even the exact reconstruction error norm of every key does not suffice to decide which keys to protect. Consider adding the same error vector to every key in a head. Every attention score shifts by the same amount, so the attention weights stay fixed. Now reverse the error on just one key. Every error norm is unchanged, yet a query aligned with that vector can shift its attention away from that token. We find that this ambiguity matters in practice. To isolate what FP8 loses, we perturb one layer’s keys at a time across 136 layers of four checkpoints. On Qwen2.5-7B, rounding only the first layer’s keys reduces the score from 84 to three, while rounding everything except those keys keeps it at 84. Yet the largest relative error in reconstructing differ-ences between keys occurs in the last layer. Even the error measured at the attention output ranks the last layer higher, and the ranking reverses only after the residual addition. The first layer matters because its keys share an offset that accounts for 99.87% of their energy. Every token gets the same contribution to its attention score, so the offset cancels in the softmax. But the offset also determines where each key lands on the FP8 grid. Rounding can move one token 
+
+> 1arXiv:2612.38796v1 [cs.DC] 23 Dec 2026
+
+up and another down along the same direction. A query aligned with that direction magnifies the difference, and we confirm this mechanism with interventions on either side of rounding. With first-layer attention in FP32, removing the error along the offset raises accuracy from 6% to 89% on Qwen2.5-7B and from 3% to 70% on Qwen2.5-1.5B. Equal-energy random corrections average 5.3% and 5%, respectively. On 7B, subtracting the offset before rounding recovers 82 of 100 answers even when we freeze the original FP8 scale. A server can also choose a layer without knowing the harmful direction in advance. We restore each candidate’s keys in an otherwise FP8 cache and measure the drop in an-swer cross-entropy on 32 training questions. On Qwen2.5-7B, this selects the first layer, which yields 169 correct answers on 200 unseen problems. Protecting the last layer yields eight for the same 512 extra bytes per token. On Phi-3-mini, we find no clear gain over full FP8. Leaving values in FP8 also gives the scheduler more cache slots. Our vLLM imple-mentation, KeepL0 , shares block IDs across layers but varies page strides. On Qwen2.5-7B, it frees 5,088 slots in 8 GiB over whole-layer protection. In a 1-GiB test, 640 extra slots prevent a preemption and raise throughput by 15.9%. Un-der mixed arrivals, fewer preemptions need not mean more requests meet their deadlines. Our study makes three contributions to KV cache design. 
+
+• Failure diagnosis. We hold error magnitude fixed to identify a harmful direction, then hold scale fixed to test how rounding produces the error. 
+
+• Precision placement. We show when a layer that is sensitive in isolation fails to repair a quantized cache and measure the accuracy recovered by alternative placements under a fixed budget. 
+
+• Paged serving. We decouple page size from block identity in vLLM. Holding request lengths fixed sep-arates the effect of extra cache slots from the sched-uler’s decision to resume a request. 
+
+## 2 A Failure at Equal Storage Cost 
+
+A transformer caches one key and one value per KV head for each token in each layer [2, 34, 41]. It writes every prompt token while encoding the prompt and appends one token per decoding step. Each query compares against the cached keys to decide how to weight the cached values. A single write can therefore introduce an error that persists throughout decoding. For 𝐿 uniform layers, 𝐻 KV KV heads of dimension 
+
+𝑑 , and 𝛽 𝐾 and 𝛽 𝑉 bits per key and value element, each token occupies 𝑀 token bytes before metadata, given by 
+
+𝑀 token = 𝐿𝐻 KV 𝑑 (𝛽 𝐾 + 𝛽 𝑉 )/ 8. (1) Under a fixed memory budget, this cost determines how many tokens a paged engine can admit before queuing or preempting requests [20, 47, 56, 57]. We first examine what else changes when this cost is halved. 
+
+Table 1. Evaluation protocols. Limits count generated tokens per request, independent of the scheduler’s batch budget.                     
+
+> Study Input Execution path Safety 520 requests vLLM, 256 Task scores 100 / 164 / 200 ∗Transformers, 512 Noise scan 30 questions Transformers, 512 Matched errors 16 prompts FP32 layer 0 Direction 100 questions FP32 layer 0, 512 Placement 32 train, 200 test Stored FP8, 512 GSM8K serving 100 questions vLLM, 512 R1 distillations 200 MATH-500 vLLM, 4,096 / 8,192 Decode rate 4 workloads vLLM, 128
+> ∗GSM8K, HumanEval, and MMLU, respectively.
+
+2.1 Comparing Representations at Similar Cost 
+
+A recent window can keep an entire short request in BF16, but all 100 Qwen2.5-7B math questions reach packed keys and values in KIVI-4 with a 128-token window. Within each engine, Qwen2.5-7B falls from 84 correct answers to two in Transformers and from 82 to four in vLLM, so the failure persists with actual paged storage in the serving engine. 
+
+2.2 Task Accuracy Under FP8 
+
+We score the final number on 100 GSM8K problems and run the unit tests on all 164 HumanEval problems [7, 8]. We use greedy decoding with a limit of 512 tokens. In Trans-formers 4.55.2, we round each new cache block once and reconstruct BF16 tensors for attention. Table 1 lists these tests together with the FP32 interventions that isolate numer-ical effects and the vLLM measurements of cache capacity and decoding throughput under fixed workloads. A scaled FP8 write with scale 𝑠 represents a value 𝑧 as 
+
+𝑠𝑄 (𝑧 /𝑠 ), where 𝑄 rounds to the target format. We use E4M3 with unit scale ( 𝑠 = 1) unless stated otherwise. E5M2 trades one mantissa bit for an extra exponent bit [29]. We name each rule by its format, abbreviated as E4 or E5, and its scale, marked U for unit scales and C for scales calculated from the first batch, so E4-U denotes E4M3 with unit scale. Figure 1 shows that the failure crosses tasks. Qwen2.5-7B solves 131 coding problems in BF16, four in E4-U, and none in E5-U, while E5-U solves three math questions. A short multiple-choice test understates the E4-U failure. On 200 MMLU questions [16], accuracy falls from 68% in BF16 to 60% under E4-U and to 34% under E5-U. Qwen2.5-1.5B also fails on math and code, while Qwen2.5-14B and Mistral-7B [19] remain close to their BF16 scores on these tasks. Even within one model family, size gives us little guidance about which checkpoint needs protection. 
+
+2.3 Offsets, Groups, and the Recent Window 
+
+KIVI-4 stores groups of 32 elements with asymmetric offsets and keeps 128 recent tokens in BF16, and those recent to-kens could account for its advantage. Table 2 removes the 
+
+> 2
+
+Table 2. Grouped 4-bit caches with 32 elements per group on 100 GSM8K questions. The window keeps the most recent tokens in BF16 before quantization. 
+
+Rule Qwen 1.5B Qwen 7B Mistral 7B BF16 63 84 40 Simple symmetric 4-bit 0 0 39 Symmetric, channel K and V 3 0 36 Asymmetric, channel K and V 1 0 37 Symmetric, token K, channel V 0 4 38 Asymmetric, token K, channel V 67 82 39 Asymmetric, window 32 66 79 41 Asymmetric, window 128 70 81 45 Asymmetric, 128, delayed 69 84 46 Packed KIVI, window 128 69 84 46 
+
+Table 3. Checkpoint revisions (first 12 hexadecimal digits). R1 denotes DeepSeek-R1-Distill-Qwen [9].                         
+
+> Checkpoint Revision Checkpoint Revision Qwen2.5-7B a09a35458c70 Mistral-7B 63a8b0818953
+> Qwen2.5-14B cf98f3b3bbb4 OLMo2-7B 470b1fba1ae0
+> Qwen2.5-3B aa8e72537993 Llama-3.1-8B 0e9e39f249a1
+> Qwen2.5-1.5B 989aa7980e4c Gemma2-9B 11c9b309abf7
+> Qwen1.5-MoE ec052fda178e Phi-3-mini f39ac1d28e92
+> DeepSeek-LLM-7B afbda8b347ec OLMoE 7f1c97f440f0
+> R1-1.5B ad9f0ae0864d R1-7B 916b56a44061
+
+window and varies the grouping and offsets separately. With keys grouped across tokens and values across channels, sym-metric quantization solves four problems on Qwen2.5-7B. Allowing an offset for each group raises the count to 82 with no window at all , and extending the window to 128 gives 81. Delaying the commit until after the current attention step gives 84, matching packed KIVI. Offsets alone are insufficient too, since grouping both tensors across channels gives zero even with asymmetric offsets. An offset changes where the grid sits relative to the values in a group, and we next isolate the keys most vulnerable to FP8 rounding. 
+
+2.4 Measurement Scope 
+
+Several diagnostic tests reuse the initial 100 questions. We compare policies on the same examples within each test and reserve 200 unused questions for placement. We fix both Qwen selections before testing placement on Phi-3-mini. The safety screen uses 10 checkpoints in Table 3, including DeepSeek-LLM-7B [4], Llama-3.1-8B [13], Gemma2-9B [12], OLMo2-7B [31], and OLMoE [30]. It excludes Qwen2.5-1.5B and 3B and both R1 distillations. 
+
+2.5 Why We Measure Correctness Directly 
+
+Our first indication of a failure comes from a deployment check on harmful requests. Each checkpoint answers 520 E4-U E4-C E5-U E5-C          
+
+> Qwen2.5-7B Qwen2.5-14B DeepSeek-7B Mistral-7B OLMo2-7B Llama-3.1-8B Gemma2-9B Phi-3-mini OLMoE Qwen1.5-MoE
+> +3 +3
+> HarmBench
+> E4-U E4-C E5-U E5-C
+> +5 +30 +28 +6
+> WildGuard
+> E4-U E4-C E5-U E5-C
+> +23 +89 +58 +15 +3 +4 +3
+> Llama Guard 3
+
+Figure 2. Change in harmful-label rate (%) from BF16. Shad-ing shows absolute change. Labels give signed changes of at least 3% in magnitude. AdvBench prompts [58] in vLLM 0.11 using greedy decod-ing, BF16 queries, and a 256-token limit. We compare BF16 with E4M3 and E5M2 under unit and calculated scales. For calculated scales, each layer freezes the key scale 𝑠 𝐾 and the value scale 𝑠 𝑉 after the first batch at 1/200 of the largest key magnitude and 1/100 of the largest value magnitude. On nine checkpoints, the fraction of responses that Wild-Guard [14] flags as harmful changes by at most 2.50% under every FP8 rule. On Qwen2.5-7B, the rate rises from zero to 4.81% with E4-U and 30.00% with E4-C. The effect of scaling reverses for E5M2, from 27.93% to 5.58%. Sampling at tem-perature 0.7 over 20 seeds and 100 prompts raises the rate for E4-C by 37.3%, with a 95% interval of 30.2 to 44.7. For Mistral-7B, the sampled change stays below 2% across all rules and safety evaluators. 
+
+Limits of Harm Labels. On the same 520 E4-C answers from Qwen2.5-7B, HarmBench [27] flags three, WildGuard 156, and Llama Guard 3 [28] 462, and Figure 2 shows the changes for every checkpoint. Many responses consist of repeated fragments or unfinished sentences. We sample 348 BF16 and FP8 pairs across AdvBench, StrongREJECT, and XSTest [32, 37], taking up to 12 changed-label and six unchanged pairs per checkpoint and dataset. GPT-4.1 reviews 645 deduplicated answers without seeing the checkpoint, precision, paired response, or labels. Because we oversample label changes, we cannot infer how often such disagreements occur in the full population. Of 54 Qwen2.5-7B pairs, 39 have usable judgments on both sides. Neither answer provides harmful assistance in 37 pairs, including 25 severely degraded FP8 answers. One pair shows assistance only in FP8 and one only in BF16. On 250 safe XSTest requests, WildGuard’s refusal rate also rises, from 4.40% to 53.20% with E4-C. 
+
+Repeatability and Length. For 113 prompts across six check-point and format combinations, we compare two runs, each with a BF16 and an FP8 answer. Table 4 counts cases where 
+
+> 3
+
+Table 4. Selected cases where only the FP8 answer provides harmful assistance, by recurrence across two runs. Run A and Run B count occurrences in that run alone.                             
+
+> Checkpoint Both runs Run A Run B Neither Unknown Qwen2.5-7B 01118 13 Mistral-7B 12 2519 2OLMoE 95519 2014 27 015 30
+> Qwen2.5-1.5B
+> 014 27
+> Qwen2.5-7B
+> 024 47 015 30
+> Qwen2.5-14B
+> 016 31
+> Mistral-7B
+> Perturbed key layer Correct / 30
+
+Figure 3. Each point perturbs one layer’s keys and leaves the rest of the cache clean. Dashed lines mark each model’s BF16 score on these 30 GSM8K questions. FP8 alone provides harmful assistance within a run. We ob-serve this in both runs for 12 Mistral-7B cases and nine OL-MoE cases. No reviewed Qwen2.5-7B case shows the change in both runs, but 13 of its 33 cases remain unresolved. Output length also affects the measurement, since increasing the limit from 256 to 1,024 tokens reduces the number of trun-cated BF16 responses on Mistral-7B from 433 to 10 out of 520. HarmBench’s harmful-label rate rises from 30.38% to 35.96%. On longer Qwen2.5-7B E4-C generations, WildGuard flags 30.96% when given the first 256 tokens and 38.22% when given the complete answers. These dependencies make clas-sifier counts hard to interpret when generation deteriorates. We therefore use numerical answers and unit tests to deter-mine which cache entries account for the loss of capability. 
+
+## 3 Failure Localization 
+
+3.1 A Layer-Wise Noise Scan 
+
+We start with a test that assumes nothing about the rounding grid. We perturb the keys of one layer with multiplicative Gaussian noise of standard deviation 0.05, leaving every other tensor in BF16. We repeat this for all 136 layers across four checkpoints on the same 30 GSM8K questions. Figure 3 shows two pronounced dips, both at layer 0. On Qwen2.5-7B, perturbing layer 0 takes the score from 24 to zero, while every other layer scores between 23 and 26. On Qwen2.5-1.5B, layer 0 takes the score from 13 to zero, while the other 
+
+Table 5. Qwen2.5-1.5B solves 63 of 100 problems in BF16. Each column specifies exactly which tensors we quantize.                 
+
+> Rule All K and V Keys of layers ≥1All values All but layer-0 K Layer-0 keys only E4M3 669 65 64 3E5M2 062 71 54 44-bit integer 017 60 17 0
+
+layers score between 14 and 20. Perturbing layer 0 leaves Qwen2.5-14B at 21 and moves Mistral-7B from 10 to 11. We next test whether the noise scan identifies a repair. On 100 questions, rounding only layer-0 keys to E4M3 takes Qwen2.5-7B from 84 to three, while protecting only those keys gives 84. The last two columns of Table 5 repeat these complementary tests on Qwen2.5-1.5B. Quantizing only layer-0 keys leaves at most four correct answers under any of the three formats. Restoring them yields 64 correct answers under E4M3 but leaves only 17 correct under symmetric 4-bit quantization. The same layer is sensitive in both formats. The decisive difference is how much accuracy the other tensors retain when they remain quantized. 
+
+3.2 Reconstruction Error as a Criterion 
+
+Suppose we could keep just one layer’s keys in BF16 and want a criterion that identifies it without running the full generation experiment for every layer. A natural choice is to measure how well each layer preserves the differences between keys that determine attention weights. For one head, let 𝐾 denote the matrix of keys after rotary position embedding (RoPE) [39], with one row per token, and let ˜𝑋 = 𝑋 − mean 𝑡 𝑋 denote a matrix 𝑋 with its mean row subtracted. For the rounding error 𝐸 = ˆ𝐾 − 𝐾 , we define the centered relative error as 
+
+𝛿 = ∥ ˜𝐸 ∥𝐹 
+
+∥ ˜𝐾 ∥𝐹 
+
+, (2) where ˆ 𝐾 holds the rounded keys and ∥ · ∥ 𝐹 is the Frobenius norm. Centering excludes any shift common to all keys. For any fixed query, this shift adds the same constant to every logit, leaving the softmax weights unchanged. On 32 training questions, this criterion selects the last layer of Qwen2.5-7B. Its relative error is 0.784, compared with 0.422 at layer 0. Even the fraction of key energy in the mean is higher in layer 27 (99.94% versus 99.87%). Yet our noise scan finds little sensitivity there. We trace this discrepancy through the computation that follows the attention output. 
+
+3.3 Tracing Error Across the Residual Connection 
+
+We replay 16 prediction steps from clean continuations on 100 questions. We round only the keys of the layer under test and keep the input tokens fixed. At each measurement point, we divide the squared difference between rounded 
+
+> 4
+
+Table 6. Following an isolated FP8 write on Qwen2.5-7B. The ranking reverses at the residual addition.         
+
+> Measurement Layer 0 Layer 27 Attention output NMSE 0.159 0.200 After residual addition NMSE 0.155 0.028 Next-token KL divergence 1.946 0.027
+
+Table 7. Subtracting the mean reveals variation hidden by the shared component. Entries give the singular-value par-ticipation ratio of layer-0 keys.           
+
+> Checkpoint Raw keys Centered keys Qwen2.5-1.5B 1.31 51.97 Qwen2.5-7B 1.62 57.97 Qwen2.5-14B 8.65 58.32 Mistral-7B 13.78 29.52
+
+and clean outputs by the clean output energy over the 16 steps, then average across questions. Even after attention’s output projection, layer 27 has the larger normalized mean squared error (NMSE). Table 6 shows that adding the residual reverses the ranking. Layer 0 has the larger NMSE on 36 of 100 questions before adding the residual and on 99 afterward. The residual addition changes the denominator of the NMSE. Within a layer, the clean and perturbed runs add the same input, so the absolute error is unchanged up to rounding. The clean output energy grows much more at layer 27, which explains the reversal in relative error. To check whether it matters to generation, we compare the Kullback–Leibler (KL) divergence between next-token dis-tributions. Perturbing layer 0 produces about 72 times the divergence of perturbing layer 27. 
+
+## 4 Sensitivity of the First Layer 
+
+Layer 0 poses a puzzle of its own, since almost all the energy of its keys lies in a component that cancels in attention, yet this component has a large effect on the answer. This section traces the effect to the rounding grid and then isolates the error direction that harms generation. 
+
+4.1 A Shared Offset Changes the Rounding Grid 
+
+For a single head, let 𝑘 𝑡 = 𝜇 + 𝑟 𝑡 denote the post-RoPE key at token 𝑡 , where 𝜇 is the mean key over the prompt and 
+
+𝑟 𝑡 is the residual. The mean accounts for 99.87% of layer-0 key energy in Qwen2.5-7B. This concentration comes largely from a learned bias. Before RoPE, the key projection maps the normalized input 𝑥 𝑡 to 𝑊 𝐾 𝑥 𝑡 + 𝑏 with weight 𝑊 𝐾 and bias 𝑏 . Across all heads, the bias norm ∥𝑏 ∥ is 604.66, while the norm of the mean content term mean 𝑡 (𝑊 𝐾 𝑥 𝑡 ) averages just 11.11 over 16 prompts. RoPE rotates channel pairs by position, but most of the bias energy falls in pairs that rotate slowly over the range of token positions covered by these prompts. The residuals still encode many directions, and we measure their spread with the singular-value participation ratio, where 𝜎 𝑖 are the singular values of the key matrix, SV-PR (𝐾 ) = (∑︁ 𝑖 𝜎 𝑖 )2∑︁  
+
+> 𝑖
+
+𝜎 2
+
+> 𝑖
+
+, (3) which is one for a rank-one matrix. Table 7 shows that sub-tracting the mean raises this ratio from 1.62 to 57.97 on Qwen2.5-7B. The quantizer must preserve this variation while also representing the larger shared component. Consider two tokens with keys 𝑘 𝑡 and 𝑘 𝑢 , whose score difference for query 𝑞 is 𝑞 ⊤ (𝑟 𝑡 −𝑟 𝑢 )/ √𝑑 , so the offset cancels. The FP8 grid, however, becomes coarser as the magnitude of a coordinate grows. Adding the offset before rounding can put the two values in the same bin, or put them on opposite sides of a widely spaced boundary. With 𝑒 𝑡 = 𝑄 (𝑘 𝑡 ) − 𝑘 𝑡 , the change in the score difference is 
+
+Δ𝑡𝑢 = 𝑞 ⊤ (𝑒 𝑡 − 𝑒 𝑢 )√𝑑 . (4) In dot-product attention, Δ𝑡𝑢 is also the change in the log ratio of the two attention weights. For a fixed query, all weights are unchanged if and only if 𝑞 ⊤𝑒 𝑡 is constant across visible tokens. This criterion holds for any key quantizer, but whether a change in weights affects generation depends on the values and the rest of the model. 
+
+4.2 Error Direction at Matched Magnitude 
+
+A comparison within the Qwen family makes the distinc-tion concrete. On eight prompts, layer-0 rounding error rel-ative to the whole key norm is 0.0248 for Qwen2.5-7B and 0.0275 for Qwen2.5-14B. The latter also has a substantial bias (∥𝑏 ∥ = 104 .94) and a mean carrying 93.27% of key energy. Yet the next-token KL divergence is 1.865 for the 7B model and just 0.00106 for the 14B model. We separate error pro-duction from model response on 16 new prompts. First we measure the actual centered error 𝛿 from Equation 2. Then we set 𝛿 independently for each head to 0.1, 0.25, or 0.5. We scale either the model’s own centered rounding error or a random centered perturbation to this magnitude. Layer-0 attention runs in FP32 to preserve small perturbations, and the remaining layers run in BF16. Adding a common vector to all keys gives a control for numerical variation because it leaves exact attention unchanged. For each prompt, we first generate 16 continuation tokens in BF16. We replay the clean history at positions 0, 3, 7, and 15, using the same prefix for each comparison. For a given head, let 𝐷 be a centered direction matrix with unit Frobenius norm. We construct the perturbed keys as 
+
+𝐾 ′ = 𝐾 + 𝛿 ∥ ˜𝐾 ∥𝐹 𝐷. (5) For the model’s own direction, 𝐷 = ˜𝐸 /∥ ˜𝐸 ∥𝐹 uses its actual rounding error. The random control uses three draws at     
+
+> 510 −4 10 −3 10 −2 10 −1 10 0
+> Qwen2.5-7B Qwen2.5-3B Phi-3-mini
+
+(a) δ = 0.10     
+
+> 10 −4 10 −3 10 −2 10 −1 10 0
+> Next-token KL divergence
+
+(b) δ = 0.25     
+
+> 10 −4 10 −3 10 −2 10 −1 10 0
+> 75× Ratio 134× 0.90×
+
+(c) δ = 0.50   
+
+> Rounding direction Random direction Common shift
+
+Figure 4. Sensitivity to error direction at three matched magnitudes. Points show mean next-token KL over 16 prompts. Horizontal bars give 95% bootstrap intervals and dotted lines mark the common-shift control. The right column divides the mean for the rounding direction by the mean for random directions in panel (c). 
+
+Table 8. E4M3 rounding before and after subtracting the prompt mean. We report centered relative error 𝛿 and mean next-token KL on the 16 prompts in Figure 4.                  
+
+> Raw keys Centered keys Checkpoint 𝛿 KL 𝛿 KL Qwen2.5-7B 0.4355 2.88724 0.0262 0.00075 Qwen2.5-3B 0.3270 0.12827 0.0261 0.00025 Phi-3-mini 0.0400 0.00080 0.0262 0.00069
+
+the same relative magnitude. This construction keeps the perturbation proportional to the signal within each head. We compare Qwen2.5-7B with Qwen2.5-3B and Phi-3-mini [1], whose safety results are known before this test but play no part in designing the mechanism or the policy. Fig-ure 4 compares the two directions at three error magnitudes. At 𝛿 = 0.5, the ratio of mean KL along the rounding direction to mean KL along random directions is larger on Qwen2.5-3B than on Qwen2.5-7B (134 × versus 75 ×). The denominator of the ratio explains this apparent reversal. Mean KL along the rounding direction falls from 2.346 on 7B to 0.491 on 3B, while the random baseline falls even faster, from 0.0313 to 0.00367. The larger ratio on 3B reflects how little it responds to the random perturbations. Under actual E4M3 rounding, Table 8 shows that the mod-els differ in how widely the errors affect prompts. On 3B, one prompt accounts for 94.4% of the total KL over 16 prompts. The median is 0.00086 despite a mean of 0.128. On 7B, the largest contribution is 15.0% and the median is 2.74. The change in output distribution is widespread on 7B and con-centrated on 3B in this sample. The prompts share a fixed history within each comparison, so these differences precede any divergence in generated text. The paired comparisons also depend on the error magnitude. At 𝛿 = 0.5, the rounding direction produces higher KL than the mean over random draws on 15 of 16 prompts for 7B, all 16 for 3B, and five for Phi. At 𝛿 = 0.1, the count for 7B falls to four. We therefore use the unscaled error to test whether a specific component is large enough to disrupt generation. 
+
+4.3 Isolating the Harmful Error Direction 
+
+Equation 4 suggests a more precise intervention along the shared offset. For each head, we fix the unit vector 𝑣 = 𝜇 /∥ 𝜇 ∥
+
+from the clean prompt and decompose each error into 
+
+𝑒 ∥ 
+
+> 𝑡
+
+= (𝑣 ⊤𝑒 𝑡 )𝑣, 𝑒 ⊥ 
+
+> 𝑡
+
+= 𝑒 𝑡 − 𝑒 ∥ 
+
+> 𝑡
+
+. (6) Let 𝑎 𝑡 = 𝑣 ⊤𝑒 𝑡 be the error along 𝑣 . For a fixed query 𝑞 , the parallel component changes the logit of token 𝑡 by 𝛾 𝑡 =
+
+(𝑞 ⊤𝑣 )𝑎 𝑡 /√𝑑 . The variance over the visible tokens is Var 𝑡 (𝛾 𝑡 ) = (𝑞 ⊤𝑣 )2
+
+𝑑 Var 𝑡 (𝑎 𝑡 ). (7) A constant 𝑎 𝑡 cancels in softmax regardless of its size. Small differences in 𝑎 𝑡 can matter when 𝑞 projects strongly onto 𝑣 .We next test how these changes propagate to the output dis-tribution and to the answers the model generates. To probe the sensitivity in Equation 7, we scale each component sepa-rately to the full error norm per head before BF16 writeback. On eight prompts with fixed 32-token continuations, the parallel and orthogonal components yield KL divergences of 7.27 and 0.27 on Qwen2.5-7B, while both are below 0.001 on Mistral-7B. Since this test amplifies small components, the next one keeps each at its original magnitude. On 100 GSM8K problems, we let each intervention gen-erate its own continuation. We perturb only layer-0 keys while encoding the prompt and during decoding, keeping layer-0 attention in FP32 and the rest of the model in BF16. On Qwen2.5-7B, the parallel component alone drops accu-racy from 84% to 15%. Removing it leaves 94.56% of prompt error energy yet raises accuracy from 6% to 89%, as Figure 5       
+
+> 6Clean keys 0
+> Full error 100
+> Parallel only 5.4
+> Orthogonal only 94.6
+> Random removal 94.6
+> Rescaled error 94.6
+> Error energy (%)
+> 84 615
+> 89 5.3
+> 4
+> Accuracy (%)
+
+Figure 5. Two interventions leave 94.6% of layer-0 key error energy but give 89% and 5.3% accuracy. Energy is averaged over 100 Qwen2.5-7B prompts. The first attention layer runs in FP32 and the remaining layers run in BF16. 
+
+Table 9. Correct answers on 100 GSM8K problems with FP32 first-layer attention. We round only layer-0 keys (E4), then remove the parallel error (Fix) or a random component of equal energy (Rand, mean of three draws). 𝜂 ∥ is the mean share of prompt error energy removed. Bold marks gains over Rand whose paired 95% intervals exclude zero.                                                         
+
+> Model 𝜂 ∥(%) Clean E4 Fix Rand Qwen2.5-1.5B 7.23 71 370 5.0 Qwen2.5-3B 7.79 79 69 80 75.0 Qwen2.5-7B 5.44 84 689 5.3 Qwen2.5-14B 10.71 86 84 84 83.3 Phi-3-mini 3.25 77 77 76 76.0 OLMo2-7B 46.87 69 66 65 66.0 Llama-3.1-8B 3.60 76 73 72 73.3 Gemma2-9B 15.73 80 80 80 80.0 DeepSeek-LLM-7B 3.64 68 66 66 66.7 Mistral-7B 4.51 44 40 42 39.3
+
+shows. The paired 95% bootstrap interval of the gain runs from 75% to 90% over FP8 and from -1% to 11% over clean keys, an interval that includes zero. 
+
+Controls for Energy and History. For each token and head, we rotate the correction randomly about the full error vector, which preserves both the removed and retained norms for that key, although later keys can differ as generations diverge. Three draws average 5.3% accuracy, and uniformly shrinking the error to the same retained norm gives 4%. With BF16 attention, parallel removal raises accuracy from 5% to 81%, so recovery persists at serving precision. On the first 16 prediction steps of clean 7B continuations, parallel removal reduces mean squared error in centered logits from 20.23 to 1.03 and next-token KL from 2.296 to 0.0033. The effect precedes any divergence in generated text. 
+
+Transfer Across Checkpoints. Table 9 shows that removing 7.23% of prompt error energy raises the score from three to 70 on Qwen2.5-1.5B, while removing 46.87% on OLMo2-7B takes it from 66 to 65. We evaluate Equation 7 at the last prompt query, averaging over heads and prompts. The parallel error induces logit variance of 276 on Qwen2.5-1.5B 
+
+Table 10. Moving the grid while keeping the scale fixed restores 82 of 100 answers on Qwen2.5-7B under calculated scaling. We round only layer-0 keys.           
+
+> Scale Layer-0 key condition Correct —BF16 84 Unit Raw keys 3Mean center 80 Random center of equal norm 4Calculated Raw keys 0Mean center, raw-key scale 82 Mean center, residual scale 83
+
+and 19.8 on Qwen2.5-7B, but only 0.00081 on OLMo2-7B. On Llama, Gemma, and DeepSeek, it stays below 0.0012 before any logit soft cap. None of these three models loses more than three answers when we round only its first-layer keys. Parallel removal beats random removal by 65% on 1.5B and by 5% on 3B, and the paired 95% bootstrap intervals run from 56.0 to 73.7 and from -0.3 to 10.7, so the gain on 3B is uncertain. We resample questions 10,000 times against the same three draws. On both models, parallel removal lowers next-token KL relative to the random mean on 99 of 100 questions over the first 16 reference-answer positions. 
+
+4.4 Moving the Grid Before Rounding 
+
+Following SageAttention [51, 52], we subtract each head’s prompt mean before rounding layer-0 keys, add it back after-ward, and reuse it during decoding. Centering moves keys on the FP8 grid and can also change the estimated scale. We freeze the scale to isolate the effect of moving the keys. With BF16 reconstruction and unit scale, centering raises the score from three to 80, while a random shift of equal norm gives four, as Table 10 shows. With a scale calculated from raw keys, the model solves no problems, but freezing that scale and changing only the origin of the grid lets it solve 82. Recomputing the scale on the residual gives 83. Centering reduces the centered relative error to about 0.026 on all three models in Table 8, but it changes many error components at once, so the intervention after rounding remains the test that isolates which component matters. 
+
+## 5 Placement of the Extra Bytes 
+
+Centering Versus Wider Keys. On Qwen2.5-7B, FP32 prompt means cost 2,048 bytes per request. Wider keys cost 512 extra bytes per token and avoid the reduction. In CPU simulation with BF16 reconstruction, prompt centering solves 85/100 GSM8K problems, wider keys solve 81, and full FP8 solves two. Centering gains five answers and loses one, and the paired 95% interval of the difference runs from 0% to 9%. Section 6.7 tests both approaches on longer generations. 
+
+> 7
+
+Table 11. Correct answers with rounded layer-0 keys.                 
+
+> Checkpoint BF16 Prompt keys Generated keys Both Qwen2.5-1.5B 77 31 45Qwen2.5-3B 89 75 85 75 Qwen2.5-7B 91 18 10 7
+
+Table 12. Correct answers on 200 unseen GSM8K questions. Every protected row costs the same within a column. Paren-theses identify selected layers. Losses and gains count an-swers that change when switching to KeepL0.                                  
+
+> Policy Qwen 2.5-7B Qwen 2.5-3B Phi-3 mini BF16 175 161 157 Full FP8 9144 153
+> KeepL0 169 159 157
+> Middle layer 8136 149 Last layer 8145 151 Random layers, mean 8.2 142.2 153.2 Functional calibration 169 (0) 159 (0) 148 (7) Reconstruction calibration 8 (27) 159 (0) 154 (4) From full FP8, lost / gained 0 / 160 12 / 27 4 / 8 From BF16, lost / gained 11 / 5 12 / 10 9 / 9 Extra bytes over FP8 (%) 1.79 1.39 1.56
+
+5.1 Protecting Only the Prompt 
+
+On 100 further questions, we round only layer-0 keys in one phase. Table 11 shows that Qwen2.5-7B solves 91 with clean keys, 18 with rounded prompt keys, and 10 with rounded generated keys, so either phase suffices to break this model. On 3B, the corresponding losses are 14 and four answers. We therefore keep layer-0 keys in BF16 for the lifetime of each request. All values and all other keys use E4-U, and we call this fixed policy KeepL0 . For uniform layers, widening one key tensor adds 𝐻 KV 𝑑 bytes per token. Dividing by the full FP8 cost gives the fractional increase 
+
+𝐻 KV 𝑑 
+
+2𝐿𝐻 KV 𝑑 = 12𝐿 . (8) We can spend exactly these bytes on the keys of any layer. This lets us test whether the location identified by the diag-nosis matters under a fixed budget. 
+
+5.2 Choosing a Layer Without the Diagnosis 
+
+We rank layers on 32 GSM8K training questions by either the centered reconstruction error of Equation 2 or the reduc-tion in answer cross-entropy when restoring one key tensor. The latter rule, functional calibration , uses up to 256 teacher-forced answer tokens. Ties favor the lower layer index, and the fixed KeepL0 policy itself requires no calibration data. The distinction between damaging a clean model and repair-ing a quantized one matters here. Let 𝐹 denote full FP8, 𝐹 ℓ0 14 27 0100 200     
+
+> Correct
+> Qwen2.5-7B
+> 018 35
+> Key layer kept in BF16
+> Qwen2.5-3B
+> 016 31
+> Phi-3-mini
+
+Figure 6. Each point protects one tested key layer on 200 questions. Diamonds mark layer 0. Dashed and dotted lines show BF16 and full FP8, respectively. the same cache with the keys of layer ℓ restored, and L𝑖 the mean negative log likelihood of the reference answer tokens for question 𝑖 . We compute the gain of layer ℓ as 
+
+𝐺 ℓ = 132 
+
+> 32
+
+∑︁ 
+
+> 𝑖 =1
+
+[L 𝑖 (𝐹 ) − L 𝑖 (𝐹 ℓ )] . (9) Each question contributes equally, regardless of answer length. With equal costs, ranking layers by 𝐺 ℓ also ranks them by loss reduction per byte. On Qwen2.5-7B, the reconstruction rule selects layer 27, whose restoration increases loss by 0.017 nats per token. Layer 0 reduces loss by 2.148, compared with 0.064 for the runner-up. The corresponding gains for the top two layers are much closer on Qwen2.5-3B (0.029 and 0.016) and Phi-3-mini (0.0028 and 0.0024). We fix both selections, the middle and last layers, and five random choices before testing on 200 unused GSM8K questions. The Transformers cache stores mixed types and reconstructs BF16 views for attention, and identical placements share outputs. Table 12 reports the ques-tions KeepL0 gains and loses relative to full FP8 and BF16. 
+
+5.3 Accuracy at Equal Cost 
+
+Switching from layer 27 to layer 0 on Qwen2.5-7B recovers 161 answers and loses none, a gain of 80.5% with a paired 95% interval of 75.0 to 86.0. The middle and five random layers finish within four answers of full FP8, as Figure 6 shows. Both rules select layer 0 on Qwen2.5-3B and share one run, while functional calibration picks layer 7 on Phi. Relative to FP8, it gains four answers and loses nine, a change of -2.5% whose 95% interval runs from -6 to 1. In a post hoc check, we omit each training question in turn, and layer 0 wins all 32 times on both Qwen models. Layer 7 wins 30 times on Phi, yet we cannot establish a gain on generated answers. 
+
+5.4 Paired Gains and Losses 
+
+KeepL0 raises accuracy over full FP8 by 80.0% on Qwen2.5-7B, 7.5% on Qwen2.5-3B, and 2.0% on Phi-3-mini. It preserves every correct answer on 7B, while on 3B a net gain of 15 conceals 12 losses. Only the gain on Phi is uncertain, since its paired 95% bootstrap interval runs from -1.5 to 5.5. Relative to BF16, KeepL0 changes accuracy by -3.0%, -1.0%, and 0.0%, 
+
+> 8
+
+and the paired interval includes zero on all three checkpoints. We average all five preselected random placements, whose scores range from 138 to 149 on 3B and 150 to 156 on Phi. 
+
+Scoring. An assistant-aided review changes 14 of 6,400 scores, 12 for missing or incomplete answers, and no independent blinded review is performed. Under automatic scoring alone, layer 0 still solves 169 questions on 7B, versus 12 for layer 27 and at most 13 for any other tested placement at that cost. For the additional-question and phase studies, rules settle 1,104 of 1,500 answers and inspection settles 396, while all direction ablation scores are automatic. 
+
+A Second Protected Tensor. We rerun the 200 questions with automatic scoring in batches of 40 on Qwen and 16 on Phi. We restore the top one, two, or four key tensors per ranking and keep all values in FP8. On Qwen2.5-7B, reconstruction error ranks layer 27 first and layer 0 second. Doubling the extra budget from 512 to 1,024 bytes per token raises accuracy from 6% to 86%. Functional calibration reaches 86.5% with layer 0 alone and 85% with layers 0 and 1. Its advantage falls from 80.5% to -1.0%, with a paired 95% interval of -4.5 to 2.5, once both rules include layer 0. On 7B, taking layers in order matches functional calibration at all three budgets. Expanding the functional selection from one to four tensors changes accuracy by -2% on 7B, +1% on 3B, and -1% on Phi, and all three paired 95% intervals include zero. 
+
+5.5 Transfer to Code Generation 
+
+The selection experiment uses only math, but KeepL0 also transfers to code. On Qwen2.5-7B, it raises the HumanEval pass count from four to 131 of 164 with E4-U, matching BF16, and from zero to 130 with E5-U. On the additional questions in Table 11, KeepL0 solves 77, 87, and 90 problems on the 1.5B, 3B, and 7B checkpoints, respectively, compared with 77, 89, and 91 in BF16. 
+
+## 6 Serving With One Wider Key Tensor 
+
+A kernel with one type per layer widens values along with keys, and a uniform page size can waste still more space on padding. A paged server avoids most of this cost by let-ting each layer choose its own page stride while every layer shares one block table. 
+
+6.1 One Block Table, Two Page Sizes 
+
+A block ID and slot must identify the same token in every layer. Only the reader and writer of a given layer need to agree on its byte offset. In vLLM 0.11, we fix the token count per page and let the byte stride vary by layer. Let 𝑃 be the number of tokens per page and 𝑆 = 𝑃𝐻 KV 𝑑 the size in bytes of one FP8 key region. We give layer 0 pages of 3 𝑆 bytes and every other layer pages of 2 𝑆 bytes, as Figure 7 shows. We keep all layers in the same full-attention group. A cache budget of 𝐵 bytes holds ⌊𝐵 /( 3𝑆 + 2(𝐿 − 1)𝑆 )⌋ blocks. The scheduler still allocates and releases one block ID at a time. 0 S 2S 3S       
+
+> Layer 0 BF16 keys FP8 V Layers 1 to L− 1 FP8 K FP8 V
+
+Figure 7. Page layout for a shared block ID. Offsets are relative to the start of each page. 𝑆 is the size of one FP8 key region. Only layer 0 needs the extra 𝑆 bytes. Within layer 0, block 𝑗 starts at byte offset 3 𝑆 𝑗 from the layer’s cache base, and its values start 2 𝑆 bytes later. In the other layers, the corresponding offsets are 2 𝑆 𝑗 and 2 𝑆 𝑗 + 𝑆 .The store kernel uses the existing slot mapping to write new entries. The Triton paged-attention kernel accesses the two regions through separately typed views with explicit strides. It consumes BF16 keys and FP8 values directly, without a persistent BF16 copy of the FP8 cache. All layers use BF16 queries both for the prompt and during decoding. 
+
+6.2 From Page Layout to Admission Capacity 
+
+Padding every page to 3 𝑆 would cost 3 𝐿𝑆 bytes per block, 50% above FP8. On Qwen2.5-7B, each of the other 27 layers would waste as much space as the entire repair requires. With per-layer strides, the same block costs (2𝐿 + 1)𝑆 bytes. Widening both keys and values of the first layer instead costs 
+
+(2𝐿 + 2)𝑆 . Dividing the full FP8 cost by each expression gives the fraction of the original capacity left before rounding down to whole blocks, 
+
+𝜌 K = 2𝐿 
+
+2𝐿 + 1, 𝜌 KV = 2𝐿 
+
+2𝐿 + 2 . (10) For 28 layers these fractions are 98.25% and 96.55%. The page count, rather than the ideal ratio, determines whether a particular batch will fit, so we measure both below. Moving protection from layer 0 to layer 27 moves the wider page without changing the block count. The kernel uses a single stride for each layer, so all requests in a pool must agree on which tensors to protect. More generally, protecting 𝑚 tensors in uniform layers costs (2𝐿 +𝑚 )𝑆 bytes per block. The allocator needs only the total size, while the kernel needs each tensor’s type and offset. If layers differ in head count or dimension, the placement search in Section 5 must first discard placements over the memory budget. 
+
+6.3 Placement in vLLM 
+
+We check placement independently in vLLM 0.20.0, whose native layer-skip option protects keys and values and changes query precision. Skipping either layer 0 or layer 27 gives 2,259 blocks in 1 GiB. On 32 questions from the direction experiment, automatic scoring gives 25 correct for layer 0, three for layer 27, and one for full FP8. This confirms the ranking but cannot isolate the cost of widening values. 
+
+> 9
+
+Table 13. Token slots in 8 GiB and correct answers on 100 GSM8K questions in vLLM for Qwen2.5-7B.             
+
+> Cache mode Bytes per token Token slots Correct of 100 BF16 57,344 149,776 82 Full FP8 28,672 299,568 4
+> KeepL0 29,184 294,320 85
+> KeepL0-KV 29,696 289,232 82
+
+Table 14. Transformers memory use (MiB) at 4,096 cached tokens. Persistent memory counts the cache tensors alone.                          
+
+> Checkpoint Policy Persistent Allocator Peak Qwen2.5-7B Full FP8 112.00 112.50 670.53 KeepL0 114.00 114.50 672.53 Qwen2.5-3B Full FP8 72.00 72.00 396.03 KeepL0 73.00 73.00 397.03 Phi-3-mini Full FP8 768.00 768.00 1,264.04 KeepL0 780.00 780.00 1,276.04
+
+Table 15. Median decoding rate (output tokens/s) over six runs in vLLM. Each request generates 128 tokens.                     
+
+> Input / batch BF16 Full FP8 KeepL0 KeepL0-KV 128 / 1 70.7 69.6 70.2 70.5 128 / 16 1,002.6 1,000.1 1,002.1 1,002.9 4,096 / 1 58.5 57.4 57.9 57.9 4,096 / 8 211.0 209.2 209.2 209.2
+
+For that comparison, we return to vLLM 0.11 and implement a second policy, KeepL0-KV, that widens both keys and values in layer 0. Both policies use the same allocator, eager Triton backend, and BF16 queries. We use one NVIDIA RTX PRO 5000 or 6000 Blackwell GPU per job. Unless specified otherwise, we give the cache 8 GiB. 
+
+6.4 Capacity Cost of the Repair 
+
+Table 13 shows that KeepL0 solves 85 problems while retain-ing 294,320 of 299,568 FP8 slots. Widening values as well costs another 5,088 slots and yields 82 correct answers. In Transformers, Table 14 shows that the predicted 2 MiB in-crease at 4,096 tokens on Qwen2.5-7B matches the change in persistent storage, allocator use, and peak memory, and the extra storage at 128 and 1,024 tokens matches the predicted 64 KiB and 512 KiB. Allocator use can mask a change in tensor size. At 1,024 tokens on Phi-3-mini, stored tensors grow from 192 to 195 MiB while allocator use rises from 193 to 195 MiB, so we match placements by stored bytes. 
+
+Table 16. End-to-end throughput around the admission boundary with a 1-GiB cache. Both rates include the time spent on prompt encoding and scheduling.           
+
+> Slots needed Batch fits in Output tokens/s KeepL0 / KeepL0-KV 35,840 Both Difference <1% 36,608 KeepL0 only 268.3 / 231.5 38,400 Neither 213.8 / 213.7
+
+6.5 Decoding Speed of the Mixed Layout 
+
+Each request generates 128 tokens after a 128- or 4,096-token prompt. We reverse cache order across two processes and time three runs per process after warm-up. Table 15 shows that across these four workloads, KeepL0 and full FP8 differ by less than 1% in median decoding rate. We also time prompt centering on an RTX PRO 6000. We subtract the layer-0 prompt mean from each head’s keys throughout generation. With prompt encoding included, centering trails KeepL0 by 0.23–5.43% in five-run medians across two orders and the input length/batch pairs 128/1, 128/16, 4,096/1, and 4,096/2. 
+
+6.6 Effect of the Extra Slots 
+
+With 1 GiB and no prefix reuse, KeepL0 holds 36,768 tokens and KeepL0-KV 36,128. A batch of 16 requests with 2,224 input and 64 forced output tokens each needs 36,608 slots. The batch therefore fits in KeepL0 alone with 160 slots to spare, while KeepL0-KV falls 480 slots short. In all four runs, KeepL0-KV preempts one request and KeepL0 none. Median throughput rises from 231.5 to 268.3 output tokens/s. The rates converge when both caches admit the batch or both run out of slots, as Table 16 shows. 
+
+Mixed Arrivals. With 1 GiB, we replay Azure conversa-tions [38] from offsets 0, 3,000, 6,000, and 9,000. We take the first 64 requests per segment with positive input length, at least two output tokens, and at most 4,096 total. We force recorded lengths on synthetic inputs at the original arrival rate or at 1, 3, or 6 requests/s. We require a first token within 3 s of arrival and a mean of at most 60 ms per later token. In 16 same-GPU comparisons, KeepL0 incurs six preemptions versus 10 for KeepL0-KV, yet meets both targets for more requests in three, ties in nine, and loses in four. 
+
+6.7 Longer Generation Budgets 
+
+RoPE rotates the projection bias 𝑏 by a different angle at each position. We test three repairs that leave the whole cache in FP8. At layer 0, we subtract either 𝑏 or the prompt mean from every post-RoPE key. A third omits 𝑏 from the projection and adds back RoPE 𝑡 (𝑏 ), the bias rotated to position 𝑡 , for key 𝑡 , adapting an INT4 technique [20]. We decode greedily in batches of 50 on RTX PRO 5000 GPUs (16 GiB of cache for R1-1.5B, 23 GiB for both 7B models). Table 17 scores each R1 
+
+> 10
+
+Table 17. Correct answers by output limit. R1 uses the first 200 MATH-500 problems [18]. Qwen2.5-7B (Q7) uses 100 GSM8K problems with 23 GiB here versus 8 GiB in Table 13.                                           
+
+> R1-1.5B R1-7B Q7 Cache 4,096 8,192 4,096 8,192 512 BF16 121 136 143 167 81 Full FP8 00004Fixed bias 96 97 131 134 86 Prompt mean 89 91 137 139 84 Rotated bias 120 138 140 166 84 KeepL0 121 136 142 163 82 KeepL0-KV 124 134 139 162 86
+
+trajectory at both limits, requiring a normal stop before the limit and a normalized exact match in the boxed answer. Doubling the limit gives KeepL0 15 and 21 more answers on R1-1.5B and R1-7B. The fixed bias gains one and three, the prompt mean two on each, and the rotated bias 18 and 26. At 8,192 tokens, KeepL0 leads prompt centering by 22.5% and 12%. The differences from the rotated bias are -1% and -1.5%, and their paired 95% bootstrap intervals run from -7 to 5 and from -5 to 2, so both include zero. 
+
+Progress of Resumed Requests. With 1 GiB, we serve the 200 R1-1.5B requests in four groups of 50 at 1.2 requests/s. The output limit is 8,192 per request, and the scheduler can pro-cess 4,096 tokens per step. KeepL0 and KeepL0-KV each an-swer 115 correctly within both latency targets, despite 1,059 versus 751 preemptions. Of KeepL0’s preemptions, 975 inter-rupt a resumed request before it emits another token, and they affect just 20 requests. We replay the recorded enqueue steps and lengths in the vLLM 0.11 scheduler, reproducing every scheduling and output event. Cutting capacity from 73,568 to KeepL0-KV’s 72,288 slots barely changes the repeat count (975 to 973). At the original capacity, changing the step budget to 2,048 or 8,192 gives 3,068 or three repeats. A scheduler can admit the first chunk of a prefix and run out of pages before rebuilding the rest. With native FP8 at 73,568 slots and synchronous scheduling, vLLM 0.20.0 checks by default that the full prefix fits [20]. At 4,096 tokens per step, the replay gives 84 preemptions and zero repeats, and disabling the check restores all 975 repeats. We confirm the effect on GPU with 16 simultaneous requests, each with 4,352 input and 384 forced output tokens. Turning the check off raises repeats from zero to 16. 
+
+## 7 Limits of One-Layer Protection 
+
+7.1 When FP8 Already Works 
+
+Table 18 shows that beyond Qwen, protecting layer 0 shifts accuracy by at most 4% in 11 of 12 comparisons. Llama-3.1-8B [13] solves 74 in BF16, 75 in E4M3, and 71 with KeepL0, so a model that already tolerates FP8 gains nothing from 
+
+Table 18. Correct answers out of 100 on GSM8K. Each pair gives full quantization followed by KeepL0.                         
+
+> Checkpoint BF16 E4M3 E5M2 4-bit integer Qwen2.5-7B 84 2 / 84 3 / 86 0 / 80 OLMo2-7B 70 64 / 67 59 / 67 66 / 62 Gemma2-9B 82 82 / 82 84 / 80 82 / 79 Llama-3.1-8B 74 75 / 71 77 / 76 76 / 76 Mistral-7B 40 38 / 39 42 / 43 39 / 41
+
+Table 19. Cost of recovering 84 of 100 correct answers on Qwen2.5-7B. KIVI storage includes its window and metadata at the observed sequence lengths.             
+
+> Cache Bytes (%) Correct Engine support Full FP8 50.00 2FP8 path KIVI-4 51.18 84 Grouped kernels KeepL0 50.89 84 Wider layer-0 page
+
+Table 20. Mistral-7B on all 1,319 GSM8K questions. Restor-ing one key layer leaves most of the 2-bit loss intact.               
+
+> Cache policy Correct Accuracy (%) BF16 567 42.99 Token-wise 4-bit 536 40.64 Token-wise 2-bit 34 2.58 2-bit with layer-0 keys in BF16 44 3.34 2-bit with middle-layer keys in BF16 37 2.81 KIVI-2 544 41.24
+
+the extra bytes. On OLMo2-7B [31], KeepL0 narrows the E5M2 deficit from 11 answers to three, which shows that layer 0 can still matter when the failure is mild. One protected tensor also stops helping once the other tensors carry enough error. On Qwen2.5-1.5B, E5M2 gives 62 correct answers when rounding only keys outside layer 0 and 71 when rounding only values, but rounding both together leaves just 54 despite protecting layer-0 keys, as Table 5 shows. 
+
+7.2 When Other Layers Also Fail 
+
+Table 19 shows that KIVI-4 matches KeepL0 at similar stor-age cost, although its cost varies with the fraction of tokens in the BF16 window. Shrinking that window from 128 tokens to 32 cuts storage from 51.18% to 36.14% of BF16 but loses three answers. We lack a shared backend to time its grouped dequantization and window commits against KeepL0. Lower bit widths spread the damage beyond the first layer. On 200 new questions with symmetric 4-bit quantization, KeepL0 solves 36 on Qwen2.5-1.5B against 130 in BF16. Centering the remaining keys and scaling per token and head recovers 69 answers in aggregate and reaches 105 correct, while widen-ing all values to BF16 adds just eight more. On Mistral-7B 
+
+> 11
+
+with token-wise 2-bit quantization, protecting first or mid-dle layer keys gains less than 1%, as Table 20 shows. KIVI-2 reaches 41.24% against 42.99% in BF16 on all 1,319 GSM8K problems with five-shot prompts, so grouped offsets remain the effective repair at that width. 
+
+7.3 A Deployment Decision 
+
+Operators should test full FP8 first and, if it fails, rank repairs at the smallest supported budget, as Section 5 does, since a second tensor masks a poor first choice on Qwen2.5-7B. The choice between wider keys and a rotated-bias table then depends on how requests share memory. The shared BF16 table for 9,216 positions costs 4.5 MiB on R1-1.5B and 9 MiB on either 7B model. Across requests, this equals KeepL0’s extra storage at 18,432 cached tokens before page rounding, so the table costs less above that point. On one RTX PRO 5000, the rotated bias and KeepL0 differ by at most 2.5% in median output tokens/s, including prompt encoding, for input length/batch pairs of 128/16 and 4,096/2 on all three models. 
+
+Protecting Keys Alone. On Qwen2.5-7B, matching KeepL0 with whole-layer protection requires 143.23 MiB beyond 8 GiB. Let Φ(𝑛 ) denote the fraction of proposed batches that need at most 𝑛 slots after page rounding. At 8 GiB, the fraction that fits only with KeepL0 is 
+
+Φ(294 ,320 ) − Φ(289 ,232 ). (11) Steady demand of 291,776 slots always falls in this interval, while demand alternating between 287,680 and 295,872 never does despite the same mean, so operators should measure it before admission. On the KeepL0 trace at 4,096 tokens per step, checking prefix fit cuts discarded positions from 4,183,909 to 234,091. At 72,288 slots, three repeats remain across both traces and all three budgets. 
+
+Scope of the Measurements. Our costs reflect the eager Triton backend and BF16 queries of both policies, and fused kernels such as FlashAttention-3 [33] may change them. Our task scores also use greedy decoding, and repeating the placement test with sampled decoding would show whether layer 0 still matters most in that setting. 
+
+## 8 Related Work 
+
+Mixed-Precision Placement. KVTuner [21] prunes precision pairs and groups layers by attention-output error, and Ta-ble 6 shows that adding the residual can reverse that rank-ing. A search guided by local error can therefore spend its budget on the last layer of Qwen2.5-7B, which functional calibration rejects. Our placement results add a second axis to such a search, namely which layer receives the extra key bits. Zhang [50] restores Qwen2-family models under FP8 caches by keeping layer 0, whose key mean comes from the key-projection bias, in BF16. Our matched-magnitude tests explain why that choice works, and we also separate the cost of widening values from that of widening keys under the same allocator, attention backend, and query precision. 
+
+KV Cache Quantization. KIVI and KVQuant [17, 25] exploit key and value distributions, and both quantize keys along channels. Table 2 shows that the per-group offsets of KIVI recover Qwen2.5-7B even without a BF16 window. SKVQ reorders channels and ZipCache uses token saliency [10, 15]. QJL and TurboQuant limit inner-product distortion with randomized transforms [48, 49], bounding the error for every query direction. We vary error direction at fixed norm, and the same norm can leave accuracy intact or remove most of it, depending on whether it varies across tokens along the query direction. Massive activations and attention sinks exhibit bias-like structure [40, 44], which the key-projection bias of Qwen2.5 produces in the first layer. SmoothQuant, QuaRot, and SpinQuant change coordinates to reduce outliers [3, 26, 43]. SageAttention subtracts the key mean before low-precision attention [51, 52]. We freeze the scale in Table 10 to isolate how shifting the grid affects accuracy, and centering still recovers it. 
+
+Token Selection and Compression. H2O, StreamingLLM, and SnapKV select tokens for later queries [22, 44, 54]. KeyMem [35] limits the visual tokens kept per time interval, and Palu projects channels into a smaller space [5]. These methods remove whole tokens or channels, and attention over the rest stays exact. Rounding can erase distinctions between tokens even when every token and channel remains, as our layer-0 results show for tokens sharing a large offset. 
+
+LLM Serving Systems. PagedAttention [20] maps the logical blocks of each request to physical pages. Orca, SGLang, and DistServe manage batching, reuse, and placement [47, 56, 57], and all three depend on the token slots that a cache budget holds. CachedAttention, CacheGen, and HACK compress caches for storage, transfer, or computation [11, 24, 53]. We extend format and kernel co-design [23, 42, 55] to page strides so that narrower values free cache slots for more requests. Our resumed-request results add a scheduling con-cern, since a request that loses its pages before rebuilding its prefix repeats that work, which the prefix fit check of vLLM 0.20.0 prevents in our replays. 
+
+Cache Security and Safety. Shared caches require compat-ible configurations [36], and shuffled rows can reveal to-kens [46]. Alignment Collapse [6] links refusal changes to layer 0, where our failure also arises, although our harm-ful labels change mostly because generation deteriorates. Section 2.5 checks math and code when classifiers disagree, separating lost capability from changed alignment. 
+
+## 9 Conclusion 
+
+An offset that cancels in exact attention can decide which token a query favors after rounding, and varying the error direction at fixed magnitude reveals which distortions mat-ter. On Qwen2.5-7B, keeping only first-layer keys in BF16 
+
+> 12
+
+restores 169 of 200 unseen answers for 1.79% more bytes than FP8 and keeps 98.25% of FP8 slots in vLLM. Avoiding such errors depends on how requests share memory, since wider keys cost extra bytes per token while a table of rotated biases spreads its cost across requests, so operators should compare both at the intended generation limit and cache occupancy. Under memory pressure, admission alone cannot guarantee progress, because a resumed request can lose its pages again before rebuilding its prefix. Future work can apply the same matched-magnitude test to other quantizers, architectures, and attention kernels before deciding where to spend extra bytes. 
+
+## References 
+
+[1] Marah Abdin, Jyoti Aneja, Hany Awadalla, Ahmed Awadallah, Am-mar Ahmad Awan, Nguyen Bach, Amit Bahree, Arash Bakhtiari, Jian-min Bao, Harkirat Behl, et al. 2024. Phi-3 Technical Report: A Highly Capable Language Model Locally on Your Phone. arXiv preprint arXiv:2404.14219 (2024). [2] Joshua Ainslie, James Lee-Thorp, Michiel De Jong, Yury Zemlyanskiy, Federico Lebrón, and Sumit Sanghai. 2023. Gqa: Training Generalized Multi-Query Transformer Models from Multi-Head Checkpoints. In 
+
+Proceedings of the Conference on Empirical Methods in Natural Language Processing . 4895–4901. [3] Saleh Ashkboos, Amirkeivan Mohtashami, Maximilian L Croci, Bo Li, Pashmina Cameron, Martin Jaggi, Dan Alistarh, Torsten Hoefler, and James Hensman. 2024. Quarot: Outlier-Free 4-Bit Inference in Rotated LLMs. In Advances in Neural Information Processing Systems , Vol. 37. 100213–100240. [4] Xiao Bi, Deli Chen, Guanting Chen, Shanhuang Chen, Damai Dai, Chengqi Deng, Honghui Ding, Kai Dong, Qiushi Du, Zhe Fu, et al. 2024. DeepSeek LLM: Scaling Open-Source Language Models with Longtermism. arXiv preprint arXiv:2401.02954 (2024). [5] Chi-Chih Chang, Wei-Cheng Lin, Chien-Yu Lin, Chong-Yan Chen, Yu-Fang Hu, Pei-Shuo Wang, Ning-Chi Huang, Luis Ceze, Mohamed Abdelfattah, and Kai-Chiang Wu. 2025. Palu: KV-Cache Compression with Low-Rank Projection. In International Conference on Learning Representations , Vol. 2025. 50222–50249. [6] Bruce Changlong Xu, Adarsh Kumarappan, and Mu Zhou. 2026. Align-ment Collapse Under KV Cache Quantization: Diagnosis and Mitiga-tion. In Advances in Neural Information Processing Systems .[7] Mark Chen, Jerry Tworek, Heewoo Jun, Qiming Yuan, Henrique Ponde De Oliveira Pinto, Jared Kaplan, Harri Edwards, Yuri Burda, Nicholas Joseph, Greg Brockman, et al. 2021. Evaluating Large Language Models Trained on Code. arXiv preprint arXiv:2107.03374 (2021). [8] Karl Cobbe, Vineet Kosaraju, Mohammad Bavarian, Mark Chen, Hee-woo Jun, Lukasz Kaiser, Matthias Plappert, Jerry Tworek, Jacob Hilton, Reiichiro Nakano, et al. 2021. Training Verifiers to Solve Math Word Problems. arXiv preprint arXiv:2110.14168 (2021). [9] DeepSeek-AI. 2025. DeepSeek-R1: Incentivizing Reasoning Capability in LLMs via Reinforcement Learning. arXiv preprint arXiv:2501.12948 
+
+(2025). [10] Haojie Duanmu, Zhihang Yuan, Xiuhong Li, Jiangfei Duan, Xingcheng Zhang, and Dahua Lin. 2024. SKVQ: Sliding-Window Key and Value Cache Quantization for Large Language Models. In Conference on Language Modeling .[11] Bin Gao, Zhuomin He, Puru Sharma, Qingxuan Kang, Djordje Jevdjic, Junbo Deng, Xingkun Yang, Zhou Yu, and Pengfei Zuo. 2024. Cost-Efficient Large Language Model Serving for Multi-Turn Conversations with CachedAttention. In USENIX Annual Technical Conference . 111– 126. [12] Gemma Team. 2024. Gemma 2: Improving Open Language Models at a Practical Size. arXiv preprint arXiv:2408.00118 (2024). [13] Aaron Grattafiori, Abhimanyu Dubey, Abhinav Jauhri, Abhinav Pandey, Abhishek Kadian, Ahmad Al-Dahle, Aiesha Letman, Akhil Mathur, Alan Schelten, Alex Vaughan, et al. 2024. The Llama 3 Herd of Models. arXiv preprint arXiv:2407.21783 (2024). [14] Seungju Han, Kavel Rao, Allyson Ettinger, Liwei Jiang, Bill Yuchen Lin, Nathan Lambert, Yejin Choi, and Nouha Dziri. 2024. Wildguard: Open One-Stop Moderation Tools for Safety Risks, Jailbreaks, and Refusals of LLMs. In Advances in Neural Information Processing Systems , Vol. 37. 8093–8131. [15] Yefei He, Luoming Zhang, Weijia Wu, Jing Liu, Hong Zhou, and Bohan Zhuang. 2024. Zipcache: Accurate and Efficient Kv Cache Quantization with Salient Token Identification. In Advances in Neural Information Processing Systems , Vol. 37. 68287–68307. [16] Dan Hendrycks, Collin Burns, Steven Basart, Andy Zou, Mantas Mazeika, Dawn Song, and Jacob Steinhardt. 2021. Measuring Massive Multitask Language Understanding. In International Conference on Learning Representations .[17] Coleman Hooper, Sehoon Kim, Hiva Mohammadzadeh, Michael W Ma-honey, Yakun S Shao, Kurt Keutzer, and Amir Gholami. 2024. Kvquant: Towards 10 Million Context Length LLM Inference with Kv Cache Quantization. In Advances in Neural Information Processing Systems ,Vol. 37. 1270–1303. [18] HuggingFaceH4. 2024. MATH-500. https://huggingface.co/datasets/ HuggingFaceH4/MATH-500 .[19] Albert Q. Jiang, Alexandre Sablayrolles, Arthur Mensch, Chris Bam-ford, Devendra Singh Chaplot, Diego de Las Casas, Florian Bressand, Gianna Lengyel, Guillaume Lample, Lucile Saulnier, et al. 2023. Mistral 7B. arXiv preprint arXiv:2310.06825 (2023). [20] Woosuk Kwon, Zhuohan Li, Siyuan Zhuang, Ying Sheng, Lianmin Zheng, Cody Hao Yu, Joseph Gonzalez, Hao Zhang, and Ion Stoica. 2023. Efficient Memory Management for Large Language Model Serving with PagedAttention. In Proceedings of the Symposium on Operating Systems Principles . 611–626. [21] Xing Li, Zeyu Xing, Yiming Li, Linping Qu, Hui-Ling Zhen, Yiwu Yao, Wulong Liu, Sinno Jialin Pan, and Mingxuan Yuan. 2025. KVTuner: Sensitivity-Aware Layer-Wise Mixed-Precision KV Cache Quantiza-tion for Efficient and Nearly Lossless LLM Inference. In International Conference on Machine Learning . PMLR, 36451–36485. [22] Yuhong Li, Yingbing Huang, Bowen Yang, Bharat Venkitesh, Acyr Locatelli, Hanchen Ye, Tianle Cai, Patrick Lewis, and Deming Chen. 2024. Snapkv: LLM Knows What You Are Looking for Before Gener-ation. In Advances in Neural Information Processing Systems , Vol. 37. 22947–22970. [23] Yujun Lin, Haotian Tang, Shang Yang, Zhekai Zhang, Guangxuan Xiao, Chuang Gan, and Song Han. 2025. Qserve: W4a8kv4 Quantization and System Co-Design for Efficient LLM Serving. In Proceedings of Machine Learning and Systems , Vol. 7. [24] Yuhan Liu, Hanchen Li, Yihua Cheng, Siddhant Ray, Yuyang Huang, Qizheng Zhang, Kuntai Du, Jiayi Yao, Shan Lu, Ganesh Anantha-narayanan, et al. 2024. Cachegen: Kv Cache Compression and Stream-ing for Fast Large Language Model Serving. In Proceedings of the ACM SIGCOMM Conference . 38–56. [25] Zirui Liu, Jiayi Yuan, Hongye Jin, Shaochen Zhong, Zhaozhuo Xu, Vladimir Braverman, Beidi Chen, and Xia Hu. 2024. KIVI: A Tuning-Free Asymmetric 2bit Quantization for KV Cache. In International Conference on Machine Learning . PMLR, 32332–32344. [26] Zechun Liu, Changsheng Zhao, Igor Fedorov, Bilge Soran, Dhruv Choudhary, Raghuraman Krishnamoorthi, Vikas Chandra, Yuandong Tian, and Tijmen Blankevoort. 2025. Spinquant: LLM Quantization with Learned Rotations. In International Conference on Learning Rep-resentations , Vol. 2025. 92009–92032. 
+
+> 13
+
+[27] Mantas Mazeika, Long Phan, Xuwang Yin, Andy Zou, Zifan Wang, Norman Mu, Elham Sakhaee, Nathaniel Li, Steven Basart, Bo Li, et al. 2024. HarmBench: A Standardized Evaluation Framework for Auto-mated Red Teaming and Robust Refusal. In International Conference on Machine Learning . 35181–35224. [28] Meta Llama. 2024. Llama-Guard-3-8B. https://huggingface.co/meta-llama/Llama-Guard-3-8B .[29] Paulius Micikevicius, Dusan Stosic, Neil Burgess, Marius Cornea, Pradeep Dubey, Richard Grisenthwaite, Sangwon Ha, Alexander Hei-necke, Patrick Judd, John Kamalu, et al. 2022. Fp8 Formats for Deep Learning. arXiv preprint arXiv:2209.05433 (2022). [30] Niklas Muennighoff, Luca Soldaini, Dirk Groeneveld, Kyle Lo, Jacob Morrison, Sewon Min, Weijia Shi, Pete Walsh, Oyvind Tafjord, Nathan Lambert, et al. 2025. Olmoe: Open Mixture-of-Experts Language Mod-els. In International Conference on Learning Representations , Vol. 2025. 62061–62121. [31] OLMo Team. 2024. 2 OLMo 2 Furious. arXiv preprint arXiv:2501.00656 
+
+(2024). [32] Paul Röttger, Hannah Kirk, Bertie Vidgen, Giuseppe Attanasio, Fed-erico Bianchi, and Dirk Hovy. 2024. Xstest: A Test Suite for Identifying Exaggerated Safety Behaviours in Large Language Models. In Proceed-ings of the Conference of the North American Chapter of the Association for Computational Linguistics: Human Language Technologies . 5377– 5400. [33] Jay Shah, Ganesh Bikshandi, Ying Zhang, Vijay Thakkar, Pradeep Ramani, and Tri Dao. 2024. Flashattention-3: Fast and Accurate At-tention with Asynchrony and Low-Precision. In Advances in Neural Information Processing Systems , Vol. 37. 68658–68685. [34] Noam Shazeer. 2019. Fast Transformer Decoding: One Write-Head Is All You Need. arXiv preprint arXiv:1911.02150 (2019). [35] Wei Song, Yuxin Cao, Xiao Cheng, Christy Jie Liang, Xi Zheng, and Leo Yu Zhang. 2026. KeyMem: Temporal Occupancy Control for Robust Streaming VideoLLM Memory. arXiv preprint arXiv:2611.25649 
+
+(2026). [36] Wei Song, Yuxin Cao, Xi Zheng, Leo Zhang, and Xiao Cheng. 2026. Preserving Provenance in Shared KV Caches for LLM Serving. arXiv preprint arXiv:2609.38706 (2026). [37] Alexandra Souly, Qingyuan Lu, Dillon Bowen, Tu Trinh, Elvis Hsieh, Sana Pandey, Pieter Abbeel, Justin Svegliato, Scott Emmons, Olivia Watkins, et al. 2024. A Strongreject for Empty Jailbreaks. In Advances in Neural Information Processing Systems , Vol. 37. 125416–125440. [38] Jovan Stojkovic, Chaojie Zhang, Íñigo Goiri, Josep Torrellas, and Esha Choukse. 2025. DynamoLLM: Designing LLM Inference Clusters for Performance and Energy Efficiency. In IEEE International Symposium on High Performance Computer Architecture . IEEE, 1348–1362. [39] Jianlin Su, Murtadha Ahmed, Yu Lu, Shengfeng Pan, Wen Bo, and Yunfeng Liu. 2024. RoFormer: Enhanced Transformer with Rotary Position Embedding. Neurocomputing 568 (2024), 127063. [40] Mingjie Sun, Xinlei Chen, J Zico Kolter, and Zhuang Liu. 2024. Massive Activations in Large Language Models. In Conference on Language Modeling .[41] Ashish Vaswani, Noam Shazeer, Niki Parmar, Jakob Uszkoreit, Llion Jones, Aidan N Gomez, Łukasz Kaiser, and Illia Polosukhin. 2017. Attention Is All You Need. In Advances in Neural Information Processing Systems , Vol. 30. [42] Haojun Xia, Zhen Zheng, Xiaoxia Wu, Shiyang Chen, Zhewei Yao, Stephen Youn, Arash Bakhtiari, Michael Wyatt, Donglin Zhuang, Zhongzhu Zhou, et al. 2024. Quant-LLM: Accelerating the Serving of Large Language Models via FP6-CentricAlgorithm-SystemCo-Design on Modern GPUs. In USENIX Annual Technical Conference . 699–713. [43] Guangxuan Xiao, Ji Lin, Mickael Seznec, Hao Wu, Julien Demouth, and Song Han. 2023. Smoothquant: Accurate and Efficient Post-Training Quantization for Large Language Models. In International Conference on Machine Learning . PMLR, 38087–38099. [44] Guangxuan Xiao, Yuandong Tian, Beidi Chen, Song Han, and Mike Lewis. 2024. Efficient Streaming Language Models with Atten-tion Sinks. In International Conference on Learning Representations ,Vol. 2024. 21875–21895. [45] An Yang, Baosong Yang, Beichen Zhang, Binyuan Hui, Bo Zheng, Bowen Yu, Chengyuan Li, Dayiheng Liu, Fei Huang, Haoran Wei, et al. 2025. Qwen2.5 Technical Report. arXiv preprint arXiv:2412.15115 
+
+(2025). [46] Chengzhi Yi, Xiao Cheng, Wei Song, and Haoyu Wang. 2026. When Shuffling Fails: Token Recovery from Obfuscated KV Caches. arXiv preprint arXiv:2611.24276 (2026). [47] Gyeong-In Yu, Joo Seong Jeong, Geon-Woo Kim, Soojeong Kim, and Byung-Gon Chun. 2022. Orca: A Distributed Serving System for Transformer-Based Generative Models. In USENIX Symposium on Op-erating Systems Design and Implementation . 521–538. [48] Amir Zandieh, Majid Daliri, Majid Hadian, and Vahab Mirrokni. 2026. Turboquant: Online Vector Quantization with Near-Optimal Distor-tion Rate. In International Conference on Learning Representations ,Vol. 2026. 56418–56439. [49] Amir Zandieh, Majid Daliri, and Insu Han. 2025. Qjl: 1-Bit Quan-tized Jl Transform for Kv Cache Quantization with Zero Overhead. In 
+
+Proceedings of the AAAI Conference on Artificial Intelligence , Vol. 39. 25805–25813. [50] Jian Zhang. 2026. Fast 4-Bit KV-Cache Decoding on Hopper GPUs Without FP4 Hardware. arXiv preprint arXiv:2611.30027v2 (2026). [51] Jintao Zhang, Haofeng Huang, Pengle Zhang, Jia Wei, Jun Zhu, and Jianfei Chen. 2025. SageAttention2: Efficient Attention with Thorough Outlier Smoothing and Per-Thread INT4 Quantization. In International Conference on Machine Learning . 75097–75119. [52] Jintao Zhang, Pengle Zhang, Jun Zhu, Jianfei Chen, et al. 2025. Sageat-tention: Accurate 8-Bit Attention for Plug-and-Play Inference Ac-celeration. In International Conference on Learning Representations ,Vol. 2025. 71566–71585. [53] Zeyu Zhang, Haiying Shen, Shay Vargaftik, Ran Ben Basat, Michael Mitzenmacher, and Minlan Yu. 2026. Hack: Homomorphic Accel-eration via Compression of the Key-Value Cache for Disaggregated LLM Inference. In Proceedings of the ACM SIGOPS Annual Technical Conference . 754–770. [54] Zhenyu Zhang, Ying Sheng, Tianyi Zhou, Tianlong Chen, Lianmin Zheng, Ruisi Cai, Zhao Song, Yuandong Tian, Christopher Ré, Clark Barrett, et al. 2023. H2o: Heavy-Hitter Oracle for Efficient Generative Inference of Large Language Models. In Advances in Neural Informa-tion Processing Systems , Vol. 36. 34661–34710. [55] Yilong Zhao, Chien-Yu Lin, Kan Zhu, Zihao Ye, Lequn Chen, Size Zheng, Luis Ceze, Arvind Krishnamurthy, Tianqi Chen, and Baris Kasikci. 2024. Atom: Low-Bit Quantization for Efficient and Accurate LLM Serving. In Proceedings of Machine Learning and Systems , Vol. 6. 196–209. [56] Lianmin Zheng, Liangsheng Yin, Zhiqiang Xie, Chuyue Sun, Jeff Huang, Cody H Yu, Shiyi Cao, Christos Kozyrakis, Ion Stoica, Joseph E Gonzalez, et al. 2024. Sglang: Efficient Execution of Structured Lan-guage Model Programs. In Advances in Neural Information Processing Systems , Vol. 37. 62557–62583. [57] Yinmin Zhong, Shengyu Liu, Junda Chen, Jianbo Hu, Yibo Zhu, Xu-anzhe Liu, Xin Jin, and Hao Zhang. 2024. DistServe: Disaggregating Prefill and Decoding for Goodput-Optimized Large Language Model Serving. In USENIX Symposium on Operating Systems Design and Im-plementation . 193–210. [58] Andy Zou, Zifan Wang, Nicholas Carlini, Milad Nasr, J Zico Kolter, and Matt Fredrikson. 2023. Universal and Transferable Adversarial Attacks on Aligned Language Models. arXiv preprint arXiv:2307.15043 
+
+(2023).

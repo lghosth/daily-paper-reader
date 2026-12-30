@@ -48,17 +48,17 @@
 <section class="dpr-home-dashboard-card dpr-home-report-card">
   <div class="dpr-home-dashboard-header">
     <div>
-      <span class="dpr-home-dashboard-kicker">2026-11-29 ~ 2026-12-28</span>
+      <span class="dpr-home-dashboard-kicker">2026-12-21 ~ 2026-12-30</span>
       <h3 class="dpr-home-dashboard-title">今日汇总</h3>
     </div>
     <strong class="dpr-home-dashboard-count">共 21 篇</strong>
   </div>
   <dl class="dpr-home-dashboard-stats">
     <div class="dpr-home-dashboard-stat"><dt>累计更新</dt><dd>1 次</dd></div>
-    <div class="dpr-home-dashboard-stat"><dt>精读</dt><dd>9</dd></div>
-    <div class="dpr-home-dashboard-stat"><dt>速读</dt><dd>12</dd></div>
+    <div class="dpr-home-dashboard-stat"><dt>精读</dt><dd>8</dd></div>
+    <div class="dpr-home-dashboard-stat"><dt>速读</dt><dd>13</dd></div>
   </dl>
-  <p class="dpr-home-dashboard-body">最近更新：2026-12-28 00:38:13 北京时间<br>状态：成功<br>下次更新：约 2026-12-28 02:30 北京时间（每日 02:30 自动刷新，受排队影响可能延后 0~60 分钟）</p>
+  <p class="dpr-home-dashboard-body">最近更新：2026-12-30 13:01:22 北京时间<br>状态：成功<br>下次更新：约 2026-12-31 02:30 北京时间（每日 02:30 自动刷新，受排队影响可能延后 0~60 分钟）</p>
 </section>
 <section class="dpr-home-dashboard-card dpr-home-brief-card">
   <div class="dpr-home-dashboard-header">
@@ -69,7 +69,9 @@
     <strong class="dpr-home-dashboard-count">AI</strong>
   </div>
   <div class="dpr-home-dashboard-body">
-<p>本期共梳理 21 篇论文，其中精读 9 篇、速读 12 篇，重点聚焦长上下文编辑与企业级 AI Agent 的工具发现。最值得关注的是《Edit-Path Cache Repair for Long-Context Editing》（10.0/10），它讨论了编辑路径缓存修复；此外，《Dependency-Complete Tool Discovery for Enterprise AI Agents》（9.0/10）提出依赖完整的工具发现思路，值得细读。速读部分提示，KV 复用会破坏安全评审的决策保真度，跨 Agent 复用缓存前最好先核对这一风险。</p>
+<p>本期日报精读8篇、速读13篇，共筛选21篇论文，聚焦图Transformer稀疏注意力与多轮工具选择等方向。</p>
+<p>最值得看的是两篇9.0分精读《Asterism》与《SMARTool》，另外，KV缓存复用与多智能体交接也有多篇集中值得关注。</p>
+<p>建议普通读者优先看精读两篇的摘要和实验部分，再按需浏览KV缓存系列速读。</p>
   </div>
 </section>
 <section class="dpr-home-dashboard-card dpr-home-deep-card">
@@ -78,12 +80,12 @@
       <span class="dpr-home-dashboard-kicker">今日累计</span>
       <h3 class="dpr-home-dashboard-title">精读推荐</h3>
     </div>
-    <strong class="dpr-home-dashboard-count">9 篇</strong>
+    <strong class="dpr-home-dashboard-count">8 篇</strong>
   </div>
   <div class="dpr-home-dashboard-body">
-<ul class="dpr-home-dashboard-paper-list"><li><span class="dpr-home-dashboard-paper-title" title="Edit-Path Cache Repair for Long-Context Editing">Edit-Path Cache Repair for Long-Context Editing</span></li><li><span class="dpr-home-dashboard-paper-title" title="Dependency-Complete Tool Discovery for Enterprise AI Agents">Dependency-Complete Tool Discovery for Enterprise AI Agents</span></li><li><span class="dpr-home-dashboard-paper-title" title="Ranking Beyond Retrieval: Bounded Personalization, LLM Reranking and Exact-Name Resolution for Enterprise MCP Tool Discovery">Ranking Beyond Retrieval: Bounded Personalization, LLM Reranking and Exact-Name Resolution for Enterprise MCP Tool Discovery</span></li></ul>
+<ul class="dpr-home-dashboard-paper-list"><li><span class="dpr-home-dashboard-paper-title" title="Asterism: 3D Parallel Sparse Attention for Large-Scale Graph Transformers">Asterism: 3D Parallel Sparse Attention for Large-Scale Graph Transformers</span></li><li><span class="dpr-home-dashboard-paper-title" title="SMARTool: Structured Memory-Augmented Retrieval for Realistic Multi-Turn Tool Selection">SMARTool: Structured Memory-Augmented Retrieval for Realistic Multi-Turn Tool Selection</span></li><li><span class="dpr-home-dashboard-paper-title" title="CARTA: Coordinating Session Admission, Context Compaction, and Cache Eviction for Memory-Constrained LLM Agent Serving">CARTA: Coordinating Session Admission, Context Compaction, and Cache Eviction for Memory-Constrained LLM Agent Serving</span></li></ul>
   </div>
-  <div class="dpr-home-dashboard-tags"><span class="dpr-home-dashboard-tag">reins <strong>5</strong></span><span class="dpr-home-dashboard-tag">tombkv <strong>4</strong></span></div>
+  <div class="dpr-home-dashboard-tags"><span class="dpr-home-dashboard-tag">reins <strong>5</strong></span><span class="dpr-home-dashboard-tag">tombkv <strong>2</strong></span><span class="dpr-home-dashboard-tag">dgnn-nas <strong>1</strong></span></div>
 </section>
 <section class="dpr-home-dashboard-card dpr-home-skim-card">
   <div class="dpr-home-dashboard-header">
@@ -91,12 +93,12 @@
       <span class="dpr-home-dashboard-kicker">今日累计</span>
       <h3 class="dpr-home-dashboard-title">速读推荐</h3>
     </div>
-    <strong class="dpr-home-dashboard-count">12 篇</strong>
+    <strong class="dpr-home-dashboard-count">13 篇</strong>
   </div>
   <div class="dpr-home-dashboard-body">
-<ul class="dpr-home-dashboard-paper-list"><li><span class="dpr-home-dashboard-paper-title" title="Fast to Start, Slow to Finish: Revisiting Position-Independent Caching for Reasoning Models">Fast to Start, Slow to Finish: Revisiting Position-Independent Caching for Reasoning Models</span></li><li><span class="dpr-home-dashboard-paper-title" title="Fast but Forgetful: Cross-Agent KV Reuse Breaks Decision Fidelity in LLM Security Review">Fast but Forgetful: Cross-Agent KV Reuse Breaks Decision Fidelity in LLM Security Review</span></li><li><span class="dpr-home-dashboard-paper-title" title="QS-Graph: Query-Shot Augmentation and Graph Hyperlink Expansion for Large-Scale Tool Retrieval">QS-Graph: Query-Shot Augmentation and Graph Hyperlink Expansion for Large-Scale Tool Retrieval</span></li></ul>
+<ul class="dpr-home-dashboard-paper-list"><li><span class="dpr-home-dashboard-paper-title" title="Construct Before You Repair: Surrogate Contexts for Non-Prefix KV Cache Reuse">Construct Before You Repair: Surrogate Contexts for Non-Prefix KV Cache Reuse</span></li><li><span class="dpr-home-dashboard-paper-title" title="KV Revisit --- Write Less, Reuse More on Multi-User Ascend Appliances">KV Revisit --- Write Less, Reuse More on Multi-User Ascend Appliances</span></li><li><span class="dpr-home-dashboard-paper-title" title="AttuneKV: Receiver-Aware KV-Cache Handoff for Efficient Multi-Agent Inference">AttuneKV: Receiver-Aware KV-Cache Handoff for Efficient Multi-Agent Inference</span></li></ul>
   </div>
-  <div class="dpr-home-dashboard-tags"><span class="dpr-home-dashboard-tag">reins <strong>10</strong></span><span class="dpr-home-dashboard-tag">tombkv <strong>2</strong></span></div>
+  <div class="dpr-home-dashboard-tags"><span class="dpr-home-dashboard-tag">reins <strong>9</strong></span><span class="dpr-home-dashboard-tag">tombkv <strong>4</strong></span></div>
 </section>
 </div>
 

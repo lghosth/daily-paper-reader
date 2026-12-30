@@ -1,0 +1,314 @@
+Title: KV Revisit — Write Less, Reuse More on Multi-User Ascend Appliances
+
+URL Source: https://arxiv.org/pdf/2612.36911v2
+
+Published Time: Thu, 24 Dec 2026 02:51:33 GMT
+
+Number of Pages: 11
+
+Markdown Content:
+# KV Revisit — Write Less, Reuse More on Multi-User Ascend Appliances 
+
+# Ya Zhang 
+
+Huawei zhangya998@huawei.com 
+
+# Junyi Zhang ∗
+
+Huawei zhangjunyi8@huawei.com 
+
+# Yangming Xu 
+
+Huawei xuyangming2@huawei.com 
+
+## Abstract 
+
+On multi-user Ascend appliances, agent sessions com-pete for limited cache space in NPU memory and host DRAM. For each prompt, the LLM inference engine’s baseline CPU offloading policy writes all complete key– value (KV) blocks missing from DRAM, regardless of when the session may return. Once DRAM fills, evict-ing the least recently used eligible blocks can displace a prefix another session needs sooner, forcing recompu-tation. To reduce such evictions, we propose KV Revisit, a session-aware write admission policy. Under DRAM pressure, it bases write admission on the number of prompt blocks observed across the pool during a ses-sion’s last pause. In high-contention replays, KV Revisit reduced DRAM writes by 57.57% and prefill tokens by 17.50% relative to the baseline. In tests on Ascend hard-ware, the largest P95 reductions were 19.50% for time to first token, 9.18% for time per output token, and 18.75% for end-to-end latency. 
+
+## 1 Introduction 
+
+Consider two agent sessions on a multi-user Ascend appliance. One pauses for user input just as the other is about to receive a tool result. The baseline CPU offload-ing policy copies key–value (KV) blocks to host DRAM without considering which session will resume first. If DRAM is full, writing the first session’s KV can evict the only remaining copy of the second session’s prefix. When the tool returns, the engine must recompute that prefix. Organizations can run inference locally to keep sen-sitive requests on premises [15]. We study a multi-user 
+
+Ascend appliance comprising a few servers equipped with Ascend neural processing units (NPUs). An elastic cloud service can add servers as demand grows. Sys-tems such as Mooncake expand the KV cache by pooling memory and storage across a cluster [9]. On the appli-ance, each server must handle peak demand with a fixed amount of high-bandwidth memory (HBM) on its NPUs 
+
+> ∗Corresponding author.
+
+and DRAM on the host. Serving more users at low la-tency depends on retaining the prefixes that save the most prefill work. Yet the engine must choose which to keep without knowing when each session will return or how much space other requests will need. With PagedAttention, the engine allocates and shares KV blocks across requests in HBM [4]. As new requests arrive, it can reclaim HBM blocks that hold a paused session’s prefix. When the session resumes, a DRAM copy saves prefill work only if it extends the contiguous prefix still available in HBM. Which prefixes should the engine write to DRAM when sessions compete for that space? Prior work addresses cache contention through evic-tion and write admission . Wang et al. [13] guide eviction by estimating reuse for each request category, while Bidaw uses each user’s history of weighted reuse dis-tances [3]. Bidaw measures this distance by summing the sizes of distinct KV objects accessed between succes-sive uses of a given object. Evicting an unused DRAM copy cannot recover the bandwidth spent writing it. Effi-cientAgent can avoid this cost at admission by accepting small prefix extensions and declining large refills under pressure [11]. At a given pressure level, this rule treats two writes of equal size alike. Yet one session may return after a few short prompts, while the other may return only after competing writes have displaced its prefix. Our analysis of the FreeInference trace [8] reveals two patterns that guide write admission (Section 2). 
+
+• A few long pauses dominate retention cost. 
+
+The longest 5% of pauses account for 93% of the estimated cost of retaining each prompt until the next visit, yet contribute only 5% of repeated prefix tokens. 
+
+• Short pauses cluster within sessions. A short pause is about three times as likely after a short pause as after a long one. Even after a long wait, a session can return quickly. A session’s last pause offers a clue to when it may return. The competition its prefix faces in the meantime depends on what other sessions submit. We propose KV 
+
+> 1arXiv:2612.36911v2 [cs.AI] 23 Dec 2026 Ya Zhang, Junyi Zhang, and Yangming Xu
+
+Revisit , a write admission policy that measures a ses-sion’s last pause in complete prompt blocks observed across the pool. When confirmed DRAM writes indi-cate pressure, KV Revisit favors sessions whose revisit distance falls below the host cache capacity. MindAgent-Boost makes this decision before prefix lookup, leaving reads and eviction unchanged. Across 21 high-contention replays, KV Revisit re-duced DRAM writes by 57.57% and prefill tokens by 17.50% relative to native offloading. On Ascend, it re-duced P95 end-to-end latency by 4.29–18.75% across four high-load configurations. 
+
+## 2 Session Access Patterns 2.1 Analysis of real-world agent workloads 
+
+We analyze 16 weeks of the FreeInference trace [8]. Within each week, we group top-level requests by ac-count and session ID and sort them by step. Of 12,002 sessions, we exclude 14 with overlapping requests and eight with prompts longer than 1,048,576 tokens. The re-maining 11,980 sessions contain 1,183,944 requests. Per session, the median counts are 43 requests overall and three triggered by users. The corresponding 95th per-centiles are 351 and 23. We use nearest-rank percentiles throughout this section. Each pair of consecutive requests in a session defines a return , which we classify by what triggered the sec-ond request. We measure the pause from the end of the first response to the start of the second request at the gateway, including any network and scheduling delays. Sessions last a median of 24.3 minutes. Pauses account for 91.31% of aggregate session time and a median of 75.91% within individual sessions. 
+
+## 2.2 Prefix overlap and retention cost 
+
+Across all returns, 98.07% of input tokens belong to a prefix shared with the preceding prompt. We measure this prefix coverage in complete 128-token blocks, assign-ing zero overlap across models. User and tool returns have similar median prompt lengths, yet the median pause is 56 times as long for user returns (Table 1). We estimate retention cost in token-seconds by multi-plying the preceding prompt’s token count in complete blocks by the pause in seconds. We exclude generated tokens and ignore sharing across sessions. User input triggers 6.23% of returns and accounts for 6.12% of re-peated tokens but 72.97% of estimated retention cost. The longest 5% of pauses account for 93.41% of esti-mated retention cost and only 5.45% of repeated tokens (vertical line at 106.77 seconds in Figure 1a). Tool results ended 40.96% of these pauses, so trigger type alone can-not identify long waits. Even after excluding pauses of at least an hour, the longest 5% of the rest account for 77.73% of the cost and 5.54% of repeated tokens. 
+
+## 2.3 Session history and cache contention 
+
+The diagonal band in Figure 1b suggests that a session’s last pause helps predict its next one. We classify pauses at or below the trace median of 1.909 seconds as short. Across all 1,159,984 pairs, the probability of a short next pause was 75.17% after a short pause and 24.89% after a long one. Figure 1c shows that this probability fell from 85.46% to 19.04% as the median previous pause increased from 0.33 to 3.49 seconds across groups. It rose to 32.18% in the group with the longest pauses (median 106.17 seconds), showing that a long wait can precede a rapid return. Pauses of the same duration can expose a prefix to very different volumes of competing input. Ten long prompts can contribute far more blocks than ten short follow-ups in the same interval. 
+
+## 3 KV Revisit — Session-Aware KV Cache Admission 
+
+KV Revisit aims to reduce prefill at fixed cache capaci-ties. It tracks input and writes separately for each cache pool , grouping requests that share a DRAM cache. For a prompt of 𝐿 𝑖 tokens, let 𝐻 𝑖 be the prefix length served from HBM and 𝑅 𝑖 the number of additional contiguous tokens recovered from DRAM. Excluding recomputation after preemption, total prefill in tokens over requests I
+
+is 
+
+𝑃 =∑︁  
+
+> 𝑖 ∈ I
+
+(︁ 
+
+𝐿 𝑖 − 𝐻 𝑖 − 𝑅 𝑖 )︁ . (1) 
+
+## 3.1 Revisit distance and host turnover 
+
+Short pauses tend to recur within a session (Section 2.3). KV Revisit uses the input volume during the last pause to estimate how much input the pool will see before the session returns again. MORI ranks programs for HBM and DRAM residency by the fraction of recent time spent in tool calls [14]. The Adaptive Prefix Portfolio (APP) uses elapsed time or global request counts to model returns and guide eviction [6]. To account for prompt length, we count observed prompt blocks across the pool. KV Revisit serializes state updates within each pool. This order ( ≺) breaks ties between events with the same timestamp. At request admission 𝑎 𝑖 , the policy reads the 
+
+> 2KV Revisit
+
+Table 1: FreeInference returns by trigger. Prompt length counts input tokens in the returning request. The last two columns show each group’s share of repeated tokens and hypothetical retention cost across all returns. 
+
+Median prompt Pause (seconds) Prefix Share of total Trigger Returns length (tokens) Median P95 coverage Repeated tokens Token-seconds Tool 1,098,987 121,627 1.72 43.56 98.55% 93.88% 27.03% User 72,977 121,311 96.43 2,730.85 91.25% 6.12% 72.97% All 1,171,964 121,605 1.91 106.77 98.07% 100.00% 100.00% 0.1 10 1k 100k Pause threshold t (s) 0% 25% 50% 75% 100% P95 93.41% 5.45%            
+
+> Retention cost Repeated tokens
+> (a) Share from pauses above t
+> 0.1 10 1k 100k Previous pause (s) 0.1 110 100 1k 10k 100k Next pause (s)
+> (b) Consecutive pauses 0.3 1310 30 100 Previous pause (s) 0% 25% 50% 75% 100% 85.5% 14.5% 19.0% 81.0% 32.2% 67.8%
+> (c) Next pause probabilities
+> > 1.909 s ≤ 1.909 s
+
+Figure 1: FreeInference session returns. (a) Shares of estimated retention cost and repeated prefix tokens attributable to pauses longer than 𝑡 . (b) A random sample of 3,000 consecutive pause pairs within sessions. (c) We group all pairs by the duration of the previous pause. At each decile median, we plot the probabilities of a short (solid) and a long (dashed) next pause. All time axes are logarithmic. 0.0 0.5 1.0 1.5 Turnover  ρ        
+
+> Threshold
+> Rule active 440–550 s Rule active 575–675 s 360 420 480 540 600 660 720 Replay time (s) 0510 15 Requests
+> Write suppressed Write allowed
+
+Figure 2: Host turnover and write admission ( 𝐷 = 32 ,768 blocks). Shading marks when KV Revisit applies the distance rule. Each bar counts requests over five seconds. 
+
+> 3Ya Zhang, Junyi Zhang, and Yangming Xu
+
+pool counter 𝐶 and session mark 𝑀 𝑠 before adding the request’s 𝑏 𝑖 = ⌊𝐿 𝑖 /𝐵 ⌋ complete 𝐵 -token prompt blocks to 𝐶 . Each successful completion in session 𝑠 sets 𝑀 𝑠 to the current 𝐶 .Let 𝑐 𝑠 (𝑖 ) be the last successful completion recorded for session 𝑠 before 𝑎 𝑖 . Using the state immediately before admission ( 𝑎 − 
+
+> 𝑖
+
+), we compute the revisit distance as 
+
+Δ𝑖 = 𝐶 (𝑎 − 
+
+> 𝑖
+
+) − 𝑀 𝑠 (𝑎 − 
+
+> 𝑖
+
+) =∑︁      
+
+> 𝑗 :𝑐 𝑠 (𝑖 ) ≺ 𝑎 𝑗 ≺𝑎 𝑖
+
+𝑏 𝑗 . (2) Without a mark, Δ𝑖 is undefined. If requests overlap, each contributes its blocks at 𝑎 𝑖 , and the latest successful completion sets 𝑀 𝑠 even if requests finish out of order. The counter 𝐶 includes all observed prompt blocks, even on cache hits or when writes are suppressed. Thus Δ𝑖 is independent of write decisions on a fixed schedule. Revisit distance helps select writes, but even a large volume of input can generate few DRAM writes when prompts hit in cache. To decide when to filter, KV Re-visit tracks how quickly confirmed writes turn over the host cache. Across 14 configurations where native writes stayed below DRAM capacity in every 60-second scoring window, continuous filtering raised prefill by 47.17% relative to native offloading. To detect pressure, we sample cumulative confirmed DRAM writes 𝑊 (𝑡 ) in bytes every five seconds. Let 𝑡 0 be the first valid sample at startup or after a reset. For 𝐷 blocks of 𝑆 bytes each and a window of 𝑇 = 60 seconds, host turnover is 
+
+𝜌 (𝑡 ) = 𝑊 (𝑡 ) − 𝑊 (𝑡 − 𝜏 (𝑡 )) 
+
+𝐷 𝑆 , 𝜏 (𝑡 ) = min {𝑡 − 𝑡 0,𝑇 }.
+
+(3) The denominator stays at the full capacity 𝐷 𝑆 even in a partial window. Thus 𝜌 (𝑡 0) = 0, and writing half a cache in the first 30 seconds gives 𝜌 = 0.5. Turnover counts fills and rewrites. Each sample with 𝜌 (𝑡 ) ≥ 1 en-ables filtering for 60 seconds so a drop in writes cannot immediately disable it. Outside these intervals, native admission applies. In the 14 configurations above, fil-tering stayed off at all 7,560 scoring samples and pre-fill matched native offloading. We used the evaluation workloads to choose the threshold and both 60-second periods. In Figure 2, 32,921 block writes in the preceding minute triggered filtering at 440 seconds. The last qual-ifying sample at 490 seconds kept the rule active until 550 seconds. Over those 110 seconds, KV Revisit sup-pressed writes for 32 of 180 requests, including 15 after turnover last fell below one at 495 seconds. 
+
+## 3.2 Admission rule and one-time allowance 
+
+Once turnover signals pressure, the policy must de-cide which writes to admit. For SSD writes, SARIA uses evidence of reuse after DRAM eviction [5]. For DRAM writes, EfficientAgent filters large refills at prefix lookup [11]. KV Revisit uses the session’s revisit dis-tance before lookup, so equally large refills can receive different decisions. We use DRAM capacity 𝐷 , configured per pool in KV blocks, as a heuristic cutoff for revisit distance. A session may resume a burst of rapid returns after a single long interruption (Section 2.3). To allow for one such interruption, a request with Δ𝑖 < 𝐷 earns a one-time allowance 𝑔 𝑠 on successful completion. The next visit can use it if its distance lies in [𝐷, 2𝐷 ). For each managed request, the distance rule is 
+
+𝐹 𝑖 =
+
+⎧⎪⎪⎪⎪⎨⎪⎪⎪⎪⎩
+
+0 if no completion mark exists, 1 if 0 ≤ Δ𝑖 < 𝐷, 𝑔 𝑠 if 𝐷 ≤ Δ𝑖 < 2𝐷, 
+
+0 if Δ𝑖 ≥ 2𝐷. 
+
+(4) KV Revisit suppresses writes only while the rule is active and 𝐹 𝑖 = 0. Prefix reads remain available. Even when the rule is inactive, each successful completion refreshes 𝑀 𝑠 
+
+and sets 𝑔 𝑠 to one if the request had a defined distance below 𝐷 , or zero otherwise. The bit starts at zero and clears on use so overlapping requests cannot spend it twice. An abort leaves 𝑀 𝑠 unchanged, keeps the input in 𝐶 , and does not restore a spent allowance. In Table 2, the previous distance was below 𝐷 at both visits 30 and 39. At visit 30, the current distance ex-ceeded 2 𝐷 , so the rule suppressed writes even with the allowance. Visit 31 then required 717,952 more prefill tokens than under native offloading. At visit 39, the distance fell in [𝐷, 2𝐷 ), so the allowance let the en-gine store 5,675 blocks. At visit 40, the engine processed 726,400 fewer prefill tokens than it did without the al-lowance. 
+
+## 4 Implementation 
+
+MindAgent-Boost runs KV Revisit in a separate pro-cess for each cache pool (Figure 3). Before forward-ing each request, MindAgent-Boost decides whether to allow KV writes to host DRAM. The engine manages prefix lookup, allocation, deduplication, and eviction. It schedules transfers between Ascend NPU HBM and pinned host DRAM. 
+
+> 4KV Revisit
+
+Table 2: Effect of the one-time allowance in one session ( 𝐷 = 32 ,768 blocks). We hold the distance rule active and vary only the allowance. The decision column shows the case with the allowance. 
+
+Distance (blocks) Prefill tokens Visit Previous Current Write decision Native Without allowance With allowance 30 14,695 215,374 Skip 717,996 717,996 717,996 31 215,374 15,255 Allow 1,180 719,132 719,132 39 26,387 45,860 Use allowance 726,464 726,464 726,464 40 45,860 25,232 Allow 357 726,757 357 Applications differ in the lifecycle information they provide. KVTether uses message edits and context ter-mination to identify expired KV blocks [2]. Tandem writes back blocks nearing HBM eviction only if un-finished programs still reference them [7]. Interlace re-quires an explicit end event from the caller before it can reclaim a workflow’s private KV in DRAM [16]. KV Revisit needs no workflow termination signal. A session ID lets MindAgent-Boost link the current request to the last successful response. MindAgent-Boost counts prompt tokens using the model’s tokenizer and chat template. It samples the en-gine’s DRAM write counter in the background. Separat-ing write admission from scheduling has four benefits. 
+
+• Request-level admission. MindAgent-Boost evaluates session history once per request. The engine can then schedule block transfers without consulting the policy at each step. 
+
+• Independent policy updates. Operators can tune, replace, or roll back a pool’s policy without restarting the engine or flushing its KV cache. 
+
+• Isolation of application logic. The engine need not interpret session history, user actions, or tool calls. 
+
+• Engine portability. KV Revisit could use other engines’ host write counters and per-request write limits. Each process keeps up to 13 counter samples and 65,536 session records ordered by the most recent re-quest admission. Each key combines the parent session ID, session ID, cache salt, and model name. Requests with missing or invalid IDs, keys over 512 characters, or explicit write limits bypass filtering but still advance 𝐶 .Missing or invalid samples reset turnover and restore na-tive admission without clearing session history. Counter and session updates take expected 𝑂 (1) time per request. Tokenization cost depends on prompt length. 
+
+## 5 Evaluation 
+
+We evaluate KV Revisit with vLLM 0.26.0 [12] on work-loads derived from FreeInference [8]. We measure end-to-end latency on hardware, then use fixed-schedule replays to isolate the effect of write admission on prefix reuse and assess the contribution of session history. The baseline uses native CPU offloading with LRU replace-ment, prompt-only writes, and 128-token blocks. We leave the block frequency filter ( store_threshold ) at its default of zero. MindAgent-Boost reads the host write counter from /metrics and suppresses writes by setting 
+
+max_offload_tokens to zero in kv_transfer_params .
+
+## 5.1 End-to-end performance on Ascend 
+
+We serve Qwen2.5-1.5B-Instruct [10] in BF16 on a sin-gle Ascend NPU with prefix caching and a 16,384-token context limit. In eager mode, vLLM schedules up to 16 sequences and 4,096 tokens per step. All sessions share one pool with equal HBM and DRAM capacities of 160 blocks (560 MiB) or 512 blocks (1.75 GiB) per tier. Both policies use the same MindAgent-Boost endpoint, tok-enizer, scheduler, and Ascend transfer implementation. To fit the context limit, we map each group of 64 source blocks to one synthetic block keyed by the group’s last prefix ID. This preserves prefix matches at group bound-aries but can change cache pressure and the locations of gaps in a prefix. Using AISBench [1], we vary the online session count and the limit on requests in flight. For each high-load configuration, we run each policy once on identical in-puts. We use the first 300 seconds of the source timeline for warmup and score all requests due in the next 900 seconds. The 1,200- and 1,400-session workloads contain 12,591 and 15,745 scored requests, respectively. We measure time to first token (TTFT) and end-to-end latency from request readiness to the first and last stream events, respectively. Both include client queueing, and metadata counts as a stream event. 
+
+> 5Ya Zhang, Junyi Zhang, and Yangming Xu
+
+Agent clients 
+
+> OpenAI chat request + session ID Response or event stream
+
+MindAgent-Boost process Inference engine process Local tokenizer 
+
+> Count full prompt blocks
+
+AgentSched / KV Revisit       
+
+> Pool counter 𝐶 and capacity 𝐷
+> Session mark 𝑀 𝑠 , allowance 𝑔 𝑠
+> Check host turnover
+
+Native KV management 
+
+> Prefix lookup and allocation Deduplication and LRU eviction
+
+Offload scheduler 
+
+> Apply the request’s write limit Schedule reads and writes
+
+Forward chat request      
+
+> Allow writes
+> Leave the write limit unchanged
+> Skip if rule is active and 𝐹 𝑖 =0
+> Set the write limit to zero Response or event stream
+> Completed host writes (bytes), sampled every 5 s Transfer jobs Completion
+
+Ascend NPU HBM 
+
+> KV cache
+
+Host DRAM 
+
+> Pinned memory
+> Store if allowed Load on hit
+
+NPU worker 
+
+> Batched KV transfers (DMA)
+
+Figure 3: MindAgent-Boost admits writes, the engine schedules transfers, and the device worker moves KV blocks. Table 3: Ascend NPU results by online sessions, blocks per tier, and limit on requests in flight. Latencies are in ms, with TPOT in ms per token. We compute reductions relative to Native before rounding. 
+
+P95 latency Online Blocks Limit Policy TTFT TPOT End-to-end Prefill tokens 1,200 160 8 Native 10,390.58 55.381 10,689.72 29,124,614 KV Revisit 9,928.41 54.953 10,230.66 27,901,958 
+
+Reduction 4.45% 0.77% 4.29% 4.20% 1,200 512 8 Native 7,838.04 70.169 8,203.82 28,136,198 KV Revisit 7,114.88 65.892 7,453.16 24,842,118 
+
+Reduction 9.23% 6.10% 9.15% 11.71% 1,200 512 10 Native 5,459.73 77.933 5,847.30 27,694,854 KV Revisit 4,395.09 70.777 4,751.09 23,410,822 
+
+Reduction 19.50% 9.18% 18.75% 15.47% 1,400 512 10 Native 9,958.16 77.029 10,337.79 34,468,354 KV Revisit 9,005.82 74.247 9,383.57 31,643,138 
+
+Reduction 9.56% 3.61% 9.23% 8.20% For each eight-token response, time per output token (TPOT) is the interval between the first and last stream events divided by the output length minus one. Prefill counts prompt tokens that miss both caches on the first pass. At 160 blocks per tier, preemptions rose from 35 to 49 including warmup. The logs omit recomputed token counts. End-to-end latency includes recovery, tokeniza-tion, forwarding, and policy costs, which we did not time separately. Across the four configurations in Table 3, KV Re-visit reduced prefill by 4.20–15.47% and P95 end-to-end latency by 4.29–18.75% (Figure 4). The largest gains oc-curred with 1,200 sessions, 512 blocks per tier, and up to ten requests in flight. P95 TTFT fell by 19.50%, P95    
+
+> 6KV Revisit 50 65 80 95 246810 12 End-to-end latency (s)
+
+1,200 / 160 / 8    
+
+> 50 65 80 95
+
+1,200 / 512 / 8    
+
+> 50 65 80 95
+
+1,200 / 512 / 10    
+
+> 50 65 80 95
+
+1,400 / 512 / 10  
+
+> Request percentile
+> Native KV Revisit
+
+Figure 4: End-to-end latency by request percentile. Each panel gives the online session count, capacity per tier, and limit on requests in flight. Dots mark P95. Table 4: Prefill work by DRAM pressure. Pressure is the fraction of full 60-second windows with native turnover 𝜌 (𝑡 ) ≥ 1. We advance the window every five seconds within the scoring period, giving 507 windows per configuration across three traces. 
+
+Pressure Capacity (blocks) Prefill tokens Savings (%) HBM DRAM Sessions Requests Native KV Revisit Saved (%) 100.00 16,384 16,384 200 4,695 539,147,746 434,602,210 104,545,536 19.39 96.84 16,384 16,384 150 3,599 349,141,210 279,196,122 69,945,088 20.03 71.40 16,384 32,768 200 4,695 374,008,930 296,788,066 77,220,864 20.65 47.73 16,384 16,384 100 2,341 146,146,430 120,375,550 25,770,880 17.63 40.24 32,768 32,768 200 4,695 179,761,122 162,479,970 17,281,152 9.61 31.36 16,384 32,768 150 3,599 165,275,994 140,187,610 25,088,384 15.18 7.30 32,768 32,768 150 3,599 76,179,802 75,869,402 310,400 0.41 Pooled 27,223 1,829,661,234 1,509,498,930 320,162,304 17.50 
+
+TPOT by 9.18%, and P95 end-to-end latency by 18.75%, from 5.85 to 4.75 seconds. Neither policy incurred pre-emptions in this configuration. Over the full run, in-cluding warmup, DRAM writes fell from 288,060 to 16,077 blocks. Additional DRAM and HBM hits saved 4,672,768 and 748,416 prefill tokens, respectively. Of the 5,421,184 tokens saved, 1,137,152 came from warmup and 4,284,032 from scored requests. With the same limits, increasing the online popula-tion from 1,200 to 1,400 roughly doubled the median in-put volume between visits. Under KV Revisit, the client recorded 2,727 blocks per interval, up from 1,342. Prefill savings fell from 15.47% to 8.20%, and the reduction in P95 end-to-end latency narrowed from 18.75% to 9.23%. Cache capacity also affected the gains. With 1,200 ses-sions and up to eight requests in flight, KV Revisit cut DRAM writes by about 95% at both cache sizes over the full run. Reducing each tier from 512 to 160 blocks left less room to retain prefixes and lowered the admission cutoff 𝐷 . Including warmup, the number of additional prefix tokens recovered from DRAM fell from 4.19 mil-lion to 1.60 million. For the same 12,591 scored requests, prefill savings shrank from 11.71% to 4.20% and P95 end-to-end latency savings fell from 9.15% to 4.29%. With one run per policy and configuration, we cannot estimate run-to-run variation. On hardware, faster responses can change the order in which sessions return and hence which prefixes compete for space. We use fixed schedules to separate this effect from the impact of write admission. 
+
+> 7Ya Zhang, Junyi Zhang, and Yangming Xu Gap closed 1,728 requests Partial prefix recovery 822 improved, 73 worsened New gap 414 requests Net savings 27,223 requests 0100 200 300 400 Prefill savings (million tokens)
+
++250.21 +112.27 -42.32 320.16 
+
+Figure 5: Prefill savings relative to native offloading across 21 high-contention replays. Prefill was un-changed for 6,972 requests with the same first missing KV block under both policies and for 17,214 with no gap under either policy. Δi < D Δi ≥ D
+
+> 0% 25% 50% 75% 100%
+
+87.3% 34.2% 
+
+(a) Next distance below D     
+
+> Δi<DΔi≥D
+> 0% 25% 50% 75% 100%
+
+26.8% 11.0% 
+
+(b) DRAM blocks read back (native) 
+
+Figure 6: Revisit distance and subsequent reuse. Thin lines compare the two distance groups within each replay. The thick line pools counts across all 21 replays. (a) Fraction of observed next visits with distance below 𝐷 . (b) Fraction of blocks written to DRAM by native offloading that were read back during scoring. 
+
+## 5.2 Prefix reuse under high contention 
+
+We replay three traces at each load level (100, 150, or 200 online sessions sharing a KV cache). We use the orig-inal prompt lengths and simulate KV transfers in the vLLM scheduler, holding request admission and comple-tion times fixed across policies. We vary HBM capacity (16 384 or 32 768 blocks) and DRAM capacity (1, 2, 4, or 8 times HBM). After a 300-second warmup, we score all requests due in the next 900 seconds, including those admitted later. Across 24 configurations and 85,080 request instances per policy, KV Revisit reduced DRAM writes by 45.78% and prefill tokens by 14.14% relative to native offloading. We classify a configuration as high contention if native turnover reached or exceeded one (Equation 3) in at least one 60-second window on each trace. Seven configura-tions met this criterion. Their 21 paired replays cover 4,695 distinct requests, yielding 27,223 scored instances per policy as we vary the cache capacities. Across the remaining 17 configurations, KV Revisit reduced writes by 5.29% and prefill by 2.99%. Under high contention, KV Revisit reduced prefill in 19 of 21 comparisons. Pooled prefill fell by 17.50% (Table 4) and DRAM writes by 57.57%. Restricting the comparison to the 17,848 requests admitted before the scoring window closed yielded 16.78% prefill savings. The 5,303 requests for which KV Revisit suppressed writes accounted for half the blocks written under native offloading. Of those blocks, 95.28% came from returning sessions. 
+
+> 8KV Revisit
+
+HBM hits matched on every request. By Equation 1, all 320 million prefill tokens saved came from longer prefixes recovered from DRAM. To explain how fewer writes enabled more reuse, we located the first block missing from both tiers in each previously seen prefix. This gap prevents vLLM from reusing any later blocks in that prefix. KV Revisit closed 1,728 gaps and introduced 414 (Figure 5). Both policies left a gap on 7,867 requests. Moving the first gap one block later lets vLLM reuse 128 more tokens. KV Revisit moved the gap later on 822 requests and earlier on 73. This partial prefix recovery saved a net 112.27 million prefill tokens, or 35.1% of total savings. 
+
+## 5.3 The value of session history in KV cache admission 
+
+To test whether observed prompt blocks track DRAM demand, we matched completion-to-admission intervals within each native replay. The intervals in each pair had the same number of intervening request admissions and differed in duration by at most 1%. In 2,340 of 3,607 pairs with unequal block counts (64.9%), the interval with more observed prompt blocks also had more DRAM writes. Since admission precedes the next pause, we also tested whether short revisit distances tend to recur. Across 25,001 pairs of consecutive revisit distances, the second fell below 𝐷 in 87.3% of cases when the first was below 𝐷 and 34.2% otherwise (Figure 6a). Native of-floading lets us observe reuse even for writes KV Revisit would suppress. Across 26,517 return visits, vLLM read back 26.8% of blocks written when Δ𝑖 < 𝐷 and 11.0% when Δ𝑖 ≥ 𝐷 (Figure 6b). This pattern held in 18 of 21 replays. Matching native writes by size within each replay left a read-back gap of 10.51 percentage points (23.49% vs. 12.98%). Exact matches covered only 5.45% of blocks written on return visits. A 2% size tolerance raised cov-erage to 61.01% and left a 9.63-point gap. Adding the indicator Δ𝑖 < 𝐷 to a size-based read-back predictor reduced held-out mean squared error by 1.37% overall, with gains on two of three traces. When we controlled for pause length, arrivals, request admissions, and DRAM writes, the indicator reduced error by 4.31%. Both models with these controls still had higher error than the size-only predictor. Even a write that is later read back can displace a more valuable prefix. We therefore compare total prefill under three admission rules on the same 21 schedules, initially with the turnover check disabled. Size permits a write if at most 𝐾 blocks need a new DRAM copy. 
+
+Revisit applies the session rule 𝐹 𝑖 in Equation 4 on every request. Size + Revisit permits up to 𝐾 1 new blocks when 
+
+𝐹 𝑖 = 1 and 𝐾 0 otherwise, with 𝐾 0 ≤ 𝐾 1. Between these limits, session history determines admission. We hold out each trace in turn and minimize prefill on the other two, tuning the write limits per configuration or jointly across all seven. This split tests only the write limits. The distance cutoffs remain fixed at 𝐷 and 2 𝐷 .With per-configuration tuning, Size + Revisit reduced prefill by 21.08% relative to native offloading, compared with 17.48% for Size and 19.30% for Revisit (Table 5). The combined rule saved more prefill than Size on all three held-out traces but exceeded Revisit’s savings only on trace 1. It also increased the number of requests requir-ing more prefill than native from 519 with Size to 527. With limits shared across configurations, Size + Revisit saved 21.28% and Size saved 10.84%. The second tunable limit gives the combined rule extra flexibility, which may explain part of its advantage over Size. We then enabled the turnover check for all three rules and retuned the limits on each training fold. Adding ses-sion history to Size raised pooled prefill savings from 17.98% to 18.09% with per-configuration limits and from 16.65% to 18.27% with shared limits. Revisit with the turnover check is the full KV Revisit policy. It saved 17.50% of prefill tokens. We chose KV Revisit for de-ployment because it can decide before prefix lookup without a tuned write limit. Only KV Revisit and native offloading were tested on hardware. To isolate the effect of each part of the session rule, we disable the turnover check and keep prefix lookup un-changed. Table 6 compares four rules on 4,695 requests with 200 online sessions and 32 768 blocks per tier. Start-ing from native offloading, we suppress writes on first visits, then apply the cutoff on returns, and finally add the one-time allowance. The largest gain came from distinguishing among re-turning sessions. Skipping writes on first visits alone saved 2.73% of prefill tokens. Applying the distance cut-off on returns raised savings to 12.64%, but more requests incurred extra prefill relative to native offloading (159 vs. 18). The one-time allowance reduced that count from 159 to 126. Total DRAM block transfers (writes plus reads) rose from 1,935,143 with the distance cutoff alone to 1,981,935 with the allowance, a 2.42% increase. The al-lowance saved 726,400 tokens on visit 40 alone (Table 2), but gains and losses elsewhere brought the net saving to 280,704 tokens. With the allowance, the distance rule 
+
+> 9Ya Zhang, Junyi Zhang, and Yangming Xu
+
+Table 5: Admission rules with the turnover check disabled. Each trace spans seven configurations. We pool prefill tokens before computing savings relative to native offloading. Writes count DRAM blocks. The last column counts requests with more prefill than native. 
+
+Prefill savings (%) Rule Limits Trace 1 Trace 2 Trace 3 Pooled Writes More prefill Revisit — 17.71 25.01 16.94 19.30 3,618,266 910 Size Per config. 16.86 23.53 12.72 17.48 3,531,754 519 Size + Revisit Per config. 21.86 24.75 15.78 21.08 2,922,304 527 Size Shared 12.89 12.60 4.79 10.84 5,052,487 647 Size + Revisit Shared 21.66 24.81 16.97 21.28 3,000,891 479 
+
+Table 6: Effect of the distance cutoff and allowance with 200 online sessions and 32 768 blocks per tier. Total block transfers equal DRAM writes plus reads. Savings and requests with more prefill are relative to native offloading. 
+
+Rule Writes Reads Prefill tokens Savings More prefill Native 1,603,623 969,874 179,761,122 — —Skip first visit only 1,474,396 1,008,228 174,851,810 2.73% 18 Distance cutoff 787,811 1,147,332 157,046,498 12.64% 159 Distance cutoff + allowance 832,410 1,149,525 156,765,794 12.79% 126 
+
+Table 7: Effect of the turnover check on the same session rule. Savings are relative to native offloading. The last two columns count requests with more prefill than native and sum their extra tokens. The full sweep includes the high-contention subset. 
+
+Savings (%) Extra prefill Configurations Turnover check Writes Prefill Requests Tokens High contention (7) Off 75.57 19.30 910 98,935,808 On 57.57 17.50 487 49,000,192 All (24) Off 64.60 9.60 2,785 321,127,552 On 45.78 14.14 509 51,794,688 suppressed writes for 689 requests that accounted for 52.26% of native writes. Finally, we compare continuous filtering with filter-ing triggered by DRAM turnover (Table 7). Suppressing writes can lower turnover below one. Once filtering expires, new writes can trigger it again. Across the 21 high-contention replays, filtering restarted 90 times dur-ing scoring. The turnover check reduced prefill savings from 19.30% to 17.50% in this subset but preserved useful writes under light load. Across all 24 configurations, the check raised prefill savings from 9.60% to 14.14% and cut the number of requests with extra prefill from 2,785 to 509, at the cost of more DRAM writes. To test sensitivity to the policy parameters, we simu-lated the DRAM cache on the same 72 schedules, holding HBM hits fixed at their native values and varying one parameter at a time. The observation window had the largest effect among the settings tested. Extending it from 30 to 120 seconds raised simulated prefill savings from 11.74% to 17.20%. 
+
+> 10
+
+KV Revisit 
+
+## 6 Conclusion 
+
+On a multi-user Ascend appliance, selective KV writes can preserve longer prefixes for returning agent sessions without increasing NPU HBM or host DRAM capacity. KV Revisit uses the volume of input observed in the same cache pool during a session’s last pause to guide write admission under DRAM pressure. MindAgent-Boost can decline a write before prefix lookup, saving the transfer while leaving the engine’s eviction policy unchanged. KV Revisit reduced prefill work and P95 end-to-end latency in all four high-load configurations tested on Ascend. The high-contention replays traced the prefill savings to longer prefixes recovered from DRAM, with HBM hits unchanged. In the ablations, combining ses-sion history with write size saved more prefill tokens overall than using write size alone. This study is a first step toward serving more online sessions per appliance. We will deploy KV Revisit on production agent appliances and use the session patterns we observe to develop admission policies that adapt to changes in contention. As part of our plan to open-source MindAgent-Boost, we will release the KV Revisit code in the first quarter of 2027. 
+
+## References 
+
+[1] AISBench Authors. 2026. AISBench Benchmark v3.1.0. GitHub revision 19018e9. [2] Kaihua Fu, Yukun Zhou, Chaokun Chang, Yinghao Yu, Luping Wang, Guodong Yang, Jiuchen Shi, Quan Chen, and Wei Wang. 2026. Capture the lifecycle: KV Cache management in ReAct Agents with KVTether. arXiv:2609.39819v1. [3] Shipeng Hu, Guangyan Zhang, Yuqi Zhou, Yaya Wei, Ziyan Zhong, and Jike Chen. 2026. Bidaw: Enhancing Key-Value Caching for Interactive LLM Serving via Bidirectional Computation–Storage Awareness. In 24th USENIX Conference on File and Storage Technologies (FAST ’26) . USENIX Association, Santa Clara, CA, 101–116. [4] Woosuk Kwon, Zhuohan Li, Siyuan Zhuang, Ying Sheng, Lian-min Zheng, Cody Hao Yu, Joseph E. Gonzalez, Hao Zhang, and Ion Stoica. 2023. Efficient Memory Management for Large Lan-guage Model Serving with PagedAttention. In Proceedings of the 29th Symposium on Operating Systems Principles (SOSP ’23) .Association for Computing Machinery, New York, NY, USA, 611–626. [5] Hui Li, Qihui Zhou, Xiao Yan, Shumeng Zhang, Zijie Dai, Zequn Gong, Mingcong Song, Guoping Long, Hongjie Si, and James Cheng. 2026. SARIA: Persistence-Aware KV Caching with Coordinated DRAM–SSD Reload for LLM Agents. arXiv:2610.31169v1. [6] Chaofan Ling, Xuebing Yu, Yingquan Wang, Entong Li, Shi-hao Zhang, Lina Lu, Rongzhao Zhang, Shiliang Fan, Cong Pan, Xianggen Cheng, and Li Zeng. 2026. Coordinated KV Cache Res-idency and Adaptive Prefix Eviction for Agentic LLM Serving. arXiv:2612.16206v1. [7] Karthik Namboori, Agrim Bari, Dhruv Deshmukh, Anjaly Parayil, Ankur Mallick, Sam Jacobs, Spyros Mastorakis, Renee St. Amant, Victor Rühle, and Saravan Rajmohan. 2026. Tandem: Keeping Every Agent Program Fast with Program-Aware KV Reuse. arXiv:2612.14344v1. [8] William Nixon, Muxin Tian, Yunjia Zheng, Haryadi S. Gunawi, and Juncheng Yang. 2026. A Large-Scale Characterization of Human-Driven Agentic Workloads. arXiv:2612.11778. FreeIn-ference Agentic Trace, revision f65ece8. [9] Ruoyu Qin, Zheming Li, Weiran He, Jialei Cui, Feng Ren, Mingx-ing Zhang, Yongwei Wu, Weimin Zheng, and Xinran Xu. 2025. Mooncake: Trading More Storage for Less Computation — A KVCache-centric Architecture for Serving LLM Chatbot. In 23rd USENIX Conference on File and Storage Technologies (FAST ’25) .USENIX Association, Santa Clara, CA, 155–170. [10] Qwen Team. 2024. Qwen2.5 Technical Report. arXiv:2412.15115. Qwen2.5-1.5B-Instruct model card. [11] Kunming Shao, Jierun Chen, Jiangnan Yu, Xiao-Hui Li, Chaofan Tao, Yanli Wang, Huanxin Lin, Kwang-Ting Cheng, Chi Ying Tsui, and Haoli Bai. 2026. EfficientAgent: What Makes KV Cache Offloading Work for Concurrent Agents? arXiv:2609.33762v1. [12] vLLM Project. 2026. vLLM v0.26.0. Offloading scheduler, CPU cache manager, prompt-only default, and CPU policy defaults. [13] Jiahao Wang, Jinbo Han, Xingda Wei, Sijie Shen, Dingyan Zhang, Chenguang Fang, Rong Chen, Wenyuan Yu, and Haibo Chen. 2025. KVCache Cache in the Wild: Characterizing and Optimiz-ing KVCache Cache at a Large Cloud Provider. In 2025 USENIX Annual Technical Conference (USENIX ATC ’25) . USENIX Associ-ation, Boston, MA, 465–482. [14] Tian Xia, Yi Xu, Hanchen Li, Zhifei Li, Xiaokun Chen, Hao Kang, Yifan Qiao, and Ion Stoica. 2026. Idleness is Relative: Exploiting Tool-Call Idle Windows for Offloading in Agentic Systems with MORI. arXiv:2606.00866v2. [15] Zeshen Zhang, Han Zhao, Weihao Cui, Quan Chen, Yu Liu, Yongjun Deng, Jing Yang, Jiuchen Shi, Chen Chen, Youmin Chen, Yu Feng, and Minyi Guo. 2026. From Overloaded to Guaranteed: High-Throughput Multi-SLO Enforcement for LoRA-Assisted On-Premise LLM Deployment. arXiv:2610.04956. [16] Hailiang Zhao, Wenzhuo Qian, Yufei Wang, Xinkui Zhao, Xin Du, Jianwei Yin, and Shuiguang Deng. 2026. Inter-lace: Reclaiming Host KV Cache for LLM Agent Workflows. arXiv:2612.20381v1. 11

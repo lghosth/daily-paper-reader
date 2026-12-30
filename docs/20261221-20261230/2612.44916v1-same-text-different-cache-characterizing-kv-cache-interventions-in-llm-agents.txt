@@ -1,0 +1,753 @@
+Title: Same Text, Different Cache: Characterizing KV Cache Interventions in LLM Agents
+
+URL Source: https://arxiv.org/pdf/2612.44916v1
+
+Published Time: Tue, 29 Dec 2026 07:24:57 GMT
+
+Number of Pages: 12
+
+Markdown Content:
+# Same Text, Different Cache: Characterizing KV Cache Interventions in LLM Agents 
+
+## Arya Raeesi 
+
+Norwegian University of Science and Technology Trondheim, Norway aryar@stud.ntnu.no 
+
+## Isak Olav Sjøberg 
+
+Norwegian University of Science and Technology Trondheim, Norway isakos@stud.ntnu.no 
+
+## Einar Nævdal †
+
+Independent Researcher Noordwijk, Netherlands einar.naevdal@gmail.com 
+
+## Abstract 
+
+The context of a large language model (LLM) agent grows with every tool response. A serving system can free memory by removing the responses the agent has acted on from the key–value (KV) cache. The cache entries of the agent’s own messages stay, and they still depend on what was removed. We introduce a method that replays single LLM calls with different cache contents and measures how the agent’s next action changes, and apply it to three open-weight LLMs on a coding and a search benchmark. Removing up to 81.4% of the context from the cache changes the agent’s next action at least 83.7% less than removing all earlier messages and re-sponses. When the cache is later evicted, recomputing it from only the remaining context gives the first token up to 12.7 times sooner than recomputing it from the full context. Com-pared with the full recomputation, the cheaper one changes the agent’s next action at least 84.9% less than removing all earlier messages and responses. These results suggest that a serving system can remove these tool responses from the cache, keep the agent’s messages, and recompute an evicted cache from the remaining context. We propose the method as a protocol that future work on cache management for LLM agents can use to free GPU memory safely. 
+
+Keywords: LLM serving, LLM agents, KV cache, cache evic-tion, cache recomputation, context management 
+
+## 1 Introduction 
+
+The context of an LLM agent grows with every tool response, and tool responses can come to fill most of it [21, 23, 32]. The agent has already acted on all but the newest. Their KV cache still occupies GPU memory, even while the agent waits for a tool [31]. A serving system can free this memory by removing the responses the agent has acted on from the cache and keeping the rest [8]. What stays may still carry information from what was removed, because the cache entries of the agent’s own mes-sages were computed with these responses in view [8]. In Figure 1, an agent reads a file and then writes that it will fix a bug in it. If the file is removed from the cache, the message 
+
+> †
+
+Currently with the European Space Agency (ESA), European Space Re-search and Technology Centre (ESTEC). This work was conducted indepen-dently and does not represent the views of ESA. (a) The agent reads a file original run its cache is computed from task Fix the bug. agent Open the file.  
+
+> cat models.py
+> tool response agent I found the bug. I will fix it. KV cache on the GPU
+
+(b) File removed from the cache, rest kept three interventions task tool response  
+
+> freed
+> agent agent
+
+(c) File taken out of the text, cache recomputed   
+
+> task tool response
+> freed
+> agent agent
+
+(d) The agent’s messages taken out as well  
+
+> task tool response
+> freed
+> agent
+> freed
+> agent
+> freed
+> same next action?
+
+Figure 1. The question of this paper. In (b) and (c), the agent sees the same messages. Only the cache of its last message differs, which is light green if it was computed with the file in view, and purple if not. Row (d) also removes its messages. keeps the cache entries that were computed with the file in view (b). If the file is instead taken out of the text, as some agent frameworks do [21], the cache of the message is com-puted again without it (c). If the agent’s own messages are removed as well, the information they carry in their text is also lost (d). In (b) and (c), the text is the same, and only the cache differs. This difference matters when a server runs out of memory and evicts the whole cache of a waiting agent. Before the agent can continue, its cache has to be computed again. The server can recompute it from the full original context, in-cluding the removed responses [8], which gives the cache in Figure 1b. It can also recompute it from only the remaining context, which is cheaper and gives the cache in Figure 1c. The cheaper option is safe only if the agent’s next action depends little on the information that is lost. Earlier studies test whether this information matters by comparing accuracy over whole tasks [6, 15, 27]. This com-parison shows whether the outcome of a task changed, and arXiv:2612.44916v1 [cs.OS] 28 Dec 2026 Arya Raeesi, Isak Olav Sjøberg, and Einar Nævdal 
+
+not which of the agent’s actions did. We measure this change and make two contributions 1. The first is a method that re-plays individual LLM calls under four interventions on the cache and measures how the agent’s next action changes. The second is a characterization of three open-weight LLMs on SWE-bench Verified [12] and BrowseComp-Plus [4], a coding and a search benchmark. It asks how much the re-moval changes the next action, whether the cache that stays carries what was removed, and whether recomputing from the remaining context can replace recomputing from the full context. We do not evaluate task success, and a changed action is not necessarily a worse one. 
+
+## 2 Related Work 
+
+(i) Caches of waiting agents. Several systems decide where to keep the KV cache of an agent while a tool runs [14, 18, 31], or schedule whole agent programs instead of separate re-quests [1, 13]. We ask how the agent’s next action changes when such a system evicts a cache from which tool responses were removed. (ii) Removing context. Agent frameworks shorten the text of the context [21, 25], whereas other meth-ods remove entries from the KV cache and keep the rest [7, 8, 22, 30]. These works decide what to remove. We take the removal as given, perform it with AKV [8], and measure how it changes the agent’s next action. (iii) Information in the cache. Models write conclusions about earlier tokens into the cache of later ones [17], and such entries can be re-paired or erased after an edit [19, 35]. We test whether these entries change what an agent does once the earlier tokens are removed from the cache. (iv) Reused and recomputed caches. Recomputing the cache without the original context lowers task accuracy in one study [15] and makes no measur-able difference in others [6, 27]. The closest studies compare reused and fresh caches when one agent reads the cache of another [9, 20, 28]. We consider an agent that continues from its own cache. We also measure what the text of its own messages contributes, which these studies hold fixed. 
+
+## 3 Method 
+
+We consider agents that consist of a model that calls tools in a loop. For each task, we record the trajectory of the agent, meaning the full sequence of model calls and tool responses. We then repeat individual model calls, which we call steps, while changing only the contents of the cache, and compare the next actions of the agent. 
+
+3.1 Four Conditions 
+
+Earlier steps can affect the next action of an agent through the text of its own messages, through the cache of these mes-sages, and through the old tool responses. To separate these contributions, we repeat each step under four conditions: No-History, Recompute, Retain, and Full. No-History  
+
+> 1Code: github.com/raeesiarya/KVInterventions
+
+withholds all three, and each of the others adds one. To de-fine them formally, we first introduce the parts of the context and what it means to drop tokens. 
+
+Context of a step. At step 𝑡 , the agent has written the messages 𝑀 1, . . . , 𝑀 𝑡 −1, including their reasoning and tool calls. Let 𝑅 𝑖 be all tool responses to 𝑀 𝑖 . The agent’s own mes-sages, the old tool responses, and the newest tool response are then 
+
+S𝑡 = 
+
+> 𝑡 −1
+
+⋃︂ 
+
+> 𝑖 =1
+
+𝑀 𝑖 , O𝑡 = 
+
+> 𝑡 −2
+
+⋃︂ 
+
+> 𝑖 =1
+
+𝑅 𝑖 , N𝑡 = 𝑅 𝑡 −1. (1) Together with the instructions and the task P, they form the context of 𝑛 𝑡 tokens (Figure 2, top). Both P and N𝑡 are visible in every condition. The conditions change only the history H𝑡 = S𝑡 ∪ O 𝑡 between them. 
+
+Dropping tokens. Let K ( 𝑋 ) be the cache after processing the tokens 𝑋 in order, each at its position in the full context. It has one entry per token, which consists of the keys and values of that token in all layers. We say that the tokens 𝑌 ⊂
+
+𝑋 are dropped when their entries are removed and all other entries stay unchanged, and write the result as K ( 𝑋 ) \ 𝑌 . If other tokens follow 𝑌 , this differs from computing the cache without 𝑌 ,
+
+K ( 𝑋 ) \ 𝑌 ≠ K ( 𝑋 \ 𝑌 ), (2) because the entries of the later tokens were computed while 
+
+𝑌 was visible and still depend on it. 
+
+Cache under each condition. With the notation above, we define each condition by its cache before the model pro-cesses the newest tool response N𝑡 ,No-History : K (P) (3a) Recompute : K (P ∪ S 𝑡 ) (3b) Retain : K (P ∪ H 𝑡 ) \ O 𝑡 (3c) Full : K (P ∪ H 𝑡 ). (3d) Retain drops the old tool responses O𝑡 from the cache of Full, whereas Recompute computes the cache without them. In both, the agent sees the same tokens at the same positions. They differ only in whether O𝑡 was visible when the cache of the agent’s own messages S𝑡 was computed. 
+
+3.2 Distance Between Actions 
+
+Actions. At step 𝑡 , the model generates its reasoning, fol-lowed by a tool call or a final answer, which we call the action 
+
+𝑎 of the step. The model can choose different actions for the same input. We therefore sample 𝐵 = 16 actions 𝑎 1 
+
+> 𝑐
+
+, . . . , 𝑎 𝐵 𝑐 
+
+at each step under each condition 𝑐 , which makes it unlikely that we miss an action that the model often chooses. 
+
+Similarity of two actions. Two actions can do nearly the same without being identical, such as two commands that read overlapping parts of a file. We therefore compare their words. Let 𝑊 (𝑎 ) be the set of distinct words in the arguments Same Text, Different Cache: Characterizing KV Cache Interventions in LLM Agents 
+
+What the agent has in its context at step 𝑡 
+
+The same step under four conditions, 16 samples each              
+
+> task Fix the bug in one class.
+> P
+> List the files.
+> S𝑡 old names of all files
+> O𝑡
+> Find the class.
+> S𝑡 old its file and line
+> O𝑡
+> Open the file.
+> S𝑡 old code of the class
+> O𝑡
+> Now I will check its parent class.
+> S𝑡 newest code above the class
+> N𝑡
+> KV cache on the GPU always visible history H𝑡 , the only part that the four conditions change always visible agent
+> 𝑎 ∼𝑝 𝑐 (· | 𝑡 )
+> next action
+
+𝑎 = ?
+
+No-History K ( P )      
+
+> task and newest tool response find class (all files) 13 find class (its file) 0find other code 0other 3distance
+
+𝑑 No-History ,Full (𝑡 ) = 0.28 Recompute K ( P ∪ S 𝑡 )      
+
+> + text of the agent’s messages find class (all files) 4find class (its file) 9find other code 0other 3distance
+
+𝑑 Recompute ,Full (𝑡 ) = 0.10 Retain K ( P ∪ H 𝑡 ) \ O 𝑡       
+
+> + cache from the original run find class (all files) 0find class (its file) 0find other code 14 other 2distance
+
+𝑑 Retain ,Full (𝑡 ) = 0.05 Full K ( P ∪ H 𝑡 )      
+
+> + responses of the tools find class (all files) 0find class (its file) 0find other code 13 other 3distance
+
+𝑑 Full ,Full (𝑡 ) = 0
+
+Δtext (𝑡 ) = 0.28 − 0.10 = 0.18 Δcache (𝑡 ) = 0.10 − 0.05 = 0.05 Δresp. (𝑡 ) = 0.05 
+
+Figure 2. An example step. Top: the agent has found the class with the bug and wants to check its parent class. Its next action 
+
+𝑎 is sampled from 𝑝 𝑐 (· | 𝑡 ), the probabilities of all possible actions at step 𝑡 under condition 𝑐 . Bottom: we sample 16 actions under each condition. Dark bars are the counts under each condition, and the light bars behind them are the counts under Full. Under Recompute, 13 of the 16 actions search again for code that the agent has already found. Under Retain, 14 move on to other code, and under Full, 13 do. Messages with a dashed outline are hidden from the model in that condition. The blocks below each message are its cache. Light green means that it was computed while old tool responses were visible, as the green arrows show. of a tool call or in the text of a final answer, where words from a tool call and words from a final answer count as different. The similarity of two actions is the share of their words that occur in both, which is the Jaccard index [3], 
+
+𝑠 (𝑎, 𝑎 ′) = |𝑊 (𝑎 ) ∩ 𝑊 (𝑎 ′)| |𝑊 (𝑎 ) ∪ 𝑊 (𝑎 ′)| . (4) 
+
+Distance between two conditions. The mean similarity between the actions under conditions 𝑐 and 𝑐 ′ is 
+
+𝑚 𝑐,𝑐 ′ (𝑡 ) = 1
+
+𝐵 (𝐵 − 1)
+
+> 𝐵
+
+∑︁ 
+
+> 𝑖,𝑗 =1
+> 𝑖 ≠𝑗
+
+𝑠 (︁ 𝑎 𝑖 𝑐 , 𝑎 𝑗 𝑐 ′)︁ . (5) Following [10], we define the distance between the two con-ditions as 
+
+𝑑 𝑐,𝑐 ′ (𝑡 ) = 12(︁ 𝑚 𝑐,𝑐 (𝑡 ) + 𝑚 𝑐 ′,𝑐 ′ (𝑡 ))︁ − 𝑚 𝑐,𝑐 ′ (𝑡 ). (6) The first two terms account for the variation from sampling within each condition. The distance is at most 1, and close to 0 if both conditions lead to the same actions equally often. As a reference for how large a distance is, we use 
+
+𝑑 No-History ,Full (𝑡 ), where the agent has lost its whole history. 
+
+3.3 Three Parts of the History 
+
+We define the contribution of the text, the cache, and the old tool responses as the decrease in distance from Full when each is added, 
+
+Δtext (𝑡 ) = 𝑑 No-History ,Full (𝑡 ) − 𝑑 Recompute ,Full (𝑡 ) (7a) 
+
+Δcache (𝑡 ) = 𝑑 Recompute ,Full (𝑡 ) − 𝑑 Retain ,Full (𝑡 ) (7b) 
+
+Δresp. (𝑡 ) = 𝑑 Retain ,Full (𝑡 ). (7c) The three parts add up to 𝑑 No-History ,Full (𝑡 ). Each part de-pends on what was added before it, and a different order could give different values. We report the means over the set T of measured steps with at least one old tool response. Appendix C defines all reported quantities. 
+
+3.4 Restoring an Evicted Cache 
+
+Two ways to restore. We say that a cache is evicted when all of its entries are removed, for example to free memory while the agent waits for a tool. The cache then has to be computed again before the agent can continue. If old tool re-sponses O𝑡 had been dropped from it, the server can restore it in two ways. An exact restore processes the whole con-text before the newest tool response N𝑡 and drops O𝑡 again, Arya Raeesi, Isak Olav Sjøberg, and Einar Nævdal 
+
+which gives the cache of Retain (Equation 3c). A cheaper al-ternative is a prefill, which processes only the visible tokens and skips O𝑡 . It gives the cache Prefill : ˜K (P ∪ S 𝑡 ), (8) where ˜K ( 𝑋 ) is the cache after processing the tokens 𝑋 in order, numbered consecutively instead of by their positions in the full context. Prefill differs from Recompute only in these positions. We keep Recompute as a control, because it has the same positions as Retain and therefore differs from it only in the cache. 
+
+Restore error. We define the restore error as the distance between Prefill and Retain (Equation 6), averaged over the measured steps T ,
+
+𝜀 = 1
+
+|T | ∑︁ 𝑡 ∈ T 
+
+𝑑 Prefill ,Retain (𝑡 ). (9) An error close to 0 means that the server can use the prefill with little effect on the next action. 
+
+## 4 Results 
+
+4.1 Experimental Setup 
+
+Models. We use three open-weight models that reason be-fore they act: gpt-oss-20b (henceforth gpt-oss) 2 [2], Qwen3-30B-A3B-Thinking-2507 (henceforth Qwen3) 3 [33], and Tongyi-DeepResearch-30B-A3B (henceforth Tongyi) 4 [29]. gpt-oss has 21B parameters and 24 layers, and is trained to browse the web, run Python code, and call functions defined by a developer [2]. Two architectural properties concern the cache. First, every second layer attends only to the latest 128 tokens, and only the other 12 layers can read older messages. Second, its position embeddings are rescaled from an original context of 4,096 tokens to 131,072 [2]. Dropping old tool responses leaves gaps between the positions of the visible tokens, and the rescaling may affect how the model handles them. Qwen3 and Tongyi use a different architecture, with 30.5B parameters and 48 layers [33]. All of these layers attend to the whole context, and the position embeddings are not rescaled. The two models differ in what they were trained to do. Qwen3 is a general model for mathematics, science, coding, and tool use. Tongyi starts from the base model of Qwen3-30B-A3B and is trained to answer questions by searching the web. Its training includes contexts of up to 128K tokens and examples in which a summary replaces the older tool responses [29]. Tongyi has therefore been trained to act without these responses, which the reports on the other two models do not describe.    
+
+> 2Model: huggingface.co/openai/gpt-oss-20b
+> 3Model: huggingface.co/Qwen/Qwen3-30B-A3B-Thinking-2507
+> 4Model: huggingface.co/Alibaba-NLP/Tongyi-DeepResearch-30B-A3B
+
+Table 1. The measured steps. Context is the median context length in tokens, and 𝜋 is the share of all tokens that lies in old tool responses (Equation 10).                                
+
+> Benchmark Model Tasks Steps Context 𝜋
+> SWE-bench Verified gpt-oss 25 246 11,429 58.9% Qwen3 25 134 8,643 12.0% Tongyi 25 237 13,418 34.8% BrowseComp-Plus gpt-oss 25 247 48,008 81.4% Qwen3 25 510,886 28.5% Tongyi 25 158 23,359 68.1%
+
+Benchmarks. We choose one benchmark for coding and one for search. Tongyi is trained for search, whereas Qwen3 has the same architecture without this training. Comparing the two lets us ask whether the training changes how much the next action depends on the cache. gpt-oss is trained both to run code and to browse the web, and lets us test whether we see the same results in a model with a different architecture. SWE-bench Verified 5 [12, 24] contains 500 issues from Python repositories on GitHub. The model works in a shell, and the tool responses are mostly code and the output of com-mands. A response can become outdated when the model edits the file that it shows. BrowseComp-Plus 6 [4] contains 830 questions over a fixed corpus of about 100,000 documents. The model searches this corpus, and the tool responses are passages from the documents. Since the corpus is fixed, these passages stay valid throughout the task. Appendix B de-scribes the agents. 
+
+Tasks and steps. Each model attempts the same 25 ran-dom tasks from each benchmark, and we record one tra-jectory (all model calls and tool responses) per task. The first steps (single model calls) have no old tool responses O𝑡 
+
+(those before the newest one). We leave them out, because Retain and Full are then the same, and measure up to 10 random steps from the rest of each trajectory. Without this limit, the tasks with the longest trajectories would have the most weight in the means. Table 1 reports the number of measured steps and the share of their context that consists of old tool responses, 
+
+𝜋 =∑︁ 𝑡 ∈ T |O 𝑡 |∑︁   
+
+> 𝑡 ∈ T
+
+𝑛 𝑡 
+
+. (10) On BrowseComp-Plus, Qwen3 usually answers after at most one round of searches. This leaves only 5 steps, and we draw no conclusions from them. 
+
+Recording and replay. We record the trajectories with vLLM [16], which serves the agents unmodified and returns                
+
+> 5Benchmark: github.com/SWE-bench/SWE-bench
+> 6Benchmark: github.com/texttron/BrowseComp-Plus Same Text, Different Cache: Characterizing KV Cache Interventions in LLM Agents
+> (a) SWE-bench Verified (b) BrowseComp-Plus
+> gpt-oss
+> Qwen3
+> Tongyi
+> gpt-oss
+> Qwen3
+> Tongyi
+> 00.20 0.40 0.60 distance from Full
+> 88.5% 71.5% 95.5% 95.0% 89.1% 85.7% 89.3% 73.1% 99.6% ∗99.3% ∗
+> 83.7% 78.7%
+> Full Retain No-History recovered from text
+
+Figure 3. Distance from Full (Equation 6) under No-History (open marker) and under Retain (filled marker). Each large marker is the mean over all measured steps, and each small dot is the mean over the steps of one trajectory (Equation 13). Bands are 95% confidence intervals (Equa-tion 24). The right columns give the share of the distance of No-History that Retain recovers, and the share of the text part Δtext (Equation 14). ∗ Qwen3 on BrowseComp-Plus has 5 measured steps. the exact tokens of every model call. We replay these to-kens in AKV [8], a system built on SGLang [36] that can drop chosen tokens from the KV cache of an agent and keep the rest unchanged, as Retain requires. All conditions, in-cluding Full, are replayed in AKV, and their comparison therefore does not depend on the system used for recording. Appendix B gives all settings. 
+
+4.2 How Much Does a Drop Change the Next Action? 
+
+We first ask what a drop costs. Retain drops all old tool responses and keeps the rest of the cache, and we measure its distance from Full. For scale, we use the distance of No-History, where the agent has lost its whole history (Section 3.2). Figure 3 gives both. 
+
+Dropping the old tool responses changes the next ac-tion little. For gpt-oss on BrowseComp-Plus, although a drop removes 81.4% of the context (Table 1), Retain recov-ers 89.3% of the distance of No-History. The same pattern appears on SWE-bench Verified and for the other models, whose architecture differs from that of gpt-oss, as described in Section 4.1. The recovered share is lowest for Tongyi on BrowseComp-Plus, with 83.7%. For models of similar size and architecture, a server can therefore expect to free the cache of the old tool responses at a small cost to the agent’s next action. Most of this cost comes from the few latest tool responses, as the ablation in Appendix A.1 shows. Appen-dix A.3 reports how much memory a drop frees. 
+
+Most of this recovery comes from the text of the agent’s own messages. For gpt-oss on BrowseComp-Plus, the 89.3% that Retain recovers consists of 73.1% from the text part Δtext 
+
+and 16.2% from the cache part Δcache (Equation 7). Section 4.3 examines the cache part. The text part is at least 71.5% for             
+
+> (a) SWE-bench Verified (b) BrowseComp-Plus
+> gpt-oss
+> Qwen3
+> Tongyi
+> gpt-oss
+> Qwen3
+> Tongyi
+> 00.03 0.06 cache part Δcache
+> 0.041 0.008 0.002 −0.002 0.010 0.016 0.020 0.004 0.001 ∗0.007 ∗
+> 0.014 0.034
+> recomputing closer Retain closer Recompute Prefill
+
+Figure 4. The cache part Δcache (Equation 7b) with Recom-pute (open marker) and with Prefill in its place (filled marker). Each marker is the mean over all measured steps (Equation 13), and each line is its 95% confidence interval (Equation 24). To the right of zero, Retain is closer to Full than the recomputed cache. The gray band is the confidence interval of the distance between two samples of Full (Equa-tion 25). The right columns give both values. ∗ Qwen3 on BrowseComp-Plus has 5 measured steps. every model and benchmark. These parts are consistent with an agent that writes into its messages what it takes from a response, since the messages include its reasoning and its tool calls. In short, this indicates that the agent’s own messages are the part of the history that a server has to keep for models similar to the three we measure. 
+
+4.3 Does the Retained Cache Carry What Was Dropped? 
+
+The previous experiment leaves the cache part Δcache , and we next ask what it consists of. Figure 4 compares Retain with a cache recomputed at the original positions (Recompute) and at consecutive positions (Prefill, see Section 3.4). 
+
+What the agent has not written down is lost with the drop. We test the case of Figure 1 directly, meaning that an old tool response contains a code and the agent’s own message says only that it will submit this code. The newest tool response then asks for it. After the drop, the code is no longer visible, and only the cache of the agent’s message was computed with it in view. Under Full, all three models submit the right code in at least 99% of 400 outputs. Under Retain, none of the 400 outputs contains it (Appendix B). The retained cache of a message thus does not let the agent reproduce a detail that the message leaves out. The same holds in the steps from the benchmarks, as Appendix A.2 shows. 
+
+The positions of the tokens can change the next ac-tion more than the content of the cache. For gpt-oss on BrowseComp-Plus, the cache part Δcache is 0.020 with Re-compute, which is the 16.2% of the previous experiment, and 0.004 with Prefill. The two differ only in the positions of the tokens (Section 3.4). Recompute leaves gaps where the Arya Raeesi, Isak Olav Sjøberg, and Einar Nævdal 
+
+Table 2. Restoring an evicted cache exactly (open marker) or with a prefill (filled marker). The first columns give the TTFT as the median over the timed steps (Equation 16), which Appendix B specifies, and the factor between the two (Equa-tion 17). The last columns give the restore error 𝜀 (Equation 9) with its 95% confidence interval (Equation 24), and as a share of the distance of No-History. ↓ marks columns where a lower value is better. ∗ Qwen3 on BrowseComp-Plus has 5 measured steps. Its restore error is negative because the esti-mate of a distance (Equation 6) can fall below 0.                                          
+
+> TTFT (s) ↓Restore error 𝜀 ↓
+> Model 1 s 10 s exact prefill distance share
+> SWE-bench Verified
+> gpt-oss 3.5 ×2.01 0.58 0.017 [0.013, 0.023] 7.2%
+> Qwen3 1.2 ×0.57 0.49 0.007 [0.002, 0.013] 2.0%
+> Tongyi 1.7 ×2.65 1.55 0.018 [0.008, 0.031] 6.2%
+> BrowseComp-Plus
+> gpt-oss 12.7 ×14.06 1.11 0.014 [0.010, 0.018] 10.9%
+> Qwen3 1.5 ×0.69 0.46 −0.008 [−0.013, −0.003] −2.3% ∗
+> Tongyi 4.8 ×1.98 0.41 0.041 [0.025, 0.060] 15.1%
+
+dropped responses were, and most of the cache part disap-pears once the gaps do. The same appears on SWE-bench Verified. We suspect that the rescaled position embeddings of gpt-oss (Section 4.1) cause this; however, we have not tested it. Tongyi on BrowseComp-Plus shows the opposite, and its cache part rises from 0.014 to 0.034. Qwen3 shows neither effect, and its cache part is 0.002 with Recompute and −0.002 with Prefill on SWE-bench Verified. As stated in Section 4.1, Qwen3 on BrowseComp-Plus has only 5 measured steps, and we therefore draw no conclusions from them. Together, these results show that a server that recomputes a cache has to choose the positions of the remaining tokens for each model. 
+
+4.4 Can a Prefill Replace an Exact Restore? 
+
+This experiment turns from a drop to an eviction, after which the server restores the cache exactly or with a prefill, as defined in Section 3.4. Table 2 gives the time to first token (TTFT) of both restores and the restore error 𝜀 .
+
+After an eviction, a prefill lets the agent continue up to 12.7 times sooner. For gpt-oss on BrowseComp-Plus, the first token arrives after 1.11 s with the prefill and after 14.06 s with the exact restore. The prefill is faster for every model and benchmark. The gain is smallest for Qwen3 on SWE-bench Verified, with a factor of 1.2, where old tool responses hold only 12.0% of the context. Across the models and benchmarks, the factor grows with the share 𝜋 of old tool responses in Table 1: the more of the context they hold, the more time a prefill saves. This saving has a price in the next action, which the restore error 𝜀 measures. 
+
+The prefill changes the next action about as much as the drop itself. For gpt-oss on BrowseComp-Plus, where the prefill saves the most time, the restore error 𝜀 is 0.014, which is 10.9% of the distance of No-History. The drop itself costs 10.7%, as the first experiment shows. The restore error is more than the cache part of 0.004 in the previous experiment, because it is the distance between the two caches themselves, and two caches can be equally far from Full and still lead to different actions. A larger saving does not come with a larger restore error: Tongyi on the same benchmark saves less time and has the largest restore error, 0.041. For models such as the three we measure, a server can thus restore an evicted cache with a prefill. The agent waits less, and its next action changes about as much as the drop had already changed it. 
+
+## 5 Conclusion 
+
+We introduced a method that replays single LLM calls with different cache contents and measures how the agent’s next action changes, and applied it to gpt-oss, Qwen3, and Tongyi on SWE-bench Verified and BrowseComp-Plus. With up to 81.4% of the context dropped from the cache, the next action changes at least 83.7% less than when the whole history is lost. Most of this comes from the text of the agent’s own messages, and a detail that the agent has not written down is lost with the drop. After an eviction, a prefill reduces the TTFT by a factor of up to 12.7. Compared with an exact restore, it changes the next action at least 84.9% less than when the whole history is lost. For models similar to these three, this indicates that a serving system can drop old tool responses from the cache, keep the agent’s own messages, and restore an evicted cache with a prefill. More generally, our method can measure how the next action changes for other models and cache policies before they are deployed. 
+
+Limitations and future work. We compare single ac-tions and do not measure whether the agent solves its task. We use 25 tasks per benchmark and three models with 21B to 30.5B parameters in one serving system, and the results may differ for other tasks, models, and systems. Qwen3 has only 5 measured steps on BrowseComp-Plus. Its results there-fore rest on SWE-bench Verified, and we cannot compare it with Tongyi on search. A natural next step is to drop tool responses throughout a task and let the agent continue to the end, which would show whether small changes in single actions add up. 
+
+Author Statements 
+
+Contributions. All authors developed the research ques-tions and wrote the paper. Arya Raeesi implemented the code and ran the experiments. 
+
+Use of AI tools. We used generative AI tools to search for related work, to write and debug code, to draft and edit the text, and to draw the figures. We have reviewed all AI-assisted work and take responsibility for the final content of this work. Same Text, Different Cache: Characterizing KV Cache Interventions in LLM Agents 
+
+## References 
+
+[1] Sami Abuzakuk, Anne-Marie Kermarrec, Palak, Rafael Pires, Rishi Sharma, and Martijn de Vos. 2026. Orbit: Efficient Agentic Inference using Priority Scheduling. In Proceedings of the Sixth European Work-shop on Machine Learning and Systems, EuroMLSys 2026, Edinburgh, Scotland, UK, April 27-30, 2026 . ACM, 386–396. doi: 10.1145/3805621. 3807661 
+
+[2] Sandhini Agarwal, Lama Ahmad, Jason Ai, Sam Altman, Andy Apple-baum, Edwin Arbus, Rahul K. Arora, Yu Bai, Bowen Baker, Haiming Bao, Boaz Barak, Ally Bennett, Tyler Bertao, Nivedita Brett, Eugene Brevdo, Greg Brockman, Sebastien Bubeck, Che Chang, Kai Chen, Mark Chen, Enoch Cheung, Aidan Clark, Dan Cook, Marat Dukhan, Casey Dvorak, Kevin Fives, Vlad Fomenko, Timur Garipov, Kristian Georgiev, Mia Glaese, Tarun Gogineni, Adam Goucher, Lukas Gross, Katia Gil Guzman, John Hallman, Jackie Hehir, Johannes Heidecke, Alec Helyar, Haitang Hu, Romain Huet, Jacob Huh, Saachi Jain, Zach Johnson, Chris Koch, Irina Kofman, Dominik Kundel, Jason Kwon, Volodymyr Kyrylov, Elaine Ya Le, Guillaume Leclerc, James Park Lennon, Scott Lessans, Mario Lezcano-Casado, Yuanzhi Li, Zhuohan Li, Ji Lin, Jordan Liss, Lily (Xiaoxuan) Liu, Jiancheng Liu, Kevin Lu, Chris Lu, Zoran Martinovic, Lindsay McCallum, Josh McGrath, Scott McKinney, Aidan McLaughlin, Song Mei, Steve Mostovoy, Tong Mu, Gideon Myles, Alexander Neitz, Alex Nichol, Jakub Pachocki, Alex Paino, Dana Palmie, Ashley Pantuliano, Giambattista Parascandolo, Jongsoo Park, Leher Pathak, Carolina Paz, Ludovic Peran, Dmitry Pimenov, Michelle Pokrass, Elizabeth Proehl, Huida Qiu, Gaby Raila, Filippo Raso, Hongyu Ren, Kimmy Richardson, David Robinson, Bob Rotsted, Hadi Salman, Suvansh Sanjeev, Max Schwarzer, D. Sculley, Harshit Sikchi, Kendal Simon, Karan Singhal, Yang Song, Dane Stuckey, Zhiqing Sun, Philippe Tillet, Sam Toizer, Foivos Tsimpourlas, Nikhil Vyas, Eric Wallace, Xin Wang, Miles Wang, Olivia Watkins, Kevin Weil, Amy Wendling, Kevin Whinnery, Cedric Whitney, Hannah Wong, Lin Yang, Yu Yang, Michihiro Yasunaga, Kristen Ying, Wojciech Zaremba, Wenting Zhan, Cyril Zhang, Brian Zhang, Eddie Zhang, and Shengjia Zhao. 2025. gpt-oss-120b & gpt-oss-20b Model Card. arXiv:2508.10925 [cs.CL] https://arxiv.org/abs/2508.10925 
+
+[3] Mathieu Bouchard, Anne-Laure Jousselme, and Pierre-Emmanuel Doré. 2013. A proof for the positive definiteness of the Jaccard index matrix. International Journal of Approximate Reasoning 54, 5 (2013), 615–626. doi: 10.1016/j.ijar.2013.01.006 
+
+[4] Zijian Chen, Xueguang Ma, Shengyao Zhuang, Ping Nie, Kai Zou, Sahel Sharifymoghaddam, Andrew Liu, Joshua Green, Kshama Patel, Ruoxi Meng, Mingyi Su, Yanxi Li, Haoran Hong, Xinyu Shi, Xuye Liu, Hosna Oyarhoseini, Nandan Thakur, Crystina Zhang, Luyu Gao, Wenhu Chen, and Jimmy Lin. 2026. BrowseComp-Plus: A Fair and Disentangled Evaluation Benchmark for Deep Search Agents. In Pro-ceedings of the 64th Annual Meeting of the Association for Computational Linguistics (Volume 1: Long Papers) , Maria Liakata, Viviane P. Moreira, Jiajun Zhang, and David Jurgens (Eds.). Association for Computa-tional Linguistics, San Diego, California, United States, 22349–22370. ISBN 979-8-89176-390-6. doi: 10.18653/v1/2026.acl-long.1023 
+
+[5] A. Colin Cameron and Douglas L. Miller. 2015. A Practitioner’s Guide to Cluster-Robust Inference. Journal of Human Resources 50, 2 (2015), 317–372. doi: 10.3368/jhr.50.2.317 
+
+[6] Alessio Devoto, Avinash Vem, Tara Safavi, Sanjay Kariyappa, Yu-Hsuan Tseng, Paul Furgale, and Ricardo Silveira Cabral. 2026. Letting Models Manage Their Own Context: Where We Stand. arXiv:2611.34147 [cs.AI] https://arxiv.org/abs/2611.34147 
+
+[7] Boyu Feng, Jiahong Liu, Yifan Li, Wenhao Yu, Zexuan Qiu, Yuliang Sun, Ming Shen, Xiang Li, Quanyu Dai, and Irwin King. 2026. StepKV: Step-Aware KV Cache Compression for LLM Agents. CoRR abs/2609.22158 (2026). arXiv:2609.22158 doi: 10.48550/ARXIV.2609.22158 
+
+[8] Tianyu Fu, Ruoxi Wang, Zihan Min, Zhongqi Ren, Zhihao Li, Tengx-uan Liu, Shengxu Mu, Hanling Zhang, and Yu Wang. 2026. Cache Engineering for Agents. CoRR abs/2610.28577 (2026). arXiv:2610.28577 doi: 10.48550/ARXIV.2610.28577 
+
+[9] Yingsheng Geng, Yuchong Gao, Weihong Wu, Guyue Liu, and Jiang Liu. 2026. RelayCaching: Accelerating LLM Collaboration via De-coding KV Cache Reuse. In Proceedings of the 43rd International Con-ference on Machine Learning (Proceedings of Machine Learning Re-search, Vol. 306) , Tong Zhang, Miroslav Dudik, Martin Jaggi, Alekh Agarwal, Sharon Li, Dale Schuurmans, Jerry Zhu, Felix Berkenkamp, Hanze Dong, and Alberto Bietti (Eds.). PMLR, 34524–34543. https: //proceedings.mlr.press/v306/geng26a.html 
+
+[10] Arthur Gretton, Karsten M. Borgwardt, Malte J. Rasch, Bernhard Schölkopf, and Alexander Smola. 2012. A Kernel Two-Sample Test. 
+
+Journal of Machine Learning Research 13, 25 (2012), 723–773. http: //jmlr.org/papers/v13/gretton12a.html 
+
+[11] Tim C. Hesterberg. 2015. What Teachers Should Know About the Bootstrap: Resampling in the Undergraduate Statistics Curriculum. 
+
+The American Statistician 69, 4 (2015), 371–386. doi: 10.1080/00031305. 2015.1089789 
+
+[12] Carlos E. Jimenez, John Yang, Alexander Wettig, Shunyu Yao, Kexin Pei, Ofir Press, and Karthik R. Narasimhan. 2024. SWE-bench: Can Language Models Resolve Real-world Github Issues?. In The Twelfth International Conference on Learning Representations, ICLR 2024, Vi-enna, Austria, May 7-11, 2024 . OpenReview.net. https://openreview. net/forum?id=VTF8yNQM66 
+
+[13] Hao Kang, Ziyang Li, Weili Xu, Xinyu Yang, Yinfang Chen, Junxiong Wang, Beidi Chen, Tushar Krishna, Chenfeng Xu, and Simran Arora. 2026. ThunderAgent: A Fast, Simple, and Program-Aware Agentic Inference System. In Proceedings of the 43rd International Conference on Machine Learning (Proceedings of Machine Learning Research, Vol. 306) ,Tong Zhang, Miroslav Dudik, Martin Jaggi, Alekh Agarwal, Sharon Li, Dale Schuurmans, Jerry Zhu, Felix Berkenkamp, Hanze Dong, and Alberto Bietti (Eds.). PMLR, 55630–55657. https://proceedings.mlr. press/v306/kang26j.html 
+
+[14] Hao Kang, Weili Xu, Ziyang Li, Zheng Du, Hanchen Li, Tian Xia, Song Bian, Tushar Krishna, Huizi Mao, Ion Stoica, and Song Han. 2026. Evolving Infra: Agent-Adaptive LLM Serving at Scale. arXiv:2611.12304 [cs.DC] https://arxiv.org/abs/2611.12304 
+
+[15] Vasilis Kontonis, Yuchen Zeng, Shivam Garg, Lingjiao Chen, Hao Tang, Ziyan Wang, Ahmed Awadallah, Eric Horvitz, John Langford, and Dimitris Papailiopoulos. 2026. MEMENTO: Teaching LLMs to Manage Their Own Context. CoRR abs/2604.09852 (2026). arXiv:2604.09852 doi: 10.48550/ARXIV.2604.09852 
+
+[16] Woosuk Kwon, Zhuohan Li, Siyuan Zhuang, Ying Sheng, Lianmin Zheng, Cody Hao Yu, Joseph Gonzalez, Hao Zhang, and Ion Stoica. 2023. Efficient Memory Management for Large Language Model Serving with PagedAttention. In Proceedings of the 29th Symposium on Operating Systems Principles, SOSP 2023, Koblenz, Germany, October 23-26, 2023 , Jason Flinn, Margo I. Seltzer, Peter Druschel, Antoine Kaufmann, and Jonathan Mace (Eds.). ACM, 611–626. doi: 10.1145/ 3600006.3613165 
+
+[17] Bojie Li. 2026. Models Take Notes at Prefill: KV Cache Can Be Editable and Composable. CoRR abs/2606.17107 (2026). arXiv:2606.17107 doi: 10. 48550/ARXIV.2606.17107 
+
+[18] Hanchen Li, Runyuan He, Qiuyang Mang, Qizheng Zhang, Huanzhi Mao, Xiaokun Chen, Hangrui Zhou, Huanchen Zhang, Alvin Cheung, Joseph Gonzalez, and Ion Stoica. 2025. Continuum: Efficient and Robust Multi-Turn LLM Agent Scheduling with KV Cache Time-to-Live. CoRR abs/2511.02230 (2025). arXiv:2511.02230 doi: 10.48550/ ARXIV.2511.02230 
+
+[19] Mufei Li, Shikun Liu, Dongqi Fu, Haoyu Wang, Yinglong Xia, Hong Li, Hong Yan, and Pan Li. 2026. KVEraser: Learning to Steer KV Cache for Efficient Localized Context Erasing. CoRR abs/2606.17034 (2026). arXiv:2606.17034 doi: 10.48550/ARXIV.2606.17034 Arya Raeesi, Isak Olav Sjøberg, and Einar Nævdal 
+
+[20] Sichu Liang, Zhenglin Wang, Jiajia Chu, Pengfei Xia, Hui Zang, and Deyu Zhou. 2026. When KV Cache Reuse Fails in Multi-Agent Systems: Cross-Candidate Interaction is Crucial for LLM Judges. In Proceed-ings of the 64th Annual Meeting of the Association for Computational Linguistics (Volume 1: Long Papers), ACL 2026, San Diego, California, United States, July 2-7, 2026 , Maria Liakata, Viviane P. Moreira, Jia-jun Zhang, and David Jurgens (Eds.). Association for Computational Linguistics, 7205–7230. doi: 10.18653/V1/2026.ACL-LONG.327 
+
+[21] Tobias Lindenbauer, Igor Slinko, Ludwig Felder, Egor Bogomolov, and Yaroslav Zharov. 2025. The Complexity Trap: Simple Observation Masking Is as Efficient as LLM Summarization for Agent Context Management. CoRR abs/2508.21433 (2025). arXiv:2508.21433 doi: 10. 48550/ARXIV.2508.21433 
+
+[22] Taowen Tony Liu, Jeffrey T. H. Wong, Can Xiao, Bowen Yang, Hao Mark Chen, and Yiren Zhao. 2026. AgentKV: Phase-Aware KV Eviction for Agentic LLMs. In Proceedings of the 2026 Conference on Em-pirical Methods in Natural Language Processing, EMNLP 2026, Budapest, Hungary, October 24-29, 2026 , Hung-Yi Lee, Sunipa Dev, Junyi Jessy Li, and Desmond Elliott (Eds.). Association for Computational Linguistics, 57169–57184. https://aclanthology.org/2026.emnlp-main.2514/ 
+
+[23] Yuetong Liu, Zhehao Zhou, Yitong Zhang, Haorui Chen, and Jia Li. 2026. Tools Need Not Speak in Text: Latent Context Compression for Agents. arXiv:2611.06500 [cs.AI] https://arxiv.org/abs/2611.06500 
+
+[24] OpenAI. 2024. Introducing SWE-bench Verified. https://openai.com/ index/introducing-swe-bench-verified/ .[25] Mofasshara Rafique and Laurent Bindschaedler. 2026. ClawVM: Harness-Managed Virtual Memory for Stateful Tool-Using LLM Agents. In Proceedings of the Sixth European Workshop on Machine Learning and Systems, EuroMLSys 2026, Edinburgh, Scotland, UK, April 27-30, 2026 . ACM, 1–12. doi: 10.1145/3805621.3807648 
+
+[26] Stephen Robertson and Hugo Zaragoza. 2009. The Probabilistic Rel-evance Framework: BM25 and Beyond. Foundations and Trends in Information Retrieval 4, 1-2 (09 2009), 1–174. doi: 10.1561/1500000019 
+
+[27] Rulin Shao, Shannon Zejiang Shen, Junjie Oscar Yin, Yuetai Li, Min-heng Wang, Hamish Ivison, Radha Poovendran, Nathan Lambert, Teng Xiao, Mike Lewis, Wen-tau Yih, Luke Zettlemoyer, and Pang Wei Koh. 2026. Context Language Models. CoRR abs/2609.37725 (2026). arXiv:2609.37725 doi: 10.48550/ARXIV.2609.37725 
+
+[28] Gurjot Singh, Shreyas Mahajan, Ishpuneet Singh, and Maninder Singh. 2026. Fast but Forgetful: Cross-Agent KV Reuse Breaks Decision Fidelity in LLM Security Review. arXiv:2612.03697 [cs.CR] https: //arxiv.org/abs/2612.03697 
+
+[29] Tongyi DeepResearch Team, Baixuan Li, Bo Zhang, Dingchu Zhang, Fei Huang, Guangyu Li, Guoxin Chen, Huifeng Yin, Jialong Wu, Jin-gren Zhou, Kuan Li, Liangcai Su, Litu Ou, Liwen Zhang, Pengjun Xie, Rui Ye, Wenbiao Yin, Xinmiao Yu, Xinyu Wang, Xixi Wu, Xuanzhong Chen, Yida Zhao, Zhen Zhang, Zhengwei Tao, Zhongwang Zhang, Zile Qiao, Chenxi Wang, Donglei Yu, Gang Fu, Haiyang Shen, Jiayin Yang, Jun Lin, Junkai Zhang, Kui Zeng, Li Yang, Hailong Yin, Maojia Song, Ming Yan, Minpeng Liao, Peng Xia, Qian Xiao, Rui Min, Ruixue Ding, Runnan Fang, Shaowei Chen, Shen Huang, Shihang Wang, Shihao Cai, Weizhou Shen, Xiaobin Wang, Xin Guan, Xinyu Geng, Yingcheng Shi, Yuning Wu, Zhuo Chen, Zijian Li, and Yong Jiang. 2026. Tongyi DeepResearch Technical Report. arXiv:2510.24701 [cs.CL] 
+
+https://arxiv.org/abs/2510.24701 
+
+[30] Zihan Wang, Cheng Tang, Lei Gong, Chao Wang, Wenqi Lou, Teng Wang, and Xuehai Zhou. 2026. ActKV: Efficient LLM Agents through Action-Guided KV Cache Management. CoRR abs/2609.31395 (2026). arXiv:2609.31395 doi: 10.48550/ARXIV.2609.31395 
+
+[31] Tian Xia, Yi Xu, Hanchen Li, Zhifei Li, Xiaokun Chen, Hao Kang, Yifan Qiao, and Ion Stoica. 2026. Idleness is Relative: Exploiting Tool-Call Idle Windows for Offloading in Agentic Systems with MORI. 
+
+CoRR abs/2606.00866 (2026). arXiv:2606.00866 doi: 10.48550/ARXIV. 2606.00866 
+
+[32] Yuan-An Xiao, Pengfei Gao, Chao Peng, and Yingfei Xiong. 2026. Reducing Cost of LLM Agents with Trajectory Reduction. Proc. ACM Softw. Eng. 3, FSE (2026), 1241–1263. doi: 10.1145/3797084 
+
+[33] An Yang, Anfeng Li, Baosong Yang, Beichen Zhang, Binyuan Hui, Bo Zheng, Bowen Yu, Chang Gao, Chengen Huang, Chenxu Lv, Chujie Zheng, Dayiheng Liu, Fan Zhou, Fei Huang, Feng Hu, Hao Ge, Haoran Wei, Huan Lin, Jialong Tang, Jian Yang, Jianhong Tu, Jianwei Zhang, Jianxin Yang, Jiaxi Yang, Jing Zhou, Jingren Zhou, Junyang Lin, Kai Dang, Keqin Bao, Kexin Yang, Le Yu, Lianghao Deng, Mei Li, Mingfeng Xue, Mingze Li, Pei Zhang, Peng Wang, Qin Zhu, Rui Men, Ruize Gao, Shixuan Liu, Shuang Luo, Tianhao Li, Tianyi Tang, Wenbiao Yin, Xingzhang Ren, Xinyu Wang, Xinyu Zhang, Xuancheng Ren, Yang Fan, Yang Su, Yichang Zhang, Yinger Zhang, Yu Wan, Yuqiong Liu, Zekun Wang, Zeyu Cui, Zhenru Zhang, Zhipeng Zhou, and Zihan Qiu. 2025. Qwen3 Technical Report. arXiv:2505.09388 [cs.CL] https: //arxiv.org/abs/2505.09388 
+
+[34] John Yang, Carlos E. Jimenez, Alexander Wettig, Kilian Lieret, Shunyu Yao, Karthik Narasimhan, and Ofir Press. 2024. SWE-agent: Agent-Computer Interfaces Enable Automated Software Engineering. In Advances in Neural Information Processing Sys-tems 37: Annual Conference on Neural Information Processing Systems 2024, NeurIPS 2024, Vancouver, BC, Canada, December 10 - 15, 2024 , Amir Globersons, Lester Mackey, Danielle Bel-grave, Angela Fan, Ulrich Paquet, Jakub M. Tomczak, and Cheng Zhang (Eds.). http://papers.nips.cc/paper_files/paper/2024/hash/ 5a7c947568c1b1328ccc5230172e1e7c-Abstract-Conference.html 
+
+[35] Han Yu, Wenhui Zhu, Jincheng Cao, Rui Cai, Yuanda Xu, Zhengze Zhou, Xiwen Chen, Hao Wang, Xuanzhao Dong, Han Shi, Menglin Zhou, Shayan Mohajer Hamidi, Lin Su, Mina Razghandi, Sayan Ghosh, Qing Lan, Rohit Jain, and Alborz Geramifard. 2026. Budgeted KV-Cache Repair for Evolving Contexts. CoRR abs/2610.17338 (2026). arXiv:2610.17338 doi: 10.48550/ARXIV.2610.17338 
+
+[36] Lianmin Zheng, Liangsheng Yin, Zhiqiang Xie, Chuyue Sun, Jeff Huang, Cody Hao Yu, Shiyi Cao, Christos Kozyrakis, Ion Stoica, Joseph E. Gonzalez, Clark W. Barrett, and Ying Sheng. 2024. SGLang: Efficient Execution of Structured Language Model Programs. In Advances in Neural Information Processing Systems 37: Annual Conference on Neural Information Process-ing Systems 2024, NeurIPS 2024, Vancouver, BC, Canada, Decem-ber 10 - 15, 2024 , Amir Globersons, Lester Mackey, Danielle Bel-grave, Angela Fan, Ulrich Paquet, Jakub M. Tomczak, and Cheng Zhang (Eds.). http://papers.nips.cc/paper_files/paper/2024/hash/ 724be4472168f31ba1c9ac630f15dec8-Abstract-Conference.html 
+
+## A Additional Results 
+
+A.1 Which Old Tool Responses Does the Next Action Need? 
+
+The experiments in Section 4 drop all old tool responses at once, and two ablations change this. The first keeps the latest 𝑘 old tool responses visible, and Figure 5 gives the distance from Full for 𝑘 = 1, 4, and 11. The second drops the responses one by one during the task, and Table 3 compares it with a single drop. 
+
+The few latest tool responses account for most of what a drop costs. For gpt-oss on BrowseComp-Plus, the latest old tool response holds 6.3% of the tokens in old tool responses, and keeping it visible removes 59.2% of the distance under Retain (Equation 14). The latest four hold 23.6% of these tokens and remove 77.9%. The latest four also remove 79.4% for gpt-oss on SWE-bench Verified and 92.7% for Tongyi Same Text, Different Cache: Characterizing KV Cache Interventions in LLM Agents             
+
+> (a) SWE-bench Verified
+> 00.03 0.06 0.09 distance from Full 01411 all Retain Full
+> (b) BrowseComp-Plus
+> 00.03 0.06 0.09 distance from Full 01411 all Retain Full Qwen3 ∗
+> latest old tool responses that stay visible
+> gpt-oss Qwen3 Tongyi
+
+Figure 5. Distance from Full (Equation 6) when the lat-est 𝑘 old tool responses stay visible, from Retain ( 𝑘 = 0) to Full. Each marker is the mean over all measured steps (Equation 13), and each vertical line is its 95% confidence in-terval (Equation 24). The strip below each 𝑘 shows the visible responses in green. The gray band is the confidence interval of the distance between two samples of Full (Equation 25).  
+
+> ∗
+
+Qwen3 on BrowseComp-Plus has 5 measured steps. on BrowseComp-Plus. Tongyi on SWE-bench Verified is the exception, where they remove 31.3%. Its trajectories are the longest, and the latest 11 responses hold only 25.5% of the tokens in its old tool responses. This is consistent with an agent that still uses early responses late in a task. For models similar to the three we measure, a server can therefore keep a few recent tool responses visible and drop the older ones at a lower cost. 
+
+Table 3. Distance from Full (Equation 13) when old tool responses are dropped one by one or at once, with 95% con-fidence intervals (Equation 24). In both cases, the latest 11 old tool responses stay visible. The table includes only the steps where the two caches differ, and omits Qwen3, which has 4 such steps. ↓ marks columns where a lower value is closer to Full. 
+
+Model Steps One by one ↓ At once ↓
+
+SWE-bench Verified 
+
+gpt-oss 131 0.005 [0.001, 0.008] 0.008 [0.004, 0.012] 
+
+Tongyi 157 0.004 [0.000, 0.009] 0.015 [0.005, 0.031] 
+
+BrowseComp-Plus 
+
+gpt-oss 141 0.003 [0.000, 0.007] 0.002 [−0.001, 0.005] 
+
+Tongyi 35 0.003 [−0.003, 0.010] 0.004 [−0.002, 0.011] 
+
+Dropping the responses one by one costs about as much as dropping them at once. A server can keep the latest 12 tool responses, including the newest one, and drop the oldest whenever a new one arrives, as the policy of [8] does. The messages that the agent writes afterwards are then processed without the dropped response. For gpt-oss on BrowseComp-Plus, the next action is then 0.003 from Full, and 0.002 after a single drop that leaves the same responses visible. The two intervals overlap for every model and benchmark. The dif-ference is largest for Tongyi on SWE-bench Verified, where dropping one by one gives 0.004 and a single drop 0.015. We test this only with the latest 11 old tool responses visible. A server that keeps these can thus drop the older ones while the agent works. 
+
+A.2 Does the Retained Cache Help with Dropped Details? 
+
+Section 4.3 tests a dropped detail directly, with a code that only an old tool response contains. We ask the same of the measured steps. If the cache of the agent’s messages carried details of the old tool responses, Retain would gain the most over Recompute at steps whose action uses such a detail. We therefore separate the steps whose recorded action contains a word that occurs in an old tool response and nowhere in the visible tokens, as Appendix B specifies. Table 4 compares these steps with all others. 
+
+Table 4. Steps whose action uses a detail that only old tool responses contain, and all other steps. The columns give the distance from Full under Retain (Equation 13) and the cache part Δcache (Equation 7b), with 95% confidence inter-vals (Equation 24). ↓ marks the column where a lower value is closer to Full. Benchmarks and models with fewer than 10 such steps are omitted. 
+
+Detail Steps 𝑑 Retain ,Full ↓ Δcache 
+
+gpt-oss, SWE-bench Verified 
+
+only in old 36 0.052 [0.032, 0.069] −0.009 [−0.020, 0.001] 
+
+also visible 210 0.024 [0.018, 0.030] 0.050 [0.032, 0.072] 
+
+Tongyi, SWE-bench Verified 
+
+only in old 14 0.017 [0.006, 0.029] −0.003 [−0.017, 0.013] 
+
+also visible 223 0.032 [0.021, 0.045] 0.011 [−0.003, 0.026] 
+
+gpt-oss, BrowseComp-Plus 
+
+only in old 29 0.014 [0.006, 0.024] 0.009 [−0.002, 0.020] 
+
+also visible 218 0.013 [0.008, 0.019] 0.022 [0.013, 0.032] 
+
+The retained cache brings no measurable gain where the action uses a dropped detail. At these steps, the cache part of gpt-oss on BrowseComp-Plus is 0.009, and its interval includes zero. The same holds for the other two rows of this kind in Table 4. These rows contain 14 to 36 steps, and a small gain could therefore remain undetected. For gpt-oss, the cache part is larger at all other steps, which Section 4.3 traces to the positions of the tokens. In short, we find no sign that the agent recovers a dropped detail from the cache of its messages. 
+
+A.3 How Much Memory Does a Drop Free? 
+
+A drop frees the cache of the old tool responses, whether the rest of the cache is retained or recomputed. The two differ in Arya Raeesi, Isak Olav Sjøberg, and Einar Nævdal 
+
+what the server reads again. Table 5 gives both, as medians over the steps that Section 4.4 times. 
+
+Table 5. The memory that a drop frees, and the tokens that the server reads again. The bar and the first columns give the size of the cache (Equation 20) and the share of it that a drop frees (Equation 21). The freed part is the cache of the old tool responses (green). The last columns give the tokens that each condition reads again. Values are medians over the timed steps. ↑ and ↓ mark columns where a higher or a lower value is cheaper. ∗ Qwen3 on BrowseComp-Plus has 5 measured steps.                                  
+
+> Cache Tokens read again ↓
+> Model old tool responses GB freed ↑Recompute Retain
+> SWE-bench Verified
+> gpt-oss 0.36 61.7% 5,518 0
+> Qwen3 0.86 4.4% 8,361 0
+> Tongyi 3.08 30.5% 21,806 0
+> BrowseComp-Plus
+> gpt-oss 1.40 82.2% 10,022 0
+> Qwen3 1.07 26.9% ∗7,962 0
+> Tongyi 2.66 73.3% 7,222 0
+
+A drop frees up to 82.2% of the cache, and only recom-putation reads tokens again. For gpt-oss on BrowseComp-Plus, the cache holds 1.40 GB, and a drop frees 82.2% of it. The freed share counts bytes at the timed steps, whereas the share 𝜋 in Table 1 counts tokens at all measured steps, and the two therefore differ slightly. After the drop, Recompute reads the 10,022 visible tokens again, whereas Retain reads none. A server that retains the cache thus frees the same memory without any recomputation. 
+
+## B Configuration 
+
+This appendix lists the settings of all runs and the checks of the measurement. Where a setting differs between the models, the values are in the order gpt-oss, Qwen3, Tongyi. 
+
+Shared. 
+
+Benchmarks: SWE-bench Verified, BrowseComp-Plus 
+
+Tasks per benchmark: 25, drawn at random, the same for all models 
+
+Measured steps per trajectory: up to 10, drawn at random from the steps with an old tool response 
+
+Outputs per step and condition: 16 
+
+Maximum output length: 10,000 tokens 
+
+Context limit: 131,072 tokens 
+
+Seed: 0
+
+Models. 
+
+Checkpoints: openai/gpt-oss-20b ,
+
+Qwen/Qwen3-30B-A3B-Thinking-2507 ,
+
+Alibaba-NLP/Tongyi-DeepResearch-30B-A3B 
+
+Parameters, total / active: 21B / 3.6B, 30.5B / 3.3B, 30.5B / 3.3B 
+
+Layers: 24, 48, 48 
+
+Weights: MXFP4, BF16, BF16 
+
+Temperature: 1.0, 0.6, 0.85 
+
+Top-𝑝 : 1.0, 0.95, 0.95 
+
+Exception on BrowseComp-Plus: temperature 0.7 and top-𝑝 0.8 for Qwen3 and Tongyi, set by the agent of the benchmark 
+
+Top-𝑘 : none, 20, none 
+
+Presence penalty: none, none, 1.1 
+
+Source of the sampling settings: the defaults published with each model, and neutral values where a model has none 
+
+Agents. 
+
+SWE-bench Verified: mini-swe-agent 3.1.0 [34], which short-ens shell outputs of 10,000 characters or more 
+
+BrowseComp-Plus: the agents of the benchmark: one for gpt-oss, and one for Qwen3 that we also use for Tongyi 
+
+Model calls per task on BrowseComp-Plus: at most 20 for Qwen3 and Tongyi, the limit of the Qwen3 agent; 11 of the 25 Tongyi trajectories reach it and end without an answer 
+
+Search tool: BM25 [26], five documents per search, each cut to 512 tokens 
+
+Earlier reasoning: kept in the context 
+
+Context compaction: none 
+
+Serving. 
+
+Recording: vLLM 0.35.0 
+
+Replay: AKV, with a faster GPU kernel for the experts of gpt-oss (log probabilities unchanged) and without the eviction that reclaims the memory of dropped tokens 
+
+GPUs: NVIDIA A100 (80 GB): 1, 2, 2 
+
+Distance. 
+
+Words of an action: sequences of letters and digits, in lower case, from the arguments of the tool call or from the final answer 
+
+Tool call against final answer: similarity 0 
+
+Name of the tool: ignored, because gpt-oss sometimes ap-pends other text to it 
+
+Outputs without a valid action: similarity 1 to each other and 0 to all other actions 
+
+Further similarities (1 or 0): same name and arguments; same tool or, for a shell, same program 
+
+Choice of the main similarity: on a pilot with gpt-oss, before any conditions were compared 
+
+Checks. 
+
+Identity: Full measured a second time, as an ordinary request without drops 
+
+Positions: Recompute repeated with contiguous token posi-tions, which is Prefill (Section 3.4) 
+
+Known tasks: the agent must submit a code that it has read in an old tool response and has not written down; 400 outputs per condition Same Text, Different Cache: Characterizing KV Cache Interventions in LLM Agents 
+
+Example in Figure 2: a step of gpt-oss from a test run, not one of the measured steps 
+
+Additional results (Appendix A). 
+
+Detail criterion (Appendix A.2): words of at least three char-acters, fixed before any results 
+
+Visible old tool responses 𝑘 : 1, 4, 11; with the newest one, 
+
+𝑘 = 11 gives the latest 12 tool responses that the policy of [8] keeps; several responses to the same step count as one 
+
+Latency. 
+
+Timed steps: up to 30 per benchmark and model, spread evenly over the context lengths 
+
+Requests per step: 5 per case, on an empty cache 
+
+## C Computed Quantities 
+
+This appendix defines the quantities that Section 4 reports. 
+
+Distance as an estimate. The actions that we sample at a step are draws from a distribution, and the distance in Equation 6 is therefore an estimate. Let 𝑝 𝑐 (· | 𝑡 ) be the distribution of the next action at step 𝑡 under condition 𝑐 , as in Figure 2. The quantity that Equation 6 estimates is 
+
+𝐷 𝑐,𝑐 ′ (𝑡 ) = 12 E[︁ 𝑠 (𝑎, ˜𝑎 )]︁ + 12 E[︁ 𝑠 (𝑎 ′, ˜𝑎 ′)]︁ − E[︁ 𝑠 (𝑎, 𝑎 ′)]︁ , (11) where 𝑎, ˜𝑎 ∼ 𝑝 𝑐 (· | 𝑡 ) and 𝑎 ′, ˜𝑎 ′ ∼ 𝑝 𝑐 ′ (· | 𝑡 ) are independent. It is half the squared maximum mean discrepancy between the two distributions, with the similarity 𝑠 as the kernel [10]. Since 𝑠 is positive definite [3], 𝐷 𝑐,𝑐 ′ (𝑡 ) is never negative, and it is 0 if both conditions lead to the same actions equally often. The estimate is unbiased. Equation 5 leaves out the pairs with 𝑖 = 𝑗 , which within one condition would compare an action with itself and add a similarity of 1. All remaining pairs consist of two independent draws, which gives 
+
+E[︁ 𝑑 𝑐,𝑐 ′ (𝑡 )]︁ = 𝐷 𝑐,𝑐 ′ (𝑡 ). (12) An unbiased estimate of a quantity that is close to 0 lies below 0 in some samples. A distance, a part, or a restore error can therefore be slightly negative, and a share can exceed 100%. 
+
+Means over steps. With 𝐵 = 16 actions per condition, the distance at a single step is a noisy estimate, and we interpret only means over steps. Let T𝑗 be the measured steps of trajectory 𝑗 , with T = T1 ∪ · · · ∪ T 𝐽 . The reported distance from Full, and its value for trajectory 𝑗 , which is a small dot in Figure 3, are 
+
+𝑑 𝑐, Full = 1
+
+|T | ∑︁ 𝑡 ∈ T 
+
+𝑑 𝑐, Full (𝑡 ),𝑑 𝑗 𝑐, Full = 1
+
+|T 𝑗 |∑︁ 𝑡 ∈ T 𝑗 
+
+𝑑 𝑐, Full (𝑡 ). (13) Every measured step has the same weight. The parts in Equa-tion 7 and the restore error in Equation 9 are means of the same form, and we write Δ𝑥 for the mean of a part 𝑥 .
+
+Shares. A distance has no unit, and its size depends on how much the actions of a model vary. We therefore also report distances as shares of 𝑑 No-History ,Full , the distance of an agent that has lost its whole history: 1 − 𝑑 Retain ,Full 
+
+𝑑 No-History ,Full 
+
+recovered by Retain, (14a) 
+
+Δ𝑥 
+
+𝑑 No-History ,Full 
+
+share of a part 𝑥 , (14b) 
+
+𝜀 𝑑 No-History ,Full 
+
+share of the restore error, (14c) 1 − 𝑑 𝑘, Full 
+
+𝑑 Retain ,Full 
+
+removed by keeping 𝑘 , (14d) where 𝑑 𝑘, Full is the distance from Full when the latest 𝑘 
+
+old tool responses stay visible. The last share is relative to 
+
+𝑑 Retain ,Full , the distance that a drop of all old tool responses causes. Each share is a ratio of two means over steps. We do not average the ratios of single steps, because such a ratio is unstable when its denominator is close to 0. Since the parts add up to 𝑑 No-History ,Full , the share that Retain recovers is the sum of the shares of the text part and the cache part. 
+
+TTFT. The TTFT of a restore is the time from sending a request on an empty cache until its first token arrives. Let 
+
+T ′ be the timed steps and 𝑟 a restore, exact or prefill. We repeat every request five times, and repetition 𝑖 is sent at 
+
+𝑢 𝑟,𝑖 (𝑡 ) and answered with one token at 𝑣 𝑟,𝑖 (𝑡 ). The TTFT of a step, the reported TTFT, and the factor in Table 2 are 
+
+𝜏 𝑟 (𝑡 ) = median 
+
+> 𝑖 =1,..., 5
+
+(︁ 𝑣 𝑟,𝑖 (𝑡 ) − 𝑢 𝑟,𝑖 (𝑡 ))︁ , (15) 
+
+𝑇 𝑟 = median   
+
+> 𝑡 ∈ T ′
+
+𝜏 𝑟 (𝑡 ), (16) factor = 𝑇 exact /𝑇 prefill . (17) We use medians, which a single slow request does not change. 
+
+Cache size. We compute the size of a cache from the configuration of the model. We do not measure it, because the replay runs without the eviction that reclaims the memory of dropped tokens, as Appendix B lists. A layer stores one key and one value per token, for ℎ key-value heads of dimension 
+
+𝑒 and 𝑤 bytes per number, which gives 𝑏 bytes per token and layer. With 𝐿 all layers that attend to all tokens and 𝐿 win 
+
+layers that attend only to the latest 128, a cache of 𝑛 tokens has the size 
+
+𝑏 = 2ℎ𝑒𝑤, (18) 
+
+𝑀 (𝑛 ) = 𝑏 (︁ 𝐿 all 𝑛 + 𝐿 win min (𝑛, 128 ))︁ . (19) All three models have 𝑏 = 2,048 bytes. Qwen3 and Tongyi have 𝐿 all = 48 and 𝐿 win = 0, and gpt-oss has 𝐿 all = 𝐿 win = 12. Equation 19 assumes that a server stores no more than the Arya Raeesi, Isak Olav Sjøberg, and Einar Nævdal 
+
+latest 128 tokens in the layers of the second group. The sizes and the freed share in Table 5 are medians over the timed steps, 
+
+𝑀 with = median   
+
+> 𝑡 ∈ T ′
+
+𝑀 (𝑛 𝑡 ),𝑀 without = median   
+
+> 𝑡 ∈ T ′
+
+𝑀 (︁ 𝑛 𝑡 − |O 𝑡 |)︁ , (20) freed = 1 − 𝑀 without /𝑀 with . (21) 
+
+## D Statistics 
+
+Every interval in this paper is the 95% percentile interval of a bootstrap that resamples whole trajectories. 
+
+Why whole trajectories. The steps of one trajectory share a task and a history, and their distances are therefore not independent. An interval that treated the steps as indepen-dent would be too narrow. Different trajectories come from different tasks, and we therefore resample trajectories and keep the steps of each one together [5]. 
+
+Resamples. Let 𝐽 be the number of trajectories with mea-sured steps, and T𝑗 the measured steps of trajectory 𝑗 , as in Equation 13. For resample 𝑟 = 1, . . . , 𝑅 with 𝑅 = 10 ,000, we draw the trajectories 𝑗 (𝑟 ) 
+
+> 1
+
+, . . . , 𝑗 (𝑟 ) 
+
+> 𝐽
+
+independently and uni-formly from {1, . . . , 𝐽 }. A trajectory can therefore occur sev-eral times in a resample, or not at all. The distance of the resample is the mean over the steps of the drawn trajectories, 
+
+𝑑 (𝑟 ) 
+
+> 𝑐, Full
+
+=∑︁ 
+
+> 𝐽 𝑖 =1
+
+∑︁ 𝑡 ∈ T 𝑗 (𝑟 )
+
+> 𝑖
+
+𝑑 𝑐, Full (𝑡 )∑︁  
+
+> 𝐽 𝑖 =1
+
+T𝑗 (𝑟 )
+
+> 𝑖
+
+. (22) Every other quantity 𝜃 of Appendix C is a function of such means, and 𝜃 (𝑟 ) is the same function of the means of resample 
+
+𝑟 . For a share, the numerator and the denominator thus come from the same resample. This gives the values 𝜃 (1) , . . . , 𝜃 (𝑅 ) .
+
+Confidence interval. Let 𝜃 (1) ≤ · · · ≤ 𝜃 (𝑅 ) be these val-ues in increasing order. Their 𝛼 -quantile lies between two neighboring values, 
+
+𝑄 𝛼 = 𝜃 (𝑘 ) + 𝛾 (︁ 𝜃 (𝑘 +1) − 𝜃 (𝑘 ))︁ , (23) 
+
+𝑘 = ⌊( 𝑅 − 1)𝛼 ⌋ + 1, 𝛾 = (𝑅 − 1)𝛼 − ( 𝑘 − 1).
+
+The 95% confidence interval contains the middle 95% of the resampled values, CI (𝜃 ) =[︁ 𝑄 0.025 , 𝑄 0.975 ]︁ . (24) For 𝑅 = 10 ,000, 𝑄 0.025 lies between the 250th and the 251st smallest value, and 𝑄 0.975 between the 9,750th and the 9,751st. This is the percentile interval of the bootstrap [11]. It does not assume that 𝜃 is normally distributed, and it is in general not symmetric around the estimate, which is why we report both of its ends. We say that 𝜃 excludes zero if 0 ∉ CI (𝜃 ).
+
+Scope of the intervals. An interval describes the variation between trajectories, and it is reliable only if the trajectories are many enough to represent the tasks of a benchmark. The number of trajectories 𝐽 can be smaller than the 25 tasks in Table 1, because a trajectory without old tool responses has no measured step. We report no 𝑝 -values and do not adjust the intervals for the number of benchmarks and models. Among several intervals, one can exclude zero by chance. The times and sizes in Equations 16 and 20 are medians without intervals. 
+
+Identity check. The identity check measures the distance that sampling alone produces. Let Full ′ be a second set of 
+
+𝐵 actions under Full, which we obtain from an ordinary request without any drop. Both sets are drawn from the same distribution, and by Equation 11 their distance is 0 in expectation, 
+
+𝑑 Full ′,Full = 1
+
+|T | ∑︁ 𝑡 ∈ T 
+
+𝑑 Full ′,Full (𝑡 ),
+
+E[︁ 𝑑 Full ′,Full (𝑡 )]︁ = 0. (25) The gray band in Figures 4 and 5 is CI (𝑑 Full ′,Full ). A distance inside this band cannot be told apart from the distance be-tween two samples of the same condition. The check also covers the replay itself, because a band away from 0 would show that the replay changes the actions even when nothing is dropped.

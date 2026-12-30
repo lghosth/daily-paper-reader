@@ -1,0 +1,657 @@
+Title: WicketKV: Coordinating KV Cache I/O and GPU Admission in LLM Serving
+
+URL Source: https://arxiv.org/pdf/2612.39579v2
+
+Published Time: Tue, 29 Dec 2026 05:28:59 GMT
+
+Number of Pages: 17
+
+Markdown Content:
+# WicketKV: Coordinating KV Cache I/O and GPU Admission in LLM Serving 
+
+# Zhuofan Zhao Yang Xu Hongli Xu Yonghai Gong 
+
+School of Computer Science and Technology, University of Science and Technology of China Suzhou Institute for Advanced Research, University of Science and Technology of China {jovanzhao, gongyh}@mail.ustc.edu.cn, {xuyangcs, xuhongli}@ustc.edu.cn 
+
+## Abstract 
+
+Large language model serving systems use tiered key-value (KV) caches to reduce time to first token (TTFT). Fetching KV state from an SSD can be slower than recomputation. A prefetch timeout lets SGLang recompute missing KV state, but a blocking read can still fetch pages the server discards. Even pages fetched in time may be evicted from DRAM before use. Hit rates and aggregate read amplification mask this distinction. On a Mooncake workload dominated by transfer discards, stopping slow reads yields higher goodput than prioritizing ready requests. The opposite holds when evictions dominate on a second workload. This reversal motivates us to develop WicketKV , a control plane that coordinates storage I/O and GPU admission for requests with different TTFT targets. In 
+
+WicketKV , its Page Lifecycle Ledger distinguishes transfer discards from evictions before use. WicketKV considers advancing ready requests only after observing such evictions. It limits these promo-tions based on urgent requests’ wait times. When a read threatens a deadline and recomputation appears faster, StreamRelease co-ordinates early stopping across tensor-parallel ranks. The ranks retain the longest contiguous prefix they all confirm. WicketKV 
+
+splits background writes so reads can proceed between chunks. We evaluate WicketKV on three models. With Llama 3.1 8B on a SATA SSD, WicketKV raises mean TTFT target attainment from 91.46% under SGLang’s native write-through policy to 94.38%. Disk read volume falls by 37.4%. Write volume increases, as does the 95th percentile of each request’s longest inter-token gap. 
+
+## Keywords 
+
+LLM Serving, KV Cache, Prefix Caching, Asynchronous I/O, Service Level Objectives 
+
+## 1 Introduction 
+
+Processing a long prompt can dominate the time to first token (TTFT) in large language model (LLM) serving [1]. Much of this initial computation, or prefill , can be shared across requests. For ex-ample, successive requests in a conversation or an agent workflow often extend a common history [2, 3]. Independent queries can also begin with the same instructions or reference document [4]. By caching the keys and values (KV) for the shared prefix, the server can skip prefill for those tokens [5]. Longer prefixes save more computation per hit but occupy more memory. Even with grouped-query attention [6], the 16-bit KV state for an 8,192-token prefix oc-cupies 1 GiB on Llama 3.1 8B and 2 GiB on Qwen3-32B [7, 8]. The KV working set can exceed the capacity of GPU high-bandwidth mem-ory (HBM) [1, 5], as distinct prefixes accumulate. To retain more prefixes, SGLang HiCache [9], Mooncake [10], and LMCache [11] extend the cache to host DRAM and local SSDs or remote storage. A hit in HBM lets the GPU reuse a prefix immediately. For a prefix on an SSD, the server can prefetch KV pages into host DRAM while the request waits for the GPU [1, 12]. If the GPU becomes available first, the request scheduler must decide whether to wait for more pages or recompute the missing KV state. Thus, waiting puts the remaining read on the critical path to the first token. Back-ground writes to the same SSD can prolong this wait by competing with prefetches for bandwidth [13–15]. On a SATA SSD, adding one writer reduces a single reader’s bandwidth by about 24.4% as in Figure 2(a). Recomputation avoids the wait but takes GPU time away from requests already decoding [16–18]. On Llama 3.1 8B, re-computing the KV state for 8,192 tokens stalls eight active decoding streams for 707.0–919.2 ms as in Figure 2(b). Moreover, the service-level objective (SLO) for TTFT of a request limits how long the scheduler can wait for a prefetch [19]. Suppose a Llama 3.1 8B request has waited 1 s and still needs 512 MiB of KV state for 4,096 prefix tokens. At 256 MiB/s, reading these pages from the SSD into host DRAM takes another 2 s. For a 2 s TTFT SLO, the read alone would finish 1 s after the deadline. A 4 s TTFT SLO would leave 1 s to copy the pages to the GPU and generate the first token. When requests with different SLOs share a GPU, urgency can conflict with data readiness. Consider an urgent request whose prefetch is nearly complete and a less urgent one whose prefix is ready. Admitting the ready request first can delay the urgent one. If the scheduler waits for the urgent request instead, the KV cache in host DRAM may evict the ready request’s pages before first use [3]. Generally, serving systems coordinate KV retrieval with GPU ex-ecution at several levels. Strata [12] batches requests to overlap KV transfers from host memory with computation for other requests. Within a request, Cake [20] fetches KV state from one end of a sequence while the GPU recomputes it from the other. Cascade [21] uses each request’s latency budget to decide when to run it and whether to fetch or recompute its KV state. When a prefetch times out, SGLang HiCache [9] can admit the request with the available prefix and recompute the missing KV state. Whether a timeout also saves SSD bandwidth depends on when the storage worker can act on it. SGLang’s native file backend reads each batch of pages in one blocking call (Section 2). A timeout before the call lets the worker skip the batch, while a timeout during the call lets the scheduler stop waiting. However, the worker cannot check for cancellation until the call returns. The SSD may therefore read pages that the GPU is already recomputing. On cancellation, the worker discards these pages without copying them into the host KV pool. In one run with the default timeout, such transfer discards 
+
+account for 1.01 GB of the 3.84 GB returned (26.3%, Section 3.2). Smaller batches limit the amount of data read past a timeout but require more calls to fetch the same prefix. arXiv:2612.39579v2 [cs.DC] 27 Dec 2026 Reducing SSD contention can help prefetches finish before they time out. Tutti [15] prioritizes reads over writes during prefill, and SARIA [22] selectively persists KV pages to reduce write traffic. TempoKV [23] reserves staging space based on the estimated time until the GPU needs the KV pages. Even a timely prefetch saves no GPU work if the KV cache in host DRAM evicts the pages be-fore first use. Such evictions and transfer discards both consume SSD bandwidth. Neither the hit rate nor aggregate read amplifica-tion [24] distinguishes these two losses. Figure 3(a) illustrates why this distinction matters. On a Mooncake workload dominated by transfer discards, stopping slow reads yields higher goodput than admitting ready requests first. The ranking reverses on a second workload dominated by evictions before use. Our key insight is that the scheduler needs to know both where reuse fails and where re-quests wait . If recomputation can finish sooner, stopping a slow read can avoid fetching pages the server would discard. For pages worth fetching, shorter background writes can reduce queueing at the SSD. Once those pages reach host DRAM, earlier GPU admission can prevent eviction before first use. We present WicketKV , a control plane that coordinates storage I/O and GPU admission within an LLM serving engine. On a storage hit, WicketKV enqueues a prefetch and tracks it in a Page Lifecycle Ledger . The ledger links per-rank byte counts at each stage of a read to the request timeline. It tracks new cache entries until first use, eviction, or the end of observation. During the read, WicketKV re-visits how much KV state to fetch and adjusts the size of concurrent writes. At GPU admission, it considers each request’s deadline, the available prefix, and observed evictions before use. The GPU reuses the available prefix and computes the missing KV state. However, there are three challenges in the design of WicketKV .Concretely, under tensor parallelism, all ranks must supply KV shards for the same prefix. When a prefetch threatens the TTFT deadline, some ranks may have read more pages than others. Stop-ping independently can leave them with inconsistent prefix lengths or cause them to issue collectives in different orders. We design 
+
+StreamRelease , a protocol that coordinates early termination of a prefetch within a batch. It requires a backend that reports per-page progress and can stop at page boundaries. The protocol compares the estimated time to fetch the remaining KV state with the time to recompute it. The ranks agree to stop only if waiting puts the deadline at risk and recomputation appears faster. They retain the longest contiguous prefix they can all confirm and account sepa-rately for pages read beyond it. However, a request can miss its TTFT deadline even if the GPU reuses every page the SSD returns. A large background write can keep the prefetch queued for much of the request’s remaining time. Deferring writes can shorten this wait, but the resulting backlog can trigger write bursts that stall later reads. We therefore use 
+
+Read-Aware Write Chunking to split background writes into smaller chunks while reads are pending. The SSD can serve reads between chunks without requiring the writer to pause. An optional filter lets WicketKV skip selected SSD writes while retaining the corre-sponding pages in DRAM. To account for writes that outlast the final response, we measure I/O at that point and again after all outstanding cache operations finish. Once prefetched pages reach DRAM, the host cache may evict them while the request waits for the GPU. Admitting ready requests sooner can preserve reuse. However, during a burst, repeatedly favoring ready requests can delay more urgent ones. We design the SLO-Aware Prefetching and Admission module to limit when readiness can take precedence over urgency. It orders prefetches by virtual deadline on a single GPU and by arrival time under tensor parallelism. At GPU admission, the scheduler consults the ledger for evidence of eviction before first use. Only after observing such an eviction does it consider moving a ready request ahead of a more urgent one. It blocks such promotions once any ready request in the urgent class has waited for a specified interval. Our main contributions are summarized below. 
+
+• We design WicketKV to coordinate tiered KV cache I/O and GPU admission under mixed TTFT SLOs without changing attention kernels or host eviction policies. 
+
+• We develop the Page Lifecycle Ledger to distinguish transfer discards from evictions before first use. Pairing these records with request timings reveals queueing delays even when every page is reused. StreamRelease lets tensor-parallel ranks stop a read within a batch and retain the longest contiguous prefix they all confirm. Read-Aware Write Chunking limits interference without deferring writes. The scheduler uses observed evictions and urgent requests’ wait times to decide when to advance ready requests. 
+
+• We evaluate our SGLang implementation on three models. On Llama 3.1 8B with a SATA SSD, WicketKV raises mean TTFT SLO attainment from 91.46% under SGLang’s native write-through policy to 94.38%. Disk read volume falls by 37.4%. 
+
+## 2 Background 
+
+During prefill , an LLM processes the prompt and computes attention keys and values for each layer [5, 16, 25]. During decoding , the model generates one token at a time, reusing the KV states of preceding tokens. Even with I/O-aware exact attention kernels [26], prefill typically performs more computation per byte transferred than decoding, which is often limited by memory bandwidth. Prefix caching extends reuse across requests that share the same initial tokens [1, 27]. The transfer cost depends on which tier holds the prefix. 
+
+## 2.1 Prefix Caching Across Tiers 
+
+We use HiCache in SGLang v0.5.23 as a running example [9, 27]. Figure 1(a) shows how KV pages move across its three tiers. A radix tree indexes prefixes in GPU memory (L1) and host DRAM (L2). The attention kernel can use L1 pages immediately. An L2 hit requires a host-to-GPU copy, and an L3 hit adds storage queueing and a transfer into DRAM. Our configuration stores uncompressed KV states in pages of 𝐵 𝑝 = 64 tokens. The model architecture and the partitioning of KV state across GPUs determine how many bytes each GPU stores per page. 
+
+Prefetching. After finding the longest prefix in L1 and L2, the engine queries L3 for a contiguous extension of that prefix. We denote the length of this extension in tokens by 𝑄 . The controller can enqueue a prefetch while the request waits for GPU admission. A storage worker reads pages into temporary buffers and copies (a) KV cache hierarchy  (b) Page Lifecycle Ledger  One prefetch on one rank (illustrative)                     
+
+> L1 GPU memory
+> Prefill and decoding
+> L2 Host DRAM
+> Cached KV pages
+> L3 Storage
+> SSD or remote storage
+> Load to GPU
+> Copy to host
+> Prefetch
+> Write to storage
+> Surviving page Discarded before next stage
+> min
+> radix
+> RReturned by storage
+> CCopied to host pool
+> PConfirmed by all ranks
+> INew in host cache
+> R−C
+> Not copied
+> C−P
+> Outside common prefix
+> P−I
+> No new cache entry
+> I=Uuse +E+S
+> Uuse
+> Use observed
+> E
+> Evicted before use
+> S
+> Resident, no use observed
+
+Figure 1: KV transfers and page accounting in a three-tier cache. (a) Foreground reads and background writes share storage bandwidth. (b) For each prefetch, the Page Lifecycle Ledger records the bytes returned, copied, confirmed, and newly inserted on each rank. It tracks each insertion until first use, eviction, or the end of observation. 
+
+them into the host memory pool. This overlaps storage access with GPU execution for other requests [1, 12]. The controller issues a blocking call to batch_get for each batch of up to 𝑀 = 128 pages in SGLang’s native file backend [9]. A full batch spans 8 ,192 tokens in our configuration. The controller checks for cancellation before the call and again before copying each page after the call returns. Canceling before batch_get prevents any device read for that batch; once the blocking call starts, however, the controller cannot interrupt remaining pages in the batch, so a timeout can leave the backend reading pages that the controller later discards. On storage paths that read pages progressively inside a batch (Section 4.2), early stopping skips unissued trailing pages while allowing any page read already in flight to complete before exiting the loop. Copying also stops at the first missing page because the engine can reuse only a contiguous extension of the local match. 
+
+Prefix confirmation and insertion. Under tensor parallelism (TP), each rank holds a shard of the KV state [28]. After a batch completes, each rank reports how many consecutive tokens it has copied so far. A minimum reduction gives the prefix length all ranks can supply. A faster rank may already have copied pages beyond this common prefix. The controller then attempts to insert the confirmed pages into the host radix tree. Another request may have inserted some of them in the meantime, or the tree may reject an insertion. As a result, only a subset of the confirmed pages may generate new cache entries. 
+
+Background writes. We use SGLang’s write_through policy ( WT )as the baseline. It copies eligible pages from L1 to L2 and writes them asynchronously to L3. In our SSD experiments, these writes compete with prefetches on the same device. SGLang’s native se-lective policy waits until a page’s access count reaches a threshold before copying it to L2 [9]. A page that bypasses L2 also bypasses the subsequent L3 write. This coupling can reduce both SSD traffic and opportunities for DRAM reuse. WicketKV can instead filter L3 writes independently of L2 retention. 
+
+## 2.2 The Page Lifecycle Ledger 
+
+An L3 match gives the length of a potentially reusable prefix. How many bytes does the backend read, and how many of those bytes does the GPU eventually reuse? To relate read amplification [24] to events such as eviction before use [3], we follow prefetched pages through the host cache. The Page Lifecycle Ledger records byte counts for each prefetch on each rank (Figure 1(b)). Request timelines let us examine delays even when a request uses all of its prefetched pages. 
+
+From storage to DRAM. The backend returns 𝑅 bytes, of which the controller copies 𝐶 bytes into the host memory pool. Of those bytes, 𝑃 belong to the prefix confirmed across ranks, and 𝐼 enter the host cache as new entries. We compute 𝑃 by multiplying the common prefix length in tokens by the bytes per token on that rank. We report 𝑄 separately because it counts matching tokens even when the controller never issues a read. Every complete record satisfies 𝑅 ≥ 𝐶 ≥ 𝑃 ≥ 𝐼 . We log the bytes that add no new entry as TrueDisc = 𝑅 − 𝐼 and decompose this count by stage. 
+
+𝑅 − 𝐼 = (𝑅 − 𝐶 ) + ( 𝐶 − 𝑃 ) + ( 𝑃 − 𝐼 ). (1) 
+
+DropXfr (𝑅 − 𝐶 ) counts returned bytes that the controller never copies. Uncomm (𝐶 − 𝑃 ) counts copied bytes beyond the common prefix. DupDrp (𝑃 − 𝐼 ) counts confirmed bytes that add no new entry. These differences locate the loss but do not identify its cause. Distinguishing a cancellation from a missing page, or a duplicate from a rejected insertion, requires the corresponding event records. After insertion. We exclude pages already resident at the start of the observation interval. Each new insertion starts a separate record, even if the same page was previously fetched and evicted. At the end of the interval, each inserted byte belongs to exactly one of three groups. 
+
+𝐼 = 𝑈 use + 𝐸 + 𝑆. (2) We count a page’s bytes in 𝑈 use once, at its first observed use. We infer use from the matched radix-tree path when the engine loads a prefix onto the GPU or executes a batch. This proxy captures reuse at the serving layer without tracing individual memory accesses by the attention kernel; Section 5.2 validates it across our evaluation cohorts, showing that 93.3%–100% of newly inserted prefetches are first consumed by the requesting request itself with a 3.5–7.1 ms median gap to prefill start. 
+
+𝐸 (EvictUn ) counts bytes evicted before any observed use. 𝑆 
+
+counts bytes still resident without an observed use when measure-ment ends. 
+
+Read amplification. We define read amplification as the num-ber of bytes the backend returns per newly inserted byte with an observed use. We sum each counter over prefetches and participat-ing ranks before computing the ratio. For complete records with 
+
+𝑈 use > 0, combining Equations (1) and (2) yields 
+
+𝑅 𝑈 use 
+
+= 1 + (𝑅 − 𝐶 ) + ( 𝐶 − 𝑃 ) + ( 𝑃 − 𝐼 ) + 𝐸 + 𝑆 𝑈 use 
+
+. (3) In Equation (3), discarding a byte before copying and evicting it before first use contribute equally to read amplification. Earlier admission can help only in the second case, when the page has reached the host cache. The ratio also includes 𝑆 , even though those pages may still be useful after the observation interval. We report the ratio as unavailable when 𝑅 = 0 or 𝑈 use = 0 and flag incomplete records separately. 
+
+Counter checks. The ledger records 𝑅 , 𝐶 , 𝑃 , 𝐼 , 𝑈 use , and 𝐸 directly at the backend return, host copy, cross-rank confirmation, radix insertion, and use or eviction hooks, while deriving (𝑅 −𝐶 ), (𝐶 −𝑃 ),and (𝑃 − 𝐼 ) as stage differences and cross-checking 𝑆 against live resident entries. We compare the backend read counter against both the sum of per-batch returned bytes and the sum of newly inserted bytes plus the three differences in Equation (1). For runs with valid counters and nonzero reads, each absolute discrepancy must be at most one byte. These checks (paired with seven-scenario page-level unit tests in Section 4.3) verify internal accounting consistency across hooks, but they cannot verify KV numerical contents or explain why a page went unused. 
+
+Request timing. We measure TTFT from the scheduled arrival of a request until the client receives its first output token. This interval includes any client-side wait after the scheduled arrival. We record queueing, storage reads, and GPU admission on the same timeline to account for reads that overlap queueing. We report both the fraction of requests meeting their TTFT targets (SLO attainment) and goodput, defined as the count of requests meeting their targets divided by the measured-phase wall time from the first scored arrival to the last response (EP1), excluding warmup and post-response cache drain (EP2). 
+
+Storage traffic. Background writes can continue after the client receives the last response. We sample I/O counters at that point (EP1) and again when the engine has drained its cache I/O (EP2). At EP2, every rank must report empty prefetch and write queues and no outstanding cache I/O. These conditions cover only the cache operations tracked by the engine, so other device I/O may still be in progress. If we cannot verify them within the time limit, we mark the measurement as incomplete. For SSD experiments, we obtain device-wide bytes read ( 𝐷 𝑅 ) and written ( 𝐷 𝑊 ) from the Linux counters in /sys/block/sda/stat .These counters include traffic from other processes, whereas 𝑅 
+
+counts only KV bytes returned by the backend. For experiments that emulate storage bandwidth, we report the simulated transfer volume separately. 
+
+## 3 Motivation 
+
+Fetching a prefix can save GPU work but delay the request that needs it. We measure how storage contention and concurrent de-coding affect the choice between waiting and recomputing. We then ask when stopping a read or admitting a request sooner helps and why delays persist even when requests reuse their prefixes. 
+
+Experimental setup. We replay workloads from production Moon-cake traces [10] on SGLang v0.5.23 with four NVIDIA A100 80 GB PCIe GPUs. The server has an Intel SSDSC2KB019TZ SATA SSD (/dev/sda3 ) and no local NVMe drive. Except in the page-cache comparison, our SATA experiments use the real_direct file configuration. It disables Python buffering with open(buffering=0) , reads with readinto , and synchronizes writes with fdatasync . The backend asks the kernel to discard cached pages via posix_fadvise with DONTNEED . This request is advisory, and the backend does not use O_DIRECT . We compare 𝑅 
+
+with 𝐷 𝑅 from /sys/block/sda/stat to check whether backend reads reach the device. 
+
+## 3.1 Reading or Recomputing a Prefix 
+
+Storage contention. We measure the SSD using 8 MiB pages, each holding 64 tokens at 128 KiB per token (Figure 2(a)). The device counters record 0.4027 GB and 0.8053 GB of reads in these tests. A single reader ( 1R ) sustains 0.343 GB/s, equivalent to about 382 ms per 1,000 tokens. Adding one writer ( 1R+1W ) reduces read bandwidth by 24.4% to 0.259 GB/s. The 95th-percentile (p95) page read latency rises by 60.5%, from 25.8 to 41.5 ms.(computed from unrounded 25.84 and 41.46 ms). With two tensor-parallel ranks reading concurrently ( 2R ), the two ranks sustain 0.232 and 0.231 GB/s over their individual wall times, yielding 0.462 GB/s in aggregate (0.231 GB/s per rank) over the joint 1.742 s window. Adding two concurrent writers ( 2R+2W )reduces read throughput to 0.198 GB/s per reader (0.396 GB/s com-bined during the read phase, or 662 ms per 1,000 tokens), while concurrent writes sustain 0.075 GB/s per rank and reach a p95 page write latency of 299.8 ms. The drive sustains 0.278 GB/s with writes alone. Changes in write traffic can therefore invalidate a read-time estimate made at prefetch launch. 
+
+Interference with decoding. On idle GPUs, recomputing a prefix takes less time than fetching it from this SSD (Figure 2(b)). Cold 1R 2R (agg) 1W 1R+1W 2R+2W 0.0 0.1 0.2 0.3 0.4 0.5 0.6  
+
+> Throughput (GB/s)
+> 0.343
+> 0.462 (0.23/r)
+> 0.278 0.259 (-24%)
+
+(a) SATA SSD (/dev/sda3) read/write contention 
+
+> Read BW Write BW Read P95 Write P95
+> 0.396 (0.20/r)
+> 8B TP=1 4k tok 8B TP=1 8k tok 32B TP=2 4k tok 32B TP=2 8k tok 0500 1000 1500 2000 2500
+> Measured Latency (ms)  32B U SLO (2,000 ms)
+> 488 1339 2109
+
+(b) A100 recompute and decode preemption 
+
+> Idle recompute Prefill w/ 8 decodes Decode worst ITL
+> 809
+> 319 919 747 1522
+> 0100 200 300
+> 8 MiB Page P95 (ms)
+> 299.8 ms
+> 53.5
+
+Figure 2: Retrieving a prefix from the SATA SSD and recomputing it on A100 GPUs. (a) Relative to a single reader, per-reader bandwidth falls by 24.4% with one reader and one writer and by 42.2% with two of each. (b) On idle GPUs, cold prefill averages 78 ms per 1,000 tokens on Llama 3.1 8B and 180 ms on Qwen3-32B. With eight active decoding streams, an 8,192-token prefill stalls decoding for 707.0–919.2 ms and 1,521.5 ms, respectively. 
+
+prefill takes 75.9–81.3 ms per 1,000 tokens on Llama 3.1 8B (TP = 1) and 171.3–204.0 ms on Qwen3-32B (TP = 2). The idle measurements omit the delay imposed on requests already decoding. Recomput-ing 8,192 tokens stalls all eight active decoding streams for 707.0– 919.2 ms on 8B and 1,521.5 ms on 32B. On 32B, the new request’s TTFT reaches 2,109.2 ms, exceeding its 2.0 s target. Choosing the faster operation in isolation overlooks this interference. 
+
+## 3.2 Where Prefetched Pages Go Unused 
+
+Backend reads and device traffic. We first compare native SGLang with an instrumented version that records ledger events without changing scheduling. We run seven parity trials on Llama 3.1 8B with a 4 GB L2 cache and 131 scored requests: three unpatched native runs and one observe-only ledger run with the OS page cache enabled, plus three instrumented real_direct runs under 
+
+wait_complete , default timeout , and short timeout . With the OS page cache enabled, both versions meet 97.71% of TTFT targets. Goodput is 2.480 req/s for native SGLang and 2.471 req/s with the ledger. The backend returns 8.46 GB, yet /dev/sda records only 0.000–0.030 GB of reads. With real_direct , backend reads of 2.63, 3.84, and 4.50 GB cor-respond to device reads of 2.64, 3.89, and 4.51 GB. From unrounded byte totals, the recorded ratios 𝐷 𝑅 /𝑅 range from 100.3% to 101.2%. In the 3.84 GB run, SGLang’s default timeout leaves 1.01 GB of re-turned data uncopied. These transfer discards ( DropXfr ) account for 26.2% of 𝑅 (1,006.6 of 3,842.0 MB) and 100% of pre-insertion loss (𝑅 − 𝐼 , with 𝐸 = 0 and 𝑆 = 0). Shortening the wait at the scheduler can thus leave much of the read traffic intact. 
+
+Stopping reads or admitting ready requests. Our experiment varies two decisions independently. One stops a slow read within a batch, and the other gives ready requests priority at GPU admission. We refer to stopping alone as C10-10 and admission reordering alone as C10-01 . Across 24 runs (two workloads × six configurations— WT ,
+
+WT-wait , and the four 2 ×2 arms C10-00 , C10-10 , C10-01 , C10-11 —
+
+× two counterbalanced repetitions), we fix the batch cap, 4 GB L2 cache, short timeout, and single-rank FIFO prefetch order. Two disjoint Mooncake workloads differ in prefix length and arrival rate. Workload X has prefixes of 8–16 blocks at 1.65 req/s. Under WT , transfer discards account for 100% of total observed stage losses (𝑅 − 𝐼 ) + 𝐸 on X. Workload E interleaves reusable class W prefixes of 2–4 blocks with write bursts from cold class U requests of 7–10 blocks. At 3.40 req/s, evictions before use ( EvictUn )account for 62%–86% of total observed stage losses (𝑅 − 𝐼 ) + 𝐸 on 
+
+E under WT . All 24 runs have 0 B accounting residuals, 𝑆 = 0, and 
+
+𝐷 𝑅 /𝑅 ∈ [ 1.000 , 1.006 ].The ranking reverses across workloads (Figure 3(a) and Table 1). For each workload, we measure the goodput difference 
+
+Δ = Goodput (C10-10 ) − Goodput (C10-01 ).
+
+On X, stopping reduces DropXfr from 1.94 to 0.00 GB and achieves 90.74% SLO attainment. Admission reordering alone lowers attain-ment by 4.32 percentage points relative to WT . Waiting for the full prefetch ( WT-wait , using wait_complete ) also eliminates transfer discards, but raises p95 TTFT to 2,967 ms, 647 ms above WT . Enabling both decisions ( C10-11 ) yields a p95 TTFT of 1,996 ms. On E, the controller records zero early stops in both repetitions. SLO attainment is 61.58% with C10-10 . Prioritizing ready requests lets them use pages before eviction and raises attainment to 63.42%. In both repetitions, Δ is positive on X and negative on E. The differ-ence in differences is Δ(X) − Δ(E) = +0.1555 req/s. 
+
+Interpreting the reversal. Baseline read amplification exceeds 1.6 in both workloads, but the WT results fall outside the intended 5% matching tolerance. Amplification ranges from 1.62 to 1.99 on E
+
+and from 2.53 to 10.38 on X, where it is sensitive to the timeout boundary. Only the second repetition with both decisions disabled Dev X (DropXfr) Dev E (EvictUn) Unseen X (4 blk) Unseen E (4 blk) 
+
+> -0.10 -0.05 0.00 0.05 0.10
+> Δ Goodput (C10-10  − C10-01) [req/s]
+> +0.0913 -0.0642 +0.0369 -0.0070
+> DiD = +0.156 req/s
+
+(a) 10C 2×2 action ranking reversal    
+
+> ΔGoodput (C10-10 wins)
+> ΔGoodput (C10-01 wins)
+> ΔSLO (pp)
+> WT 1.2 WM 1.2 Bal 1.2 Bal-nY 1.2 WT 1.6sw Shad 1.6sw noAdm 1.6sw noYld 1.6sw
+> 72 76 80 84 88
+> Overall SLO Attainment (%)
+> 79.5 81.7 79.9
+> 83.0
+> 76.3 81.2 83.5
+> 84.8
+
+(b) 10B 32B TP=2 attribution & read queueing  
+
+> WT baseline With write yield 4/16p write slicing ReadQ/op (ms)
+> -6 -3 036
+> Δ SLO (pp)
+> +4.9 -1.8 +2.1 -0.5
+> 060 120 180 240
+> ReadQ/op (ms)
+> 161 225
+> 38 50
+> 77
+
+Figure 3: Effects of early stopping, admission order, and write granularity. (a) On 8B, stopping slow reads outperforms admitting ready requests first by 0.0913 req/s on X and trails it by 0.0642 req/s on E.(development DiD = +0.1555 req/s), with the same sign reversal on held-out segments. (b) On 32B with two ranks under emulated 0.50 GB/s-per-rank storage, neither transfer discards nor evictions before use occur. Splitting writes into 4- or 16-page chunks without 0.35 s yield pauses ( Bal-nY = Bal-v3-noYield 
+
+on B@1.2 ; Shad-nY = Shadow-v3-noYield on swapped B@1.6 , alongside Shad-nA = Shadow-v3-noAdmit ) improves SLO attainment while lowering ReadQ/op .Table 1: Goodput on 8B with fixed prefetch order (req/s). Positive Δ favors stopping. Differences are reported to four decimal places. 
+
+Comparison X E
+
+Stop only ( C10-10 ) 1.475 2.075 Admit ready first ( C10-01 ) 1.384 2.139 
+
+Δ, repetition 1 +0.1501 −0.1071 
+
+Δ, repetition 2 +0.0325 −0.0212 Mean Δ +0.0913 −0.0642 
+
+(C10-00 ) yields closely matched values of 1.85 and 1.92. Because prefix length, arrival rate, and amplification all vary, the comparison cannot isolate the effect of the loss stage. 
+
+Selecting a policy in advance. We next test whether observations from the initial 40% window can guide the choice of policy for the remaining 60% of a trace segment. We specify three rules be-fore evaluating them on eight disjoint held-out segments.( X and 
+
+E across blocks b2 –b5 ), totaling 72 runs (one WT observation run plus four candidate policies × two repetitions per segment). Rule A uses a scalar summary, Rule B uses native counters, and Rule C uses the ledger. We define regret as the goodput lost relative to the best policy for a segment in hindsight. Across 72 runs, the ac-counting residuals are 0 B ( 𝑆 = 0); mean Δ remains positive on held-out X (+0.0369 req/s, +2.1 pp SLO) and negative on held-out 
+
+E (−0.0070 req/s, −0.5 pp SLO), yielding an aggregate difference in differences of +0.0439 req/s (Figure 3(a)). From unrounded regrets, Rule C lowers mean regret from 0.0184 req/s under Rule A or Rule B to 0.0164 req/s ( −10 .8%). However, this reduction is fragile to a sin-gle segment: Rule C matches Rules A and B on six of the eight segments (median gain 0.0000 req/s), saving 0.0409 req/s on seg-ment E𝑏 2 (where evictions before use account for 73% of observed losses (𝑅 − 𝐼 ) + 𝐸 during observation) while losing 0.0251 req/s on E𝑏 3. Dropping E𝑏 2 under leave-one-out analysis turns Rule C’s mean difference negative ( −0.0036 req/s), and each static rule se-lects the best policy on only two of the eight segments. Workload shifts across bursts limit the value of a fixed offline choice. Wick-etKV therefore checks live ledger events when making admission decisions. 
+
+## 3.3 Queueing and Coordination Costs 
+
+Even a request that reuses its prefix can wait too long for stor-age. We examine this case in 36 runs on Qwen3-32B with two ranks, 12 GB of L2, wait_complete , and an emulated bandwidth limit of 0.50 GB/s per rank (1.0 GB/s aggregate): 16 runs on B@1.6 
+
+(two request-order manifests, orig and swap_scored_only , × four policies × two repetitions) and 20 runs on B@1.0 and B@1.2 (two rates × five policies × two repetitions). We fix generation at 12 output tokens per request (1,344 scored output tokens across 112 scored requests per run) and keep the warmup keys identical (digest 
+
+74eaf7dc ). Both DropXfr and EvictUn remain at 0 B (Figure 3(b)). 
+
+Write granularity. On B@1.6 , Shadow-v3-noYield splits writes into chunks of 4 or 16 pages without pausing between chunks. Relative to WT , queueing time per foreground read ( ReadQ/op ) falls by 64.9%–66.0%, from 207.3 to 72.8 ms on orig and from 225.3 to 76.5 ms on swap_scored_only . SLO attainment improves by 4.47 percentage points on orig (74.11% versus 69.64%) and by 8.48 points on swap_scored_only (84.82% versus 76.34%), while p95 TTFT falls by 905 and 1,228 ms, respectively. Neither loss counter captures this reduction in queueing time. Write delays and admission order. A 0.35 s yield budget allows writes to accumulate. When the backup queue reaches its pressure limit ( SkBQ of 42–78), the controller issues bursts of 16-page writes (pressure_fast_chunk ). Both the age of outstanding writes and the time prefetches spend in the queue increase. On B@1.2 , disabling the pause raises attainment from 79.91% with Bal-v3 to 83.04% with Bal-v3-noYield . This gain of 3.13 percentage points puts attainment 3.58 points above WT . When no pages are evicted before use, reordering requests across classes can also hurt. On B@1.6 ,disabling reordering ( Shadow-v3-noAdmit ) improves attainment by 1.79–2.23 percentage points over Shadow-v3 .
+
+Coordinating early stops. Each vote on whether to stop a read requires coordination between ranks. With stride=4 , a CPU collec-tive ( _all_reduce ) takes 1.12–2.20 ms. These votes cost 0.77–1.67 s per run, yet 95.8%–100% of them trigger no stop. Relative to WM-v3 
+
+without voting, frequent votes reduce attainment by 0.89 percentage points on B@1.0 and increase p95 TTFT by 311 ms on B@1.2 .
+
+Sensitivity to offered load. Distinct from the bandwidth-emulated attribution runs above, we measure 30 operating points on the physical SATA SSD. The sweep covers 12 points at 1.6–2.8 req/s on 8B and 18 points at 0.7–1.4 req/s on 32B with two ranks. At 2.0 req/s on 8B, WT leaves 1.48 GB of data uncopied ( DropXfr ). Class U attain-ment is 84.4%, with a p95 TTFT of 2,745 ms. Disabling L3 ( L2-only )shifts work to the GPU. The p95 of the maximum inter-token latency (ITLmax ) reaches 1,220.7 ms at 2.0 req/s and 2,366 ms at 2.8 req/s. For Stream B on 32B at 1.4 req/s, L2-only meets 50.0% of class U targets, and p95 ITLmax reaches 7,368 ms. Enabling L3 raises class U attainment to 88.5%–92.3% and reduces p95 ITLmax by 72%–78%. Above 1.0 req/s, however, write-through traffic reaches 34–43 GB on a drive that sustains only 0.278 GB/s for writes alone. This sustained write volume makes it essential to measure both traffic at EP1 and the remaining drain through EP2. The measurements motivate separate controls for reads, admis-sion, and writes in WicketKV (Section 4). Read progress and the cost of recomputing the missing tokens determine when to stop a prefetch. Evictions before use indicate when earlier GPU admission may preserve reuse. Even when neither intervention is warranted, shorter write chunks can reduce how long a foreground read waits. 
+
+## 4 System Design of WicketKV 
+
+Guided by the physical constraints and attribution results in Sec-tion 3, we design WicketKV , a non-intrusive storage-to-GPU asyn-chronous I/O control plane for SGLang v0.5.23. WicketKV preserves SGLang’s attention kernels, KV representation, and host eviction priority functions while coordinating reads, writes, and GPU ad-mission. 
+
+## 4.1 Architecture Overview 
+
+Figure 4 shows the four runtime hooks along the storage-to-GPU path. On the read path , queued L3 prefetches enter SLO-Aware Prefetching, and active coarse transfers invoke StreamRelease to track ready pages and stop slow tail reads cooperatively. On the 
+
+GPU admission path , waiting requests follow class priority with ready-first ordering inside each class, while cross-class class W promotion is gated by live ledger eviction counts and a class U wait guard. On the write path , Read-Aware Write Chunking splits coarse write-through flushes into 4- or 16-page chunks without active yield pauses, alongside an optional decoupled L2-to-L3 per-sistence filter. 
+
+## 4.2 Cooperative Read Truncation and TP Consensus ( StreamRelease )
+
+On file-backed storage paths that read pages progressively inside a coarse batch (up to 128 pages), StreamRelease turns opaque blocking reads into cooperatively truncatable transfers without shrinking batch sizes. It applies the fast-fail principle of SLO-aware storage interfaces [29] at the KV-page boundary. 
+
+Contiguous watermark and stopping boundary. As each page (or paced sub-batch) completes inside batch_get , the worker atomi-cally updates the contiguous ready-page counter 𝑃 ready , the started-page counter 𝑃 started , and pure service time 𝑡 svc . When early release is armed at target boundary 𝑃 target , the worker allows any page read already started with index 𝑖 < 𝑃 target to finish, exits the read loop at 𝑖 = 𝑃 target , and pads trailing entries as empty markers. Unissued trailing pages ( 𝑖 ≥ 𝑃 target ) never touch the storage backend, while pages 0 , . . . , 𝑃 target −1 commit as a contiguous 64 ·𝑃 target -token prefix with zero discarded tail transfers ( DropXfr = 0) at 1 × storage call count. On non-progressive blocking paths that cannot inspect per-page progress inside batch_get , StreamRelease cannot interrupt an in-flight batch and falls back to pre-batch cancellation. 
+
+Congestion-aware truncation predicate. During scheduler polls, 
+
+WicketKV evaluates in-flight reads satisfying 𝑃 min ≤ 𝑃 ready < 𝑃 tot 
+
+(𝑃 min = 4 pages). To avoid amortizing initial queue or lock wait over tiny prefixes, per-page service latency 𝜏 page uses measured service time 𝑡 svc /𝑃 ready once 𝑃 ready ≥ 8, and falls back to the live 1.5 s read-bandwidth EMA otherwise. For the remaining 𝑃 rem = 𝑃 tot − 𝑃 ready 
+
+pages and unmatched prompt suffix 𝐿 suf , remaining I/O time is ˆ︁ 𝑇 io =
+
+𝑃 rem · 𝜏 page . Using calibrated idle GPU recomputation cost 𝑐 recomp 
+
+(78 ms per 1,000 tokens for 8B TP = 1, 140 ms for 14B TP = 1, and 180 ms for 32B TP = 2), unmatched suffix time is 𝑇 suf = 𝐿 suf · 𝑐 recomp 
+
+and raw prefix recomputation time is 𝑇 rec = 64 𝑃 rem · 𝑐 recomp .In our frozen congestion-aware configuration ( stream_congestion_ aware=True ), both ahead GPU queueing and active decode pre-emption enter the truncation decision directly rather than acting only as post-hoc evaluation metrics. Over higher-priority or earlier equal-priority ready requests totaling 𝐿 ahead uncached tokens with 
+
+𝑛 run active decode streams, WicketKV estimates ahead GPU queue wait and system-adjusted recomputation cost as 
+
+𝑇 gpu_q = 𝐿 ahead · 𝑐 recomp ·(︁ 1 + 0.15 min (8, 𝑛 run ))︁ , (4) 
+
+𝑇 sys rec = 𝑇 rec ·(︁ 1 + 0.45 min (8, 𝑛 run ))︁ 
+
++ I[𝑞 write > 0] · 0.25 64 𝑃 rem 𝑏 tok 
+
+𝐵 𝑤 
+
+, (5) where 𝑞 write is the backup-queue depth, 𝑏 tok is KV bytes per token, and 𝐵 𝑤 is live write bandwidth. It then compares continuing the read against truncating now and recomputing the remaining prefix: 1 SLO-aware prefetching       
+
+> Arrival order
+> TP = 1
+> Virtual deadline
+> W1U1U2
+> U1W1U2
+> TP > 1 Strict FIFO
+> 2
+
+StreamRelease TP = 2 example                         
+
+> Rank 0 12345678
+> Rank 1 12345678
+> Stop at MAX(6, 5) = 6 Skip
+> Pready ≥ 4 Tnow <Twait Twait ≥ 0.70 × SLO c
+> 3
+
+Ledger-gated GPU admission        
+
+> Ready first
+> within class
+> May promote W
+> U2U1W1
+> W1U2U1
+> Cumulative E> 0 and all ready U waits < 0.5 s
+
+SSD read      
+
+> 123456
+> Write to SSD
+
+Copy to GPU      
+
+> 123456
+> Copy to host
+
+L3 SATA SSD L2 Host DRAM L1 GPU HBM    
+
+> Recompute 784
+
+Read-aware writeback No active yield   
+
+> Default 4 pages
+> 2 s read duty < 20% 16 pages
+
+Page lifecycle ledger Pending Skipped − Loss   
+
+> R−C
+
+R  
+
+> C−P
+
+C  
+
+> P−I
+
+P I = + +Uuse E S   
+
+> Used Evicted Resident unused unused
+
+Figure 4: WicketKV control-plane architecture. Preserving the host eviction strategy ( SLRU , pure LRU , TENURE , or Bidaw ), WicketKV 
+
+coordinates four runtime hooks driven by live Page Lifecycle Ledger signals: SLO-Aware Prefetching, TP-adaptive StreamRelease 
+
+in-batch truncation, ledger-gated GPU admission (cumulative 𝐸 > 0 with a < 0.5 s ready class U wait guard), and zero-yield 4/16-page Read-Aware Write Chunking with optional decoupled L2-to-L3 selective admission. ˆ︁ 
+
+𝑇 wait = 𝑇 elapsed + max (𝑇 gpu_q ,ˆ︁ 𝑇 io ) + 𝑇 suf , (6) ˆ︁ 
+
+𝑇 now = 𝑇 elapsed + 𝑇 gpu_q + 𝑇 sys rec + 𝑇 suf . (7) Early release triggers iff congestion-adjusted recomputation beats waiting and waiting threatens the request’s class SLO: ˆ︁ 
+
+𝑇 now <ˆ︁ 𝑇 wait ∧ˆ︁ 𝑇 wait ≥ 𝜆 · SLO 𝑐 , (8) with frozen slack 𝜆 = 0.70. Including 𝑇 gpu_q and the 0 .45 min (8, 𝑛 run )
+
+decode-stall penalty suppresses premature recomputation when-ever the GPU queue or active decoding batch is busy, while pre-empting coarse post-read timeout discards when storage reads stall. 
+
+TP-adaptive poll stride and single-collective consensus. Evalu-ating Equation (8) independently per rank under TP > 1 risks mismatched prefix boundaries or collective deadlocks; conversely, polling CPU collectives every four checks adds 0.77–1.67 s per run (Section 3.3). WicketKV resolves both inside SGLang’s lockstep 
+
+@rank_consensus progress-check loop, where every rank inspects the same operations in identical order with zero rank-local early returns. First, WicketKV throttles collective polling using a deter-ministic per-operation poll-invocation stride: 𝑠 poll = 1 on TP = 1(no collectives) and 𝑠 poll = 16 on TP > 1, entering _all_reduce 
+
+once every 16 progress-check invocations (4 × fewer collectives than 𝑠 poll = 4). Second, on each voting poll, all ranks execute a single unconditional MAX reduction on 
+
+v𝑟 =[︁ trig 𝑟 , next_boundary 𝑟 , not_ready 𝑟 , 𝑃 tot ,𝑟 ]︁ . (9) Rank 0 sets trig 0 via Equation (8) (other ranks set trig 𝑟 = 0). Each rank sets not_ready 𝑟 = I[𝑃 tot ,𝑟 = 0 ∨ ¬ started 𝑟 ] and computes a safe stopping watermark ahead of both completed and in-flight started pages: next_boundary 𝑟 =(︁ ⌊max (𝑃 ready ,𝑟 , 𝑃 started ,𝑟 )/ 𝑔 ⌋ + 1)︁ 𝑔, (10) where alignment step 𝑔 = 1 page on real_direct and 𝑔 = 4 pages (matching the chunk size) on throttled storage. Every rank arms the identical boundary 𝑃 target = 𝑣 ∗ [1] iff 𝑣 ∗ [0] = 1, 𝑣 ∗ [2] = 0, and 0 < 𝑣 ∗ [1] < 𝑣 ∗ [3].In Figure 4(2)’s 𝑔 = 1 example, rank 0 has 5 completed or started pages (next_boundary 0 = 6) and rank 1 has 4 (next_boundary 1 =
+
+5), so consensus arms 𝑃 target = max (6, 5) = 6; both ranks com-plete pages up to 6 and skip pages 7–8. Slow ranks, errors, and timeouts exit without deadlock: an unstarted or lagging rank sets not_ready 𝑟 = 1 to defer early release cleanly; a missing page or read failure pads trailing batch entries with None so the post-batch mini-mum reduction commits the longest contiguous prefix all ranks sup-ply; and host timeout cancellation sets an abort flag so background workers exit cleanly (per-page timeouts are disabled by default). After truncation, the ledger records three distinct quantities— 𝑃 target ,per-rank returned bytes ( 𝑅 ), and confirmed common prefix ( 𝑃 )— exposing any rank-skewed extra reads separately. Section 5.5 and Section 5.6 report observed vote counts, trigger rates, and collective overheads on Qwen3-32B. 
+
+## 4.3 Zero-Yield Write Chunking and Ledger-Gated Admission 
+
+Read-Aware Write Chunking. Section 3.3 showed that slicing background L2-to-L3 writes into 4-page chunks—expanding to 16 pages only when the 2 s read-bus duty cycle drops below 0.20—captures 64.9%–66.0% of foreground ReadQ/op reduction, whereas adding a 0.35 s yield pause triggers pressure_fast_chunk 
+
+bursts and inflates write age. WicketKV therefore freezes write chunking at 4/16-page slicing with max_yield_s = 0.0, pressure_ mode = bkp_q_only , and pressure_fast_chunk disabled, keeping background write drain monotonic. An optional persistence filter (write_admit_mode ) remains decoupled from L1-to-L2 admission so skipping an L3 write never reduces DRAM reuse. 
+
+SLO-Aware Prefetching and Ledger-Gated Admission. Class TTFT targets (SLO 𝑐 ) guide WicketKV differently across single- and multi-GPU deployments. On TP = 1, prefetches are prioritized by class U urgency using Smith virtual deadlines [30], and both 
+
+StreamRelease and waiting-queue admission use class SLOs. On TP > 1, prefetch queues stay strict FIFO for cross-rank deadlock safety, while rank 0’s StreamRelease predicate and waiting-queue admission still enforce class SLO priority. At GPU admission, WicketKV orders ready requests ahead of preparing requests within each SLO class. To prevent the 1.79– 2.23 pp loss observed when unconditional cross-class promotion fires under ample L2 capacity ( EvictUn = 0, Section 3.3), WicketKV 
+
+gates cross-class class W promotion on an 𝑂 (1) read of the live Page Lifecycle Ledger. In our frozen bkp_q_only configuration (where L2 free-fraction checks are disabled), freshly landed class W requests become eligible for promotion ahead of class U only after the ledger has cumulatively observed nonzero evictions before first use ( 𝐸 > 0, without decay or reset within a run), and promotion is suppressed whenever any ready class U request has waited at least 0.5 s. Section 5 reports worst-case class U and class W waits alongside exact gate-activation counts across all three models. 
+
+Non-intrusive composition and verification. WicketKV attaches via PYTHONPATH hooks around SGLang’s storage, radix cache, and scheduling policies without altering host eviction priority func-tions, composing with SLRU [31], pure LRU , TENURE , and Bidaw 
+
+(where Bidaw+WicketKV preserves Bidaw’s cost-aware eviction while WicketKV ’s prefetch and admission hooks override Bidaw’s SKF/Ready-Preparing sorting; Section 5.1). For controlled literature comparisons inside SGLang, our local Cascade-budget port com-putes the launch-time prefix split 𝑘 ∗ = ⌊( 𝐵 rem − 𝑁𝑐 recomp )/( 𝑐 load −
+
+𝑐 recomp )⌋ (using deterministic calibrated bandwidth on TP > 1) with the exact same recomputation rates, read bandwidth, and SLO targets as WicketKV . Our frozen evaluation controller passed a 56-test unit suite—expanded to 101 tests in the full repository— verifying byte conservation, seven-scenario page-level ground truth (cancel before issue, mid-batch stop, missing-page gap with 𝑃 <
+
+first_missing_page and cross-rank over-read accounting, slow-rank alignment, concurrent duplicate 𝑃 ≠ 𝐼 separation, insert rejection, and multi-generation evict-then-refetch), Cascade-budget bound-ary behavior, TP consensus lockstep, and online ledger gating. 
+
+## 5 Evaluation 
+
+When does fetching a prefix help a request meet its deadline? How does that decision affect requests already decoding? We compare 
+
+WicketKV with policies that vary how much they read, which pages they retain, and when they admit requests. We measure first-token latency, decoding stalls, and I/O through the end of each run. 
+
+## 5.1 Experimental Setup 
+
+Platform. We run SGLang v0.5.23 on a server with four NVIDIA A100 80 GB PCIe GPUs. Each run starts with idle GPUs and a private L3 directory. Physical storage experiments use an enter-prise SATA SSD ( /dev/sda3 ). The real_direct backend disables Python buffering and advises the kernel to discard cached pages (Section 3). Since the kernel can ignore this hint, we compare back-end and device counters. We identify bandwidth-controlled runs separately. 
+
+Workload. We draw 12 disjoint blocks of Mooncake sessions [10] using seed 1009. For Llama 3.1 8B-Instruct (8B), we calibrate the arrival rate on b0 and fix it at 2.0 req/s for b1 –b8 . Each test block contains 120 scored requests with fixed-length generation ( ignore_ eos=1 ). For five of the configurations, we rotate the order across blocks to balance their positions. For the LRU pairs, we alternate which policy runs first. We reserve b9 for natural termination and 
+
+b10 –b11 for sustained load. We run 8B on one GPU with 4 GB of host cache, 128 KiB of KV state per token, and the default prefetch timeout. We estimate recomputation at 78 ms per 1,000 tokens. TTFT targets are 1.5 s for interactive requests (class U) and 3.0 s for less urgent requests (class W). 
+
+Policies. We fix the default WicketKV configuration before testing ( OursKV-frozen , plugin ourskv-v6.3 , SLRU eviction). We compare it with 12 configurations on identical blocks. Native SGLang provides write-through with a timeout ( WT ), selective write-through ( Sel ), and a memory-only configuration ( L2-only ). 
+
+Sel couples host admission to persistence. L2-only recomputes tokens missing from both memory tiers. We implement four policies in SGLang. Cascade-budget selects a prefix length at enqueue time [21]. Cake-Split fixes the split between loading and recomputation at launch [20]. Both share WicketKV ’s cost estimates and write-through path. They omit Cascade’s online budget updates and Cake’s dynamic coordination of loading and re-computation, respectively. Our Bidaw port separates ready requests from those awaiting data, prefetches shorter KV sequences first, and uses cost-aware eviction [32]. Our TENURE port implements residency leases [33]. We also test WT-LRU , WicketKV -LRU , TENURE+ WicketKV , and 
+
+Bidaw+ WicketKV . The last retains Bidaw’s eviction rule but gives 
+
+WicketKV control over prefetch order and GPU admission. The 
+
+bidaw_sorts counter is zero on all eight blocks, compared with 110–7,478 per block for Bidaw alone. Finally, we run vLLM 0.35.0 with LMCache 0.5.9 MP Server on the same SSD with 4 GB of host cache and priority scheduling. This stack uses O_DIRECT (use_odirect=true ). HTTP timeouts count as missed targets and contribute no successful requests to goodput. 
+
+Metrics. SLO attainment measures the fraction of scored requests that meet their TTFT targets. Goodput divides that count by the measured-phase wall time from the first scored arrival to the last response (EP1), excluding warmup and post-response cache drain (EP2). We report the P95 of each request’s longest interval between consecutive output tokens (ITL max ). A feasible block requires at least 90% attainment for class U and 95% for class W. Mean client queueing must also stay below 50 ms, and all cache I/O must drain. We sample traffic at the last response (EP1) and after cache I/O drains (EP2). Backend counters isolate KV traffic, whereas 𝐷 𝑅 and 
+
+𝐷 𝑊 include all traffic on /dev/sda . We distinguish returned bytes Table 2: Llama 3.1 8B on the SATA SSD at 2.0 req/s. Each row averages eight held-out blocks. Attainment is in percent, latency in ms, and traffic and losses in GB per block. The last column pairs transfer discards ( 𝑅 − 𝐶 ) with evictions before use ( 𝐸 ). 
+
+Feasible Goodput TTFT attainment U TTFT ITL max Backend Device Losses Policy blocks (req/s) All U / W P95 / p99 P95 𝑅 / writes 𝐷 𝑅 / 𝐷 𝑊 (𝑅 − 𝐶 ) / 𝐸 
+
+WT 3/8 1.822 91.46 85.6 / 98.6 2,067 / 2,682 1,049.0 4.10 / 13.73 4.11 / 12.22 0.92 / 0.00 
+
+WicketKV 5/8 1.877 94.38 89.8 / 100.0 1,697 / 2,033 1,315.5 2.55 / 15.41 2.58 / 13.32 0.00 / 0.02 Sel 7/8 1.936 96.98 94.7 / 100.0 1,425 / 1,640 1,250.1 0.00 / 5.01 0.02 / 5.12 0.00 / 0.00 L2-only 7/8 1.946 97.29 95.2 / 100.0 1,411 / 1,682 1,752.8 0.00 / 0.00 0.02 / 0.04 0.00 / 0.00 Cake-Split [20] 7/8 1.921 96.35 93.4 / 100.0 1,620 / 2,079 1,240.5 1.33 / 17.29 1.34 / 13.02 0.02 / 0.00 Cascade-budget [21] 2/8 1.790 90.00 83.1 / 98.6 1,986 / 2,361 1,376.8 3.46 / 14.78 3.48 / 12.66 0.16 / 0.07 WT-LRU 1/8 1.773 88.96 81.8 / 97.6 2,339 / 2,744 1,505.1 4.63 / 15.66 4.64 / 13.68 1.08 / 0.16 
+
+WicketKV -LRU 5/8 1.890 94.90 91.2 / 99.5 1,640 / 1,974 1,125.9 2.93 / 17.38 2.95 / 14.39 0.09 / 0.05 TENURE [33] 2/8 1.817 91.35 85.3 / 98.9 2,200 / 2,721 1,296.3 4.21 / 13.46 4.25 / 11.89 0.86 / 0.07 TENURE+ WicketKV 4/8 1.900 95.52 92.0 / 100.0 1,683 / 2,255 1,192.8 2.84 / 14.68 2.88 / 12.82 0.14 / 0.08 Bidaw [32] 2/8 1.771 89.27 81.1 / 99.3 2,238 / 2,681 1,399.4 4.20 / 13.77 4.21 / 12.06 1.03 / 0.09 Bidaw+ WicketKV † 5/8 1.864 93.54 88.6 / 99.8 1,730 / 2,102 1,227.1 2.54 / 15.31 2.56 / 12.94 0.08 / 0.05 vLLM+LMCache ∗ 0/8 0.441 26.15 15.5 / 40.4 55,877 / 57,587 253.8 – 17.75 / 21.08 –  
+
+> †WicketKV replaces Bidaw’s scheduling rules and retains its eviction policy. ∗The external stack reports device writes at EP1. All SGLang traffic is measured through EP2. A dash denotes an unavailable counter.
+
+that never reach the host pool ( 𝑅 −𝐶 ) from bytes evicted before first use ( 𝐸 ). Every audited SGLang run has zero residuals in the byte checks of Section 2.2. Section 5.7 tests output agreement separately. 
+
+Statistics. We compute percentiles within each block using R-7 linear interpolation and average the block statistics. For each policy pair, we compute one difference per block. We report two-sided 95% Student-𝑡 intervals for mean paired differences (seven degrees of freedom for eight blocks). Selected comparisons also include 95% bootstrap intervals from 10,000 resamples of paired blocks. Subtracting rounded table entries can change the last digit of a paired difference. 
+
+## 5.2 First-Token Latency and I/O on 8B 
+
+Table 2 summarizes 104 runs across 13 configurations. All 96 SGLang runs complete every request. The three policies with the highest TTFT attainment read little or nothing from storage. 
+
+When recomputation is inexpensive. Recomputing 1,000 tokens takes 78 ms on an idle GPU. Reading the same KV state at 0.34 GB/s takes 382 ms, about 4 .9× as long (Section 3.1). At 2.0 req/s, L2-only 
+
+achieves the highest attainment (97.29%) and goodput (1.946 req/s). It also produces the longest decoding stalls. Its P95 ITL max reaches 1,752.8 ms, 33%–56% above the four WicketKV configurations. 
+
+Sel meets 96.98% of targets without any backend reads. It also writes less and has shorter decoding stalls than default WicketKV .
+
+Cake-Split recomputes about 83% of pages and reads 1.33 GB per block. It meets 96.35% of targets but writes 17.29 GB, the most among the SLRU policies. All three alternatives meet the feasibility criteria on seven blocks, compared with five for WicketKV .
+
+What changes under write-through. Holding SLRU fixed, Wick-etKV raises mean attainment from 91.46% with WT to 94.38%. At-tainment increases on seven blocks and decreases on one. The mean gain is 2.92 percentage points (95% 𝑡 -interval [0.39 , 5.44 ], bootstrap interval [0.73 , 4.69 ]). Feasible blocks increase from three to five. Class U attainment rises from 85.6% to 89.8%, still below the 90% threshold on average. Class W attainment rises from 98.6% to 100%. Overall P95 TTFT falls on every block, by 427.4 ms on average (95% interval for the change [− 611 .6, −243 .3] ms). For class U alone, P95 TTFT falls from 2,067 to 1,697 ms. Decoding pauses grow longer. The P95 of ITL max rises by 266.5 ms, from 1,049.0 to 1,315.5 ms. 
+
+Fewer reads, more writes, and drain transparency. Computed from unrounded eight-block aggregate (equivalently, mean) volumes, backend reads fall by 37.9% (4.10 to 2.55 GB) and device reads by 37.4% (4.11 to 2.58 GB); the unweighted mean of per-block reduc-tions is 31.1% and 30.1%, respectively. The ledger separates the 1.55 GB reduction in backend reads into two parts. Eliminating transfer discards accounts for 0.92 GB. The remaining 0.63 GB re-flects a decline in bytes copied into the host pool ( 𝐶 ), from 3.18 to 2.55 GB. By EP2, backend writes rise from 13.73 to 15.41 GB and device writes from 12.22 to 13.32 GB. The paired change in total backend traffic is +0.13 GB per block (95% interval [− 1.18 , 1.45 ] GB). The reduction in read traffic therefore does not establish a reduction in total I/O. Comparing EP1 and EP2 confirms no hidden write deferral: post-EP1 backend drain adds 1.29 GB under WT (12.43 to 13.73 GB; mean drain 3.86 s, max 9.01 s) and 1.38 GB under WicketKV (14.03 to 15.41 GB; mean 5.09 s, max 9.31 s), with zero undrained blocks (0/8). Table 3: Paired changes in 8B attainment (percentage points) and overall P95 TTFT (ms). Intervals refer to overall attain-ment.                                   
+
+> Baseline All 95% CI UP95
+> Default WicketKV minus each baseline
+> Cascade-budget +4.38 [2.76 ,5.99 ]+6.71 −368 .6
+> Bidaw +5.10 [3.69 ,6.52 ]+8.69 −422 .5
+> TENURE +3.02 [1.32 ,4.72 ]+4.56 −397 .7
+> With the same eviction rule on both sides
+> WT-LRU +5.94 [3.63 ,8.25 ]+9.42 −548 .2
+> TENURE +4.17 [1.61 ,6.72 ]+6.70 −334 .1
+> Bidaw +4.27 [2.43 ,6.11 ]+7.45 −365 .0
+
+Tail bounds, ledger-gate activity, and first-use proxy validation. 
+
+Across the eight 8B blocks, WicketKV lowers worst-case per-block maximum TTFT for both classes relative to WT : mean class U max TTFT drops from 2,935 to 2,233 ms, class W max TTFT drops from 2,557 to 2,006 ms, and class W P95 TTFT drops from 2,022 to 1,589 ms. Because evictions before use remain near zero on 8B (0.02 GB per block), the ledger gate suppresses 14,278 cross-class class W promotion checks and permits only one promotion across all eight blocks (on b4 ), confirming that 8B gains come primarily from StreamRelease , write chunking, and within-class ordering. Auditing all 214 newly inserted prefetch operations under WicketKV 
+
+across the eight blocks validates the serving-layer first-use proxy (Section 2.2): 211 operations (98.6%, covering 99.2% of inserted tokens) are first consumed by the requesting request itself, zero by another request, and three are evicted before use (zero unresolved), with a 3.47 ms median lag from host-to-GPU load to prefill start (WT : 155/155, 100.0% same-request consumption, 3.74 ms median lag). 
+
+Other policies in SGLang. Default WicketKV improves TTFT attainment and lowers overall P95 TTFT on all eight blocks against both Cascade-budget and Bidaw (Table 3). Bidaw discards 1.03 GB per block during transfer, compared with zero for WicketKV .Against TENURE, WicketKV improves attainment on seven blocks and ties on one. 
+
+Comparison across serving stacks. vLLM with LMCache com-pletes 96.7% of requests. On b7 , 26.7% time out. Across blocks, mean class U P95 TTFT reaches 55.9 s. The external stack meets 26.15% of all targets and 15.5% of class U targets. WicketKV improves on all eight blocks by a mean of 68.23 percentage points overall (95% interval [56 .80 , 79 .66 ]) and 74.35 points for class U. Goodput rises from 0.441 to 1.877 req/s (4 .26 ×). The external stack reads 17.75 GB per block from disk, about 6.9× as much as WicketKV . It writes 21.08 GB by EP1. Disabling 
+
+O_DIRECT in a three-block control reduces measured device reads to 5 MB. The comparison changes the I/O path, serving engine, and scheduler together. We cannot attribute the gap to the cache controller alone. 
+
+## 5.3 Interaction with Host Eviction 
+
+We next hold the eviction rule fixed within each pair (Figure 5(a)). TTFT attainment improves on seven blocks with SLRU and on all eight with each of LRU, TENURE, and Bidaw. This gives 31 gains, no ties, and one loss across 32 comparisons on the same eight blocks. These comparisons measure the combined controller and cannot isolate the contribution of ledger feedback alone. LRU sees the largest gain, 5.94 percentage points, and feasible blocks increase from one to five. With TENURE and Bidaw, transfer discards fall by 84% and 92%, respectively (Table 2). The Bidaw comparison replaces its scheduler as well (Section 5.1). It leaves open how much write chunking and StreamRelease would help under Bidaw’s own scheduling rules. The effect on decoding varies with the host policy. The P95 of ITL max rises with SLRU. It falls by 103.5 ms with TENURE, 172.4 ms with Bidaw, and 379.1 ms with LRU. The paired bootstrap intervals for Bidaw and LRU are [− 321 .7, −17 .8] and [− 776 .3, −47 .0] ms. 
+
+## 5.4 Longer Generations and Sustained Load 
+
+Natural termination. On b9 , all requests finish, with a mean of 115.8 output tokens. WicketKV and WT both meet 94.79% of TTFT targets, compared with 93.75% for Cascade-budget (Table 4). Equal attainment masks a difference in the tail. Class U P95 TTFT rises from 2,429 ms with WT to 3,307 ms with WicketKV .During decoding, WicketKV has the shortest P95 ITL max at 757.3 ms, 17.8% below WT and 19.9% below Cascade-budget . It eliminates transfer discards and reads 39.0% fewer backend bytes than WT . Cascade-budget also eliminates transfer discards and reads even less, yet its decoding stalls last longer. 
+
+Sustained replay. We replay 1,250 requests over approximately 627 s (10.4 minutes). Blocks b10 and b11 supply only 506 requests. We generate the remaining 744 by repeating sessions with a differ-ent salt for token IDs in each epoch. This preserves prefix sharing within an epoch and prevents artificial hits across epochs. 
+
+WicketKV leads the three policies in attainment (89.20%) and goodput (1.778 req/s). Class W reaches 95.7%, but class U reaches only 84.4%, below the 90% feasibility threshold. Class U P95 TTFT drops to 1,918 ms, 530 ms below WT and 330 ms below Cascade-budget . The ordering for decoding stalls reverses relative to b9 .
+
+WicketKV now has the longest P95 ITL max at 2,148.5 ms, compared with 1,911.2 ms for WT .
+
+WicketKV stops 90 reads early. Device reads fall from 30.07 to 16.95 GB (Figure 5(b)). Transfer discards fall from 9.21 GB with WT 
+
+to 0.59 GB. Evictions before use rise from 1.53 to 1.69 GB. 
+
+Work after the last response. Outstanding cache I/O drains in 10.3 s with WicketKV , compared with 12.4 and 15.5 s for the alter-natives. Device writes through EP2 total 120.51 GB for WicketKV 
+
+and 121.90 and 124.70 GB for the other policies. These totals cover the full replay, including writes that complete before EP1. 
+
+## 5.5 Qwen3-32B on Two GPUs 
+
+Controlled bandwidth. We first revisit the 36 development runs in Section 3.3 with a 12 GB host cache, wait_complete , and the same emulated 0.50 GB/s per-rank (1.0 GB/s aggregate) bandwidth limit used in the four-block 32B evaluation (Section 5.6). On B@1.2 ,
+
+Bal-v3-noYield reaches 83.04% attainment, 3.58 percentage points above WT . Class U attainment rises from 56.7% to 63.5%. On the order-swapped B@1.6 run, Shadow-v3-noYield reaches 84.82%, 8.48 points above WT . Both gains coincide with shorter read queues. SLRU base SLRU +WKV LRU base LRU +WKV TEN. base TEN. +WKV Bidaw base Bidaw +WKV Casc. budg.      
+
+> 75 80 85 90 95 100
+> SLO Attainment (%)
+> 91.5
+> 94.4
+> 89.0
+> 94.9
+> 91.3
+> 95.5
+> 89.3
+> 93.5
+> 90.0
+> (a) 8B SATA 8-block: four-base orthogonality (31W/0T/1L; WKV = WicketKV)
+> Overall SLO (base) Overall SLO (+WicketKV) Class U SLO Decode ITLmax P95
+> +2.9 +5.9* +4.2* +4.3*
+> WT (SLO 86.7%) Cascade (SLO 87.0%) WicketKV (SLO 89.2%)
+> 010 20 30
+> 10-Min Read / DropXfr (GB)
+> 29.90
+> 9.21
+> 20.69
+> 1.87
+> 16.77
+> 0.59
+> (b) ≥10-min sustained window ( n=1,250, 627 s)
+> Backend read R (GB) DropXfr loss (GB) Class U TTFT P95 (s)
+> 1000 1400 1800 2200
+> ITLmax P95 (ms)
+> 1.0 1.5 2.0 2.5
+> Class U TTFT P95 (s)
+> 2.45 s 2.25 s 1.92 s
+
+Figure 5: WicketKV on Llama 3.1 8B with a SATA SSD. (a) Overall TTFT attainment, class U attainment, and decode ITL max 
+
+P95 across eight held-out blocks when layering WicketKV (WKV ) atop four host eviction rules (31 gains, zero ties, and one loss across 32 paired comparisons; an asterisk marks gains on all eight blocks; †Bidaw+ WicketKV retains Bidaw’s eviction rule while replacing its scheduling rules), alongside Cascade-budget . (b) Backend reads ( 𝑅 ), transfer discards ( DropXfr ), and class U TTFT P95 during the 1,250-request (627 s) sustained replay. Relative to WT , WicketKV reduces backend reads by 43.9%, transfer discards by 93.6%, and class U P95 TTFT from 2.45 to 1.92 s (Table 4 reports whole-disk reads 𝐷 𝑅 ). Table 4: Two additional 8B replays on the SATA SSD. The first allows natural termination after at most 128 output tokens. The second includes 744 requests generated by repeating sessions with distinct token IDs across epochs. Latency is in ms and byte counts are in GB per replay. 
+
+Policy All (%) U (%) Goodput (req/s) U TTFT P95 ITL max P95 𝑅 / 𝐷 𝑅 (𝑅 − 𝐶 ) / 𝐸 
+
+Natural termination on b9 at 1.2 req/s 
+
+WT 94.79 91.1 1.072 2,429 920.9 3.74 / 3.76 0.47 / 0.20 Cascade-budget 93.75 89.3 1.047 2,889 945.7 2.04 / 2.05 0.00 / 0.17 
+
+WicketKV 94.79 91.1 1.062 3,307 757.3 2.28 / 2.29 0.00 / 0.20 
+
+Sustained replay on b10 –b11 at 2.0 req/s (1,250 requests over 627 s) 
+
+WT 86.72 80.8 1.730 2,448 1,911.2 29.90 / 30.07 9.21 / 1.53 Cascade-budget 87.04 81.9 1.739 2,248 2,051.7 20.69 / 20.84 1.87 / 1.68 
+
+WicketKV 89.20 84.4 1.778 1,918 2,148.5 16.77 / 16.95 0.59 / 1.69 
+
+Neither transfer discards nor evictions before use occur in these runs. Across 11 distinct development pairs, WicketKV improves attainment in nine, ties in one, and loses in one. It lowers P95 TTFT in ten. 
+
+Light read traffic on the physical SSD. After 18 calibration runs, we test nine configurations on each of streams A and B at 1.0 req/s. All 18 runs drain within 60 s with zero accounting residuals. Two concurrent readers sustain about 0.232 GB/s per rank. At this speed, selecting a short prefix before issuing the read works well. 
+
+Cake-Split elects to fetch 25% of the prefix. It reads 1.56 GB on A and 0.74 GB on B and meets 95.77% and 98.21% of targets, respectively. Its P95 ITL max ranges from 1,375 to 1,490 ms. Cascade-budget reaches 95.07% on A and 95.54% on B. Neither policy discards data during transfer. 
+
+WicketKV reaches 91.55% on A and 95.54% on B. It trails Cake-Split on both streams and ties Cascade-budget on B. With poll_ stride=16 , it discards 2.97 GB on A and 2.58 GB on B during trans-fer. These losses are substantial relative to the 3–7 GB read by poli-cies that fetch most of the prefix. A launch-time split avoids issuing reads for the omitted pages. Stopping later requires agreement across ranks, and a timeout can occur between polls. 
+
+A working set larger than DRAM. On B, the working set exceeds the 12 GB host cache. Sel meets 83.04% of all targets and 69.2% of class U targets. For L2-only , the corresponding rates are 87.50% and 73.1%. Their P95 ITL max values reach 4,341 and 3,599 ms, re-spectively. Across all seven L3-enabled policies on B, overall attain-ment spans 91.96%–98.21% (94.64%–98.21% excluding standalone 
+
+TENURE , gaining 8.9–15.2 percentage points over Sel ; both Wick-etKV and Cascade-budget gain 12.5 points). Among the SLRU-based L3 policies ( WT , Cascade-budget , Cake-Split , and WicketKV ), P95 ITL max falls to 1,490–1,776 ms—a reduction of 51%–59% relative to 
+
+L2-only and 59%–66% relative to Sel . With poll_stride=16 , Wick-etKV executes 316 collective votes on Stream A and 228 on Stream B (532/544, or 97.8%, non-triggered, averaging 495.7 ms of collective time per run). Across both streams, EP1-to-EP2 drain adds 9.43 GB under WT (27.5 s mean drain) and 10.73 GB under WicketKV (29.9 s mean drain), both completing within the 60 s budget. Adding WicketKV to TENURE raises attainment from 90.85% to 91.55% on A. On B, the gain is 2.68 percentage points, from 91.96% to 94.64%. Class U P95 TTFT falls by 473 ms on A and by 642 ms on B, reaching 2,682 ms on B. 
+
+Sensitivity to load. In a separate SATA rate sweep, L2-only meets just 50.0% of class U targets on B at 1.4 req/s. Its P95 ITL max reaches 7,368 ms. At the same rate on A, WicketKV meets 93.66% of all targets, above both WT and L2-only , and records no transfer dis-cards. At 0.7 req/s, WicketKV cuts transfer discards relative to WT 
+
+by 60.2% on Stream A (6.59 to 2.62 GB) and by 87.1% on Stream B (5.18 to 0.67 GB), with drain times of 1.7–12.7 s. Above 1.0 req/s, write-through traffic puts pressure on a device that sustains only 0.278 GB/s of writes (Section 3.1). 
+
+## 5.6 High-Reuse Workloads on Larger Models 
+
+We use four new disjoint blocks ( b1 –b4 in a separate split) with 128 scored requests each and at least four turns per session. We cap L1 at 32k tokens and L2 at 6 GB per rank. Both models use the same 
+
+WicketKV implementation, timeout policy, and write-through path. We compare policies within each setting because the models differ in storage bandwidth, request rate, and TTFT targets (Table 5). Each paired interval in Table 6 has three degrees of freedom. 
+
+14B on the SATA SSD. Qwen3-14B uses 160 KiB of KV state per token. Idle prefill takes 140 ms per 1,000 tokens, compared with 78 ms on 8B. Prefill stalls eight active decoding streams for 1,181 ms. 
+
+L2-only , the best policy for TTFT on 8B, now has the lowest at-tainment (80.66%). It also has the longest P95 ITL max (2,657.6 ms). 
+
+WicketKV reaches 89.65% attainment and lowers P95 ITL max by 1,057.5 ms (39.8%) relative to L2-only . Against WT , it raises attain-ment by 4.88 percentage points and lowers P95 ITL max from 1,653.7 to 1,600.1 ms. 
+
+Cake-Split is the strongest standalone baseline on 14B. It meets 91.21% of TTFT targets and leads default WicketKV on three of four blocks. WicketKV trails by 1.56 percentage points on average but lowers P95 ITL max by 267.5 ms (14.3%). It also writes 17.2% fewer backend bytes (28.74 versus 34.72 GB) and fewer device bytes (22.18 versus 24.10 GB). Cascade-budget has the shortest P95 ITL max at 1,446.3 ms, despite lower TTFT attainment. 
+
+14B with residency leases. TENURE+ WicketKV has the highest mean attainment (91.99%) and goodput (1.190 req/s). Compared with TENURE, it raises class U attainment by 12.1 points to 87.1%, lowers class U P95 TTFT by 696 ms, and reduces transfer discards by 66%. Compared with L2-only , it reduces P95 ITL max by 1,036.9 ms (39.0%). The combined policy leads Cake-Split by 0.78 points on average, but each wins two blocks. TENURE+ WicketKV lowers P95 ITL max 
+
+by 246.9 ms and writes 18.9% fewer backend bytes (28.15 versus 34.72 GB). On 14B, EP1-to-EP2 drain adds 2.27 GB (7.1 s mean) un-der WT and 2.35 GB (8.4 s mean) under WicketKV (0/4 undrained). First-use auditing confirms 170/174 (97.7%, 97.1% of tokens) newly inserted WicketKV prefetches are first consumed by the requesting request itself (zero by another request, four evicted; 3.97 ms median lag to prefill start). Under tighter L2 pressure, the ledger gate opens on two of four blocks (5 and 7 cross-class class W promotions versus 22,720 gated skips), lowering class W P95 TTFT from 3,795 ( WT ) to 3,284 ms ( WicketKV ) and 3,071 ms ( TENURE+ WicketKV ) without inflating worst-case class U max TTFT (3,860, 3,932, and 3,278 ms, respectively). 
+
+32B with bandwidth-limited storage. Qwen3-32B takes 180 ms per 1,000 tokens on idle GPUs. Here we emulate 0.50 GB/s per rank (1.0 GB/s in aggregate). Several policies read 40–45 GB per block, well above the volumes in Section 5.5. 
+
+WicketKV reads more than WT (44.25 versus 41.23 GB), yet cu-mulative read queueing time drops from 57.8 to 12.1 s per block. This 79% reduction coincides with a 49% drop in transfer discards (19.19 to 9.82 GB). The increase in reads reflects a larger volume of data reaching DRAM. Subtracting transfer discards from backend reads gives 22.04 GB copied to host memory with WT and 34.43 GB with WicketKV . The ledger counts a copied page as reused only after its first observed use. 
+
+WicketKV improves attainment by 7.81 points over WT , with three wins and one tie. These results measure the full policy. Sec-tion 3.3 separately examines write chunks of 4 and 16 pages. Against Cake-Split , WicketKV gains only 0.59 points overall. Class U gains 2.59 points and its P95 TTFT falls by 265 ms. Class W attainment falls from 79.3% to 78.3%. WicketKV cuts cumulative read queueing by 74% and backend writes by 24.5% (62.84 versus 83.23 GB). Cake-Split still discards fewer bytes during transfer and has shorter decoding stalls. 
+
+32B with residency leases. TENURE+ WicketKV meets 68.36% of TTFT targets. Its P95 ITL max is 819.6 ms below TENURE and 881.6 ms below WT . The combined policy and Cake-Split each win two blocks. The combined policy gains 2.93 points overall and 3.58 points for class U. It lowers P95 ITL max by 355.5 ms and cumulative read queueing by 68%. Backend writes fall by 22.1%, from 83.23 to 64.84 GB. 
+
+L2-only achieves the highest attainment (74.41%) and goodput (0.739 req/s) on this workload, outperforming both default Wick-etKV and TENURE+ WicketKV on TTFT attainment in all four blocks (0/0/4 in Table 6). However, its P95 ITL max reaches 3,659.1 ms, 1.92 × the 1,905.8 ms of TENURE+ WicketKV (a 47.9% reduction in decoding stalls). Selecting a policy solely by first-token attainment would therefore favor the configuration with the longest pauses during generation. Across the four 32B blocks, EP1-to-EP2 drain adds 1.11 GB (1.6 s mean) under WT and 1.34 GB (2.0 s mean) under WicketKV (0/4 undrained). First-use auditing confirms 222/238 (93.3%, 92.3% of tokens) newly inserted WicketKV prefetches are first consumed by the requesting request itself (one by another request, 15 evicted; 7.09 ms median lag to prefill start). With poll_stride=16 , Wick-etKV performs 284–350 collective votes per block (1,252/1,264, or 99.1%, non-triggered; mean 663.2 ms of collective time per block; TENURE+ WicketKV : 98.6% non-triggered, 610.6 ms). The ledger gate permits cross-class class W promotions on three of four blocks (18–24 promotions per block versus 1,870 skips), reducing both class U max TTFT (6,753 to 5,674 ms) and class W P95/max TTFT (7,691/10,469 to 7,079/8,903 ms; 5,949/8,654 ms with 
+
+TENURE+ WicketKV ). Table 5: Four high-reuse blocks per model with 128 scored requests per block. All 64 runs completed and drained through EP2. GP denotes goodput. Latency percentiles are in ms and traffic is in GB per block. The last column reports device traffic for 14B and cumulative read queueing time for 32B. 
+
+(a) Qwen3-14B on a SATA SSD One GPU, 1.3 req/s, TTFT targets of 2.0 s (U) and 3.5 s (W). Policy GP (req/s) All (%) U / W (%) U TTFT P95 ITL max P95 𝑅 / writes 𝑅 − 𝐶 𝐷 𝑅 / 𝐷 𝑊 
+
+WT 1.097 84.77 76.7 / 92.4 3,206 1,653.7 10.33 / 25.62 4.14 10.38 / 21.38 
+
+WicketKV 1.159 89.65 84.3 / 94.7 2,653 1,600.1 8.52 / 28.74 1.58 8.55 / 22.18 Cake-Split [20] 1.179 91.21 86.3 / 95.8 2,385 1,867.7 4.92 / 34.72 0.15 4.96 / 24.10 Cascade-budget [21] 1.074 83.01 69.3 / 95.8 2,843 1,446.3 8.74 / 28.28 1.19 8.77 / 22.38 L2-only 1.036 80.66 69.7 / 90.8 3,190 2,657.6 0.00 / 0.00 0.00 0.03 / 0.06 Bidaw [32] 1.084 83.98 73.8 / 93.5 3,438 1,822.5 10.90 / 26.09 4.30 10.93 / 21.25 TENURE [33] 1.081 83.59 75.0 / 91.6 3,369 1,785.3 10.87 / 25.56 4.62 10.90 / 21.54 TENURE+ WicketKV 1.190 91.99 87.1 / 96.6 2,673 1,620.7 7.55 / 28.15 1.55 7.58 / 22.89 
+
+(b) Qwen3-32B with emulated storage at 0.50 GB/s per rank Two GPUs, 1.0 req/s, TTFT targets of 2.0 s (U) and 4.0 s (W). Policy GP (req/s) All (%) U / W (%) U TTFT P95 ITL max P95 𝑅 / writes 𝑅 − 𝐶 Read wait (s) WT 0.574 58.20 43.9 / 69.0 5,337 2,787.4 41.23 / 76.83 19.19 57.8 
+
+WicketKV 0.651 66.02 49.7 / 78.3 4,494 2,302.5 44.25 / 62.84 9.82 12.1 Cake-Split [20] 0.645 65.43 47.1 / 79.3 4,759 2,261.3 22.51 / 83.23 1.63 46.3 Cascade-budget [21] 0.533 54.10 39.4 / 65.3 5,381 2,559.5 41.46 / 77.59 18.82 54.6 L2-only 0.739 74.41 62.4 / 83.5 4,487 3,659.1 0.00 / 0.00 0.00 0.0 Bidaw [32] 0.575 58.20 46.2 / 67.3 5,908 2,593.4 39.91 / 76.21 16.00 52.9 TENURE [33] 0.535 54.30 42.5 / 63.1 5,547 2,725.4 40.40 / 77.34 19.33 52.8 TENURE+ WicketKV 0.674 68.36 50.7 / 81.8 4,702 1,905.8 44.69 / 64.84 10.45 14.7 
+
+Table 6: Paired changes in TTFT attainment relative to each row’s baseline, in percentage points. Each policy column reports the mean change followed by wins, ties, and losses across four blocks. Brackets give 95% paired 𝑡 -intervals where available. Default WicketKV uses SLRU. 
+
+Qwen3-14B, SATA SSD Qwen3-32B, emulated storage Baseline Default TENURE+ WicketKV Default TENURE+ WicketKV 
+
+WT +4.88 4/0/0 +7.23 4/0/0 +7.81 3/1/0 +10 .16 4/0/0 Cake-Split −1.56 1/0/3 +0.78 2/0/2 +0.59 3/0/1 +2.93 2/0/2 Cascade-budget +6.64 [4.49 , 8.79 ] 4/0/0 +8.98 [4.39 , 13 .58 ] 4/0/0 +11 .91 4/0/0 +14 .26 4/0/0 Bidaw +5.66 4/0/0 +8.01 4/0/0 +7.81 4/0/0 +10 .16 3/0/1 TENURE +6.05 [0.84 , 11 .27 ] 4/0/0 +8.40 [3.93 , 12 .87 ] 4/0/0 +11 .72 [1.12 , 22 .32 ] 4/0/0 +14 .06 4/0/0 L2-only +8.98 [1.56 , 16 .41 ] 4/0/0 +11 .33 [5.45 , 17 .20 ] 4/0/0 −8.40 [− 16 .85 , 0.06 ] 0/0/4 −6.05 [− 12 .01 , −0.10 ] 0/0/4 
+
+## 5.7 Output Agreement after Partial Prefetch 
+
+We run Qwen3-32B on two ranks and compare 16 greedily gener-ated tokens with a cold reference run ( ref1 ). The prompt ( p258 )contains 16,512 tokens. Both a full 258-page load ( full_l3 ) and a 16-page partial load ( trunc_normal ) match all 16 reference tokens. A forced 140-page prefix ( trunc_force ) fails the exact-match test. The third token differs (zero-based position 2, token IDs 198 and 25). The maximum absolute log-probability difference is 0.0185. We disable WicketKV and seed native SGLang’s SLRU cache with the first 140 pages from the cold run. Native SGLang reproduces the same change and matches all 16 tokens from the forced run. The maximum absolute log-probability difference between these two runs is 0.000000 at the reported precision, including probes with identical histories. One possible explanation is a change in bfloat16 reduction order near the 8,192-token (128-page) prefill boundary. The observed logit gaps range from 0.000 to 0.125. The native control reproduces the discrepancy without isolating its numerical cause. Preserving cached KV values therefore does not guarantee identical greedy outputs across prefix lengths. 
+
+## 6 Related Work 
+
+Prefix reuse across memory tiers. Orca schedules requests at it-eration boundaries [34]. PagedAttention and vAttention manage the growing KV state of active requests through paging and virtual memory [5, 35]. RadixAttention indexes shared prefixes in a radix tree [27]. Prompt Cache reuses attention states for prompt mod-ules [4], and CacheBlend selectively recomputes tokens to reuse cached text beyond a common prefix [36]. FlexGen distributes inference state across the GPU, host memory, and storage [37]. CachedAttention and Pensieve retain conversation state across turns [1, 38]. Mooncake and LMCache make KV state available across serving instances [10, 11]. Preble routes requests to exploit prefix locality [39]. A storage hit still leaves the server with a scheduling decision. If the GPU becomes available before the prefix arrives, should the request wait, recompute the missing tokens, or yield to another request? 
+
+Retention and staging. SLRU and S3-FIFO use access history to limit the space occupied by infrequently reused objects [31, 40]. LLM servers can also anticipate reuse from pending work. KVFlow exploits dependencies in agent workflows [2], and TENURE leases blocks needed by queued requests [33]. PEEK uses shared prefixes in the request queue to guide admission and eviction [41]. Bidaw accounts for KV loading costs when ordering requests and uses predicted reuse to guide host eviction [32]. Prefetching early can hide I/O latency but ties up host mem-ory while a request waits. TripleKV predicts when tools will finish and prefetches KV blocks into DRAM [3]. TempoKV delays the allocation of staging space until retrieval approaches [23]. 
+
+py-kvcache bounds staging memory and lets requests share reads in progress [42]. FlatCake examines SSD read amplification in KV storage [24]. Two reads can contribute equally to amplification but call for dif-ferent actions. Stopping a read early can avoid fetching pages that a timeout would discard. Once the pages reach DRAM, admitting a ready request sooner may prevent their eviction before use. The Page Lifecycle Ledger distinguishes the two events. Section 5.3 evaluates how WicketKV works with four host eviction policies. 
+
+Loading, recomputation, and GPU scheduling. Sarathi-Serve splits prefill into chunks to limit interference with decoding [16]. Dist-Serve and Splitwise assign the two phases to separate instances [17, 18]. Llumnix migrates active requests across instances [19], and LoongServe adjusts sequence parallelism as demand changes [43]. A partial cache hit creates the same scheduling problem when the GPU needs to recompute the missing suffix. Cake loads and recomputes KV state from opposite ends of a sequence and adjusts where the two operations meet [20]. Cas-cade updates each request’s latency budget to guide scheduling, prefetching, and recomputation [21]. Strata schedules GPU work around cache loading delays [12]. A scheduler can release a request to the GPU while the storage backend continues fetching the same prefix. WicketKV coordinates both decisions. On backends that ex-pose page-level progress, StreamRelease coordinates an early stop across tensor-parallel ranks within a batch. Section 5.1 specifies which decisions our local Cake-Split and Cascade-budget baselines implement. 
+
+Storage interference and persistence. Tail latency can dominate the response time of a service [44]. On flash devices, foreground reads can wait behind writes and garbage collection [13, 14]. MittOS lets the operating system reject I/O requests that are unlikely to meet a latency target [29]. For KV caches, Gandalf considers flash endurance when selecting writes [45]. SARIA uses eviction and reuse history to decide which blocks to persist [22]. Tutti sched-ules GPU-initiated I/O according to available slack [15]. WicketKV 
+
+controls both which pages reach storage and how much data each write transfers. An optional filter selects pages for persistence in-dependently of host admission. During reads, smaller write chunks let the device interleave the two operations without a fixed pause. We compare traffic at the last response and after outstanding I/O drains to account for deferred work. 
+
+Reducing the amount of KV data. H2O and SnapKV use attention patterns to select tokens to retain [46, 47]. StreamingLLM retains initial tokens alongside a recent window [48]. InfiniGen and Quest select KV entries or pages for attention [49, 50]. KIVI quantizes KV state [51], and ShadowKV uses a low-rank representation of keys [52]. WicketKV leaves the KV representation and the attention kernel unchanged. It reuses a contiguous prefix and recomputes the missing suffix. Section 5.7 examines how the choice of that boundary can affect greedy decoding. 
+
+## 7 Conclusion 
+
+We presented WicketKV , a control plane that coordinates tiered KV cache I/O and GPU admission for requests with different TTFT targets. Its Page Lifecycle Ledger distinguishes transfer discards from evictions before first use. StreamRelease lets tensor-parallel ranks stop reads early and retain the longest prefix they all con-firm. WicketKV splits background writes to limit read delays. Ob-served evictions and request urgency guide GPU admission. On Llama 3.1 8B with a SATA SSD, WicketKV raised mean TTFT at-tainment across eight held-out blocks from 91.46% under SGLang’s native write-through policy to 94.38%. Disk read volume fell by 37.4%, but backend writes increased and decoding stalls lengthened. On Qwen3-14B with the same SSD, attainment rose by 4.88 per-centage points and P95 ITL max fell. On Qwen3-32B with emulated storage, recomputing all host-cache misses yielded the highest at-tainment and longest stalls. Combining WicketKV with TENURE yielded the shortest stalls. How servers sharing an NVMe pool should balance first-token latency against decoding stalls remains an open question. 
+
+## References   
+
+> [1] Bin Gao, Zhuomin He, Puru Sharma, Qingxuan Kang, Djordje Jevdjic, Junbo Deng, Xingkun Yang, Zhou Yu, and Pengfei Zuo. Cost-efficient large language model serving for multi-turn conversations with CachedAttention. In Proceedings of the 2024 USENIX Annual Technical Conference (ATC ’24) , pages 111–126, Santa Clara, CA, 2024. USENIX Association.
+
+[2] Zaifeng Pan, Ajjkumar Dahyalal Patel, Yipeng Shen, Zhengding Hu, Yue Guan, Wan-Lu Li, Lianhui Qin, Yida Wang, and Yufei Ding. KVFlow: Efficient prefix caching for accelerating LLM-based multi-agent workflows. In Advances in Neural Information Processing Systems (NeurIPS ’25) , pages 139912–139931, Red Hook, NY, 2025. Curran Associates, Inc. [3] Shashwat Jaiswal, Chloe Alverti, Mengmei Ye, Chen Wang, Hubertus Franke, Fan Lai, Tianyin Xu, and Josep Torrellas. TripleKV: Predict, prefetch, protect – KV cache management for AI agents. arXiv:2611.25112, 2026. [4] In Gim, Guojun Chen, Seung seob Lee, Nikhil Sarda, Anurag Khandelwal, and Lin Zhong. Prompt Cache: Modular attention reuse for low-latency inference. In Proceedings of Machine Learning and Systems (MLSys ’24) , 2024. [5] Woosuk Kwon, Zhuohan Li, Siyuan Zhuang, Ying Sheng, Lianmin Zheng, Cody Hao Yu, Joseph E. Gonzalez, Hao Zhang, and Ion Stoica. Efficient memory management for large language model serving with PagedAttention. In Pro-ceedings of the 29th ACM Symposium on Operating Systems Principles (SOSP ’23) ,pages 611–626, New York, NY, 2023. ACM. doi: 10.1145/3600006.3613165. [6] Joshua Ainslie, James Lee-Thorp, Michiel de Jong, Yury Zemlyanskiy, Federico Lebrón, and Sumit Sanghai. GQA: Training generalized multi-query transformer models from multi-head checkpoints. In Proceedings of the 2023 Conference on Empirical Methods in Natural Language Processing (EMNLP ’23) , pages 4895–4901, Singapore, 2023. Association for Computational Linguistics. doi: 10.18653/v1/ 2023.emnlp-main.298. [7] Aaron Grattafiori, Abhimanyu Dubey, Abhinav Jauhri, Abhinav Pandey, Ab-hishek Kadian, et al. The Llama 3 herd of models. arXiv:2407.21783, 2024. [8] An Yang, Anfeng Li, Baosong Yang, Beichen Zhang, Binyuan Hui, et al. Qwen3 technical report. arXiv:2505.09388, 2025. [9] SGLang Contributors. SGLang v0.5.23. Software release, 2026. URL https: //github.com/sgl-project/sglang/tree/v0.5.23. [10] Ruoyu Qin, Zheming Li, Weiran He, Jialei Cui, Feng Ren, Mingxing Zhang, Yongwei Wu, Weimin Zheng, and Xinran Xu. Mooncake: Trading more storage for less computation — a KVCache-centric architecture for serving LLM chatbot. In Proceedings of the 23rd USENIX Conference on File and Storage Technologies (FAST ’25) , pages 155–170, Santa Clara, CA, 2025. USENIX Association. [11] Yuhan Liu, Yihua Cheng, Jiayi Yao, Yuwei An, Xiaokun Chen, Shaoting Feng, Yuyang Huang, Samuel Shen, Rui Zhang, Kuntai Du, and Junchen Jiang. LMCache: An efficient KV cache layer for enterprise-scale LLM inference. arXiv:2510.09665, 2025. [12] Zhiqiang Xie, Ziyi Xu, Mark Zhao, Yuwei An, Vikram Sharma Mailthody, Scott Mahlke, Michael Garland, and Christos Kozyrakis. Strata: Hierarchical context caching for long context language model serving. In Proceedings of the 20th USENIX Symposium on Operating Systems Design and Implementation (OSDI ’26) ,pages 1–16, Seattle, WA, 2026. USENIX Association. [13] Shiqin Yan, Huaicheng Li, Mingzhe Hao, Michael Hao Tong, Swaminathan Sun-dararaman, Andrew A. Chien, and Haryadi S. Gunawi. Tiny-Tail Flash: Near-perfect elimination of garbage collection tail latencies in NAND SSDs. In Pro-ceedings of the 15th USENIX Conference on File and Storage Technologies (FAST ’17) , pages 15–28, Santa Clara, CA, 2017. USENIX Association. [14] Huaicheng Li, Martin L. Putra, Ronald Shi, Xing Lin, Gregory R. Ganger, and Haryadi S. Gunawi. IODA: A host/device co-design for strong predictability contract on modern flash storage. In Proceedings of the 28th ACM Symposium on Operating Systems Principles (SOSP ’21) , pages 263–279, New York, NY, 2021. ACM. doi: 10.1145/3477132.3483573. [15] Shi Qiu, Yifan Hu, Xintao Wang, Wenhao Zhu, Jianqin Yan, Hao Chen, Kaiqiang Xu, Kai Chen, and Yiming Zhang. Tutti: Making SSD-backed KV cache practical for long-context LLM serving. arXiv:2605.03375, 2026. [16] Amey Agrawal, Nitin Kedia, Ashish Panwar, Jayashree Mohan, Nipun Kwa-tra, Bhargav Gulavani, Alexey Tumanov, and Ramachandran Ramjee. Taming throughput-latency tradeoff in LLM inference with Sarathi-Serve. In Proceedings of the 18th USENIX Symposium on Operating Systems Design and Implementation (OSDI ’24) , pages 117–134, Santa Clara, CA, 2024. USENIX Association. [17] Yinmin Zhong, Shengyu Liu, Junda Chen, Jianbo Hu, Yibo Zhu, Xuanzhe Liu, Xin Jin, and Hao Zhang. DistServe: Disaggregating prefill and decoding for goodput-optimized large language model serving. In Proceedings of the 18th USENIX Symposium on Operating Systems Design and Implementation (OSDI ’24) ,pages 193–210, Santa Clara, CA, 2024. USENIX Association. [18] Pratyush Patel, Esha Choukse, Chaojie Zhang, Aashaka Shah, Íñigo Goiri, Saeed Maleki, and Ricardo Bianchini. Splitwise: Efficient generative LLM inference using phase splitting. In Proceedings of the 51st Annual International Symposium on Computer Architecture (ISCA ’24) , pages 118–132, Buenos Aires, Argentina, 2024. IEEE. doi: 10.1109/ISCA59077.2024.00019. [19] Biao Sun, Ziming Huang, Hanyu Zhao, Wencong Xiao, Xinyi Zhang, Yong Li, and Wei Lin. Llumnix: Dynamic scheduling for large language model serv-ing. In Proceedings of the 18th USENIX Symposium on Operating Systems Design and Implementation (OSDI ’24) , pages 173–191, Santa Clara, CA, 2024. USENIX Association. [20] Shuowei Jin, Xueshen Liu, Qingzhao Zhang, and Z. Morley Mao. Compute or load KV cache? why not both? In Proceedings of the 42nd International Conference on Machine Learning (ICML ’25) , volume 267 of Proceedings of Machine Learning Research , 2025. URL https://proceedings.mlr.press/v267/jin25d.html. [21] Muhammad Adnan, Rohan Mahapatra, Prashant J. Nair, Daniel Berger, Pan-tea Zardoshti, Rodrigo Fonseca, and Esha Choukse. Cascade: Exploiting SLO-aware latency budget for fair and high goodput LLM inference serving. arXiv:2608.06557, 2026. [22] Hui Li, Qihui Zhou, Xiao Yan, Shumeng Zhang, Zijie Dai, Zequn Gong, Mingcong Song, Guoping Long, Hongjie Si, and James Cheng. SARIA: Persistence-aware KV caching with coordinated DRAM–SSD reload for LLM agents. arXiv:2610.31169, 2026. [23] Jay H. Park, Hyungjun Kim, and Dong Kim. TempoKV: Timely staging of LLM KV caches for memory-semantic flash. arXiv:2609.35065, 2026. [24] Xin Huang, Teng Ma, Zhuoran Li, Yibo Zhao, Zhaoshi Li, Qianchao Zhu, Wei Yang, Chenxi Wang, Tao Xie, and Youwei Zhuo. A flat KV cache storage archi-tecture for LLM serving. arXiv:2610.38355, 2026. [25] Rajarshi Chowdhury. I/O for LLM inference: a survey of storage and memory bottlenecks. Artificial Intelligence Review , 59, 2026. doi: 10.1007/s10462-026-11651-1. [26] Tri Dao. FlashAttention-2: Faster attention with better parallelism and work partitioning. In International Conference on Learning Representations (ICLR ’24) ,2024. [27] Lianmin Zheng, Liangsheng Yin, Zhiqiang Xie, Chuyue Sun, Jeff Huang, Cody Hao Yu, Shiyi Cao, Christos Kozyrakis, Ion Stoica, Joseph E. Gonzalez, Clark Barrett, and Ying Sheng. SGLang: Efficient execution of structured lan-guage model programs. In Advances in Neural Information Processing Systems (NeurIPS ’24) , pages 62557–62583, Red Hook, NY, 2024. Curran Associates, Inc. [28] Mohammad Shoeybi, Mostofa Patwary, Raul Puri, Patrick LeGresley, Jared Casper, and Bryan Catanzaro. Megatron-LM: Training multi-billion parameter language models using model parallelism. arXiv:1909.08053, 2019. [29] Mingzhe Hao, Huaicheng Li, Michael Hao Tong, Chrisma Pakha, Riza O. Suminto, Cesar A. Stuardo, Andrew A. Chien, and Haryadi S. Gunawi. MittOS: Support-ing millisecond tail tolerance with fast rejecting SLO-aware OS interface. In 
+
+Proceedings of the 26th ACM Symposium on Operating Systems Principles (SOSP ’17) , pages 168–183, New York, NY, 2017. ACM. doi: 10.1145/3132747.3132774. [30] Wayne E. Smith. Various optimizers for single-stage production. Naval Research Logistics Quarterly , 3(1–2):59–66, 1956. doi: 10.1002/nav.3800030106. [31] Ramakrishna Karedla, J. Spencer Love, and Bradley G. Wherry. Caching strategies to improve disk system performance. IEEE Computer , 27(3):38–46, 1994. doi: 10.1109/2.268884. [32] Shipeng Hu, Guangyan Zhang, Yuqi Zhou, Yaya Wei, Ziyan Zhong, and Jike Chen. Bidaw: Enhancing key-value caching for interactive LLM serving via bidirectional computation–storage awareness. In Proceedings of the 24th USENIX Conference on File and Storage Technologies (FAST ’26) , pages 101–116, Santa Clara, CA, 2026. USENIX Association. [33] Amir Noohi and Antonio Barbalace. TENURE: Residency leases for tiered LLM KV caches. In Proceedings of the ACM Symposium on Cloud Computing (SoCC ’26) , New York, NY, 2026. ACM. doi: 10.1145/3828161.3857864. [34] Gyeong-In Yu, Joo Seong Jeong, Geon-Woo Kim, Soojeong Kim, and Byung-Gon Chun. Orca: A distributed serving system for transformer-based generative models. In Proceedings of the 16th USENIX Symposium on Operating Systems De-sign and Implementation (OSDI ’22) , pages 521–538, Carlsbad, CA, 2022. USENIX Association. [35] Ramya Prabhu, Ajay Nayak, Jayashree Mohan, Ramachandran Ramjee, and Ashish Panwar. vAttention: Dynamic memory management for serving LLMs without PagedAttention. In Proceedings of the 30th ACM International Conference on Architectural Support for Programming Languages and Operating Systems (ASPLOS ’25) , pages 1133–1150, New York, NY, 2025. ACM. doi: 10.1145/3669940. 3707256. [36] Jiayi Yao, Hanchen Li, Yuhan Liu, Siddhant Ray, Yihua Cheng, Qizheng Zhang, Kuntai Du, Shan Lu, and Junchen Jiang. CacheBlend: Fast large language model serving for RAG with cached knowledge fusion. In Proceedings of the ACM European Conference on Computer Systems (EuroSys ’25) , pages 94–109, New York, NY, 2025. ACM. doi: 10.1145/3689031.3696098. [37] Ying Sheng, Lianmin Zheng, Binhang Yuan, Zhuohan Li, Max Ryabinin, Beidi Chen, Percy Liang, Christopher Ré, Ion Stoica, and Ce Zhang. FlexGen: High-throughput generative inference of large language models with a single GPU. In Proceedings of the 40th International Conference on Machine Learning (ICML ’23) , volume 202 of Proceedings of Machine Learning Research , pages 31094–31116. PMLR, 2023. [38] Lingfan Yu, Jinkun Lin, and Jinyang Li. Stateful large language model serving with Pensieve. In Proceedings of the ACM European Conference on Computer Systems (EuroSys ’25) , New York, NY, 2025. ACM. doi: 10.1145/3689031.3696086. [39] Vikranth Srivatsa, Zijian He, Reyna Abhyankar, Dongming Li, and Yiying Zhang. Preble: Efficient distributed prompt scheduling for LLM serving. In International Conference on Learning Representations (ICLR ’25) , 2025. [40] Juncheng Yang, Yazhuo Zhang, Ziyue Qiu, Yao Yue, and K. V. Rashmi. FIFO queues are all you need for cache eviction. In Proceedings of the 29th ACM Symposium on Operating Systems Principles (SOSP ’23) , New York, NY, 2023. ACM. doi: 10.1145/3600006.3613147. [41] Bing Xie, Zhipeng Wang, Masahiro Tanaka, and Zhen Zheng. PEEK: Predictive queue-informed KV cache management for LLM serving. arXiv:2607.02525, 2026. [42] Joseph Kanichai, Tiziano De Matteis, and Animesh Trivedi. Building py-kvcache: A performance characterization of external KV caching for vLLM with NVMe SSDs. arXiv:2609.11744, 2026. [43] Bingyang Wu, Shengyu Liu, Yinmin Zhong, Peng Sun, Xuanzhe Liu, and Xin Jin. LoongServe: Efficiently serving long-context large language models with elastic sequence parallelism. In Proceedings of the 30th ACM Symposium on Operating Systems Principles (SOSP ’24) , pages 640–654, New York, NY, 2024. ACM. doi: 10.1145/3694715.3695948. [44] Jeffrey Dean and Luiz André Barroso. The tail at scale. Communications of the ACM , 56(2):74–80, 2013. doi: 10.1145/2408776.2408794. [45] Maharani A. P. Irawan, Kuntai Du, Jiayi Yao, Dongjoo Seo, Yuyang Huang, Haryadi S. Gunawi, and Junchen Jiang. Gandalf: Flash shall not die! increasing flash storage lifetime for KV cache offloading in LLM serving. arXiv:2610.30791, 2026. [46] Zhenyu Zhang, Ying Sheng, Tianyi Zhou, Tianlong Chen, Lianmin Zheng, Ruisi Cai, Zhao Song, Yuandong Tian, Christopher Ré, Clark Barrett, Zhangyang Wang, and Beidi Chen. H2O: Heavy-hitter oracle for efficient generative inference of large language models. In Advances in Neural Information Processing Systems (NeurIPS ’23) , 2023. [47] Yuhong Li, Yingbing Huang, Bowen Yang, Bharat Venkitesh, Acyr Locatelli, Hanchen Ye, Tianle Cai, Patrick Lewis, and Deming Chen. SnapKV: LLM knows what you are looking for before generation. In Advances in Neural Information Processing Systems (NeurIPS ’24) , Red Hook, NY, 2024. Curran Associates, Inc. doi: 10.52202/079017-0722. [48] Guangxuan Xiao, Yuandong Tian, Beidi Chen, Song Han, and Mike Lewis. Effi-cient streaming language models with attention sinks. In International Conference on Learning Representations (ICLR ’24) , 2024. [49] Wonbeom Lee, Jungi Lee, Junghwan Seo, and Jaewoong Sim. InfiniGen: Efficient generative inference of large language models with dynamic KV cache manage-ment. In Proceedings of the 18th USENIX Symposium on Operating Systems Design and Implementation (OSDI ’24) , 2024. [50] Jiaming Tang, Yilong Zhao, Kan Zhu, Guangxuan Xiao, Baris Kasikci, and Song Han. Quest: Query-aware sparsity for efficient long-context LLM inference. In 
+
+International Conference on Machine Learning (ICML ’24) , 2024. [51] Zirui Liu, Jiayi Yuan, Hongye Jin, Shaochen Zhong, Zhaozhuo Xu, Vladimir Braverman, Beidi Chen, and Xia Hu. KIVI: A tuning-free asymmetric 2bit quantization for KV cache. In Proceedings of the 41st International Conference on Machine Learning (ICML ’24) , volume 235 of Proceedings of Machine Learning Research , pages 32332–32344. PMLR, 2024. [52] Hanshi Sun, Li-Wen Chang, Wenlei Bao, Size Zheng, Ningxin Zheng, Xin Liu, Harry Dong, Yuejie Chi, and Beidi Chen. ShadowKV: KV cache in shadows for high-throughput long-context LLM inference. arXiv:2410.21465, 2024.

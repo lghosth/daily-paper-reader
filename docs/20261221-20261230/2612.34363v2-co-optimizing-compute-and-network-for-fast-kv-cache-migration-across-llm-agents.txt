@@ -1,0 +1,401 @@
+Title: Co-Optimizing Compute and Network for Fast KV Cache Migration Across LLM Agents
+
+URL Source: https://arxiv.org/pdf/2612.34363v2
+
+Published Time: Wed, 23 Dec 2026 04:30:03 GMT
+
+Number of Pages: 10
+
+Markdown Content:
+# Co-Optimizing Compute and Network for Fast KV Cache Migration Across LLM Agents 
+
+Zixuan Chen 1∗, Haiping Wang 2, Yuxin Qi 1, Zirui Wan 1, Hao Wang 2, Hao Mei 2
+
+> 1
+
+Cloud Computing Research Institute, China Telecom 2Fudan University 
+
+Abstract —Multi-agent large language model (LLM) services often share long contexts from one specialized model to another. Recomputing the receiver’s key-value (KV) cache repeats prefix work, but existing state-of-the-art migration methods repair the cache only on the receiver and leave sender compute idle. We present Handoff, which co-schedules sender compute, network transfer, and receiver compute to achieve high-performance KV cache migration. At each layer, Handoff chooses direct KV reuse, sender-side projection, receiver-side projection, or receiver recomputation. Cache-Ready Operation Selection and Scheduling (CROSS) profiles unsafe choices, searches route assignments using measured costs, and validates complete plans end to end against a task-score gate. It returns the minimum-latency validated plan within the screened space under the profiled cost model. We implement Handoff on vLLM and evaluate it on a two-node cluster with 16 A100-80GB GPUs using nine model pairs from 0.5B to 70B parameters and 10 to 400 Gbps links. At 100 Gbps, Handoff reduces time to first token (TTFT) by up to 80.7% relative to the state-of-the-art methods. Across 21 cases spanning seven model pairs and three datasets, Handoff loses at most 2.1% in absolute task score, while KV projection weights use at most 0.04% of GPU memory. 
+
+Index Terms —multi-LLM serving, KV cache reuse, KV cache transfer 
+
+I. I NTRODUCTION 
+
+Large language models (LLMs) are increasingly used as the computational backbone of interactive applications, including code generation, image generation, machine translation, and data analysis [1]–[3]. As these applications become more capable, they also become more resource-intensive: they pro-cess long contexts, holding large-scale key-value (KV) caches, invoke multiple tools, and operate under strict latency re-quirements. This creates substantial pressure on LLM serving infrastructure, especially during prefill, where processing long shared prefixes can dominate time-to-first-token (TTFT) and consume GPU and network resources [4]–[7]. Reducing re-dundant prefill computation is therefore critical for improving both serving latency and resource efficiency. Collaborative LLM agents are becoming a common design pattern [2], [8]. As shown in Figure 1, modern agent systems often organize a user request as a workflow across multiple 
+
+∗ Corresponding author: Zixuan Chen (zixuanchen@acm.org) Accepted to IEEE INFOCOM 2027, preview version only. © 2027 IEEE. Personal use of this material is permitted. Permission from IEEE must be obtained for all other uses, in any current or future media, including reprinting/republishing this material for advertising or promotional purposes, creating new collective works, for resale or redistribution to servers or lists, or reuse of any copyrighted component of this work in other works. Base Coder Planner           
+
+> Search Travel
+> Coding task Searching task Booking task
+> Base Base KV KV KV KV Pre-trained base LLM Fine-tuned Fine-tuned Fine-tuned Fine-tuned
+
+Fig. 1. A multi-agent LLM service routes requests among specialized models fine-tuned from a shared base. 
+
+specialized agents rather than relying on a single monolithic model. For example, a general-purpose agent may first inter-pret the request, retrieve relevant documents, and construct tool outputs before handing the task to a coding, translation, or domain-specific reasoning agent. These agents can be fine-tuned from the same base model to acquire specialized capabil-ities [9] and may share a large common context. However, the KV caches cannot be directly reused because of the different parameters. As a result, when an upstream agent has already processed the shared prefix, a downstream agent may repeat much of the same prefill computation unless it can reuse the upstream agent’s intermediate states. Recent work has shown that cross-model KV cache reuse is possible even when models are not identical. Existing approaches generally fall into three categories. Identical-cache fine-tuning constrains a family of fine-tuned models to produce compatible KV representations, enabling direct cache reuse, as in ICaRus [10]. Learned cache translation trains an auxiliary model to convert KV states from one model to another, as in Cache-to-Cache [11]. Critical-layer recomputation identifies receiver-sensitive layers through profiling, recomputes those layers on the receiver, and reuses the remaining sender-produced KV cache, as in DroidSpeak [12]. These techniques support reusing prefix computation across related agent models while accounting for inference quality. However, efficient cross-agent KV reuse requires moving reusable states from the sender to the receiver, making KV migration unavoidable. This migration is itself expensive. Existing methods typically require the sender to transmit activation states, KV caches, or both to the receiver over the network. These payloads can be large, and the transfer lies on the migration critical path: the receiver cannot continue decod-ing until the required states are ready. Consequently, existing schemes cannot fully hide this transfer behind computation. arXiv:2612.34363v2 [cs.DC] 22 Dec 2026 When bandwidth is limited, this transfer can dominate end-to-end migration latency and even make TTFT higher than full receiver recomputation. To address this problem, we propose Handoff , a system for efficient KV cache reuse across collaborative LLM agents. Handoff is based on a key observation: during cross-agent KV cache migration, the sender can use retained hidden states to construct receiver-compatible KV states. Handoff formulates migration as a coordinated execution problem across the sender GPU, network, and receiver GPU. For each receiver layer, Handoff may reuse the corresponding sender KV state, construct a projected KV state from a retained sender hidden state, or recompute the full receiver layer. Projection may run on either the sender or the receiver. These construction and placement choices create multiple routes with different compute, communication, and quality trade-offs. Handoff realizes this idea through the Cache-Ready Op-eration Selection and Scheduling ( CROSS ) model for KV migration. CROSS separates the logical KV cache construction plan from the physical execution plan that schedules its operations. It determines which layers reuse sender KV, which layers use projected KV, which layers are recomputed, where projection runs, and how operations are scheduled across the sender, network, and receiver. Because the generalized planning problem is strongly NP-hard, Handoff performs offline planning for each model pair and resource regime. It first filters unsafe projected-KV choices using single-layer profiles, then uses measured costs to guide a branch-and-bound search that validates promising complete plans end to end. Handoff executes the resulting compiled plan directly at runtime, avoiding expensive online optimization. We make three contributions. 1) We show that existing cross-model KV cache migration methods confine cache repair to the receiver and leave sender compute idle. Handoff coordinates collaborative cache construction across the sender GPU, network, and receiver GPU, and introduces lightweight sender-side KV projection from retained hidden states as a schedulable route. 2) We formulate CROSS as a quality-constrained optimiza-tion that coordinates KV cache construction choices with computation and communication scheduling for each model pair and resource regime. CROSS combines single-layer screening, cost-guided branch-and-bound, and end-to-end validation to find the minimum-latency validated plan within the screened space under the profiled cost model. 3) We implement Handoff on vLLM and evaluate it on a two-node cluster with 16 A100-80GB GPUs, nine model pairs from 0.5B to 70B parameters, and six bandwidth settings from 10 to 400 Gbps. At 100 Gbps, the measured TTFT reduction relative to full receiver recomputation ranges from 51.2% to 86.7%. Across all 21 quality cases, validated construction plans lose no more than 2.1% in absolute task score relative to full recomputation. The KV projection weights use at most 0.04% of provisioned GPU memory. II. B ACKGROUND 
+
+A. KV Cache Transfer 
+
+For an LLM with parameters θ, let x1: i be the current token sequence, Eθ the prefill computation, and Dθ one decoding step. Suppressing layer indices, inference can be written as 
+
+C1: i = ( K1: i, V 1: i) = Eθ (x1: i),pθ (xi+1 | x1: i) = Dθ (xi, C 1: i). (1) Prefill materializes the KV cache C1: i for the input prefix, after which decode reuses the cache and appends the state of each generated token. We use layer KV state to mean the key and value tensors for the migrated prefix at one transformer layer. For repeated execution of the same model θ, the KV cache produced for an identical prefix x1: i is directly reusable. vLLM manages KV state in non-contiguous blocks and sup-ports shared-prefix reuse [4], while SGLang’s RadixAtten-tion indexes prefixes for matching, reuse, and cache-aware scheduling [5]. Disaggregated systems also move KV state across workers [13], [14]: Mooncake organizes serving around distributed KV storage [15], and P/D-Serve transfers KV state between separated prefill and decode instances [6]. Most of these mechanisms support KV reuse or transfer only between instances of the same model, where the cached state is directly compatible with the consumer. In a multi-turn LLM application, a router may move a request from one specialized or fine-tuned model to another while preserving the accumulated interaction history [8]. We call the model that has already processed this token prefix the 
+
+sender and the next model the receiver . The sender has CS 
+
+> 1: i
+
+=
+
+EθS (x1: i), whereas the receiver requires CR 
+
+> 1: i
+
+= EθR (x1: i).Although both models receive the same token prefix, equal cache shapes do not imply compatibility. Fine-tuning can change the hidden trajectory, normalization parameters, and KV projection weights that produce each layer’s KV state. Di-rectly reusing sender state can change receiver behavior [12]. The most direct solution is full recomputation : the receiver replays the prefix through every layer to construct its native KV cache. Although this is equivalent to ordinary receiver prefill, it discards all sender-side prefix computation, delays the first new token, and becomes more expensive as the interaction history grows. Cross-model KV cache migration seeks to remove this repeated prefix work from the receiver’s critical path [4], [16]. 
+
+B. KV Cache Migration 
+
+Existing cross-model KV cache migration methods can be divided into two categories according to whether they require model-side changes. The first category modifies fine-tuning or adds learned conversion modules. ICaRus freezes a shared cache-producing logical encoder and trains task-specific log-ical decoders, making caches identical by construction. It Receiver-recomputed KV Reused KV     
+
+> Hidden states
+> Sender
+> KV cache
+> Decode
+> Reused KV
+> KV cache Fig. 2. DroidSpeak reuses non-critical sender layer KV states and recomputes profiled critical groups on the receiver.
+
+must therefore be incorporated during fine-tuning [10]. Cache-to-Cache keeps the LLM weights frozen but trains source-projection and receiver-fusion modules for each model pair. Its published setup uses 500K samples, and its online path still constructs both models’ state and executes cache fusion [11]. Both approaches require upfront preparation or additional model components, which complicates low-overhead deploy-ment. The second category leaves existing models unchanged. CacheBlend, although designed for cached RAG fusion rather than cross-model migration, selectively recomputes the KV state of a subset of tokens and overlaps this work with cache loading [17]. DroidSpeak first measures layer sensitivity, then profiles complete contiguous recomputation configurations rather than composing the single-layer results. As shown in Figure 2, it reuses sender-produced layer KV states outside the chosen group and recomputes the group on the receiver from a transferred hidden-state boundary. This restriction keeps profiling quadratic in the number of layers and limits where receiver recomputation can begin. DroidSpeak also pipelines receiver recomputation with remote state loading [12]. It requires no model retraining, but its published online action set contains no operation that constructs receiver-compatible layer KV states on the sender. Handoff keeps the existing models unchanged and integrates sender computation, network transfer, and receiver computa-tion into one schedule domain. Handoff chooses where each receiver KV state is produced and orders the operations to minimize the critical path under current resource conditions. III. O BSERVATION AND INSIGHT 
+
+A. Observation 1: Receiver-Centric Migration Does Not Use Sender Compute 
+
+Existing state-of-the-art KV-cache migration designs gener-ally optimize what to transfer or recompute on the receiver without treating sender compute as a schedulable migration resource. DroidSpeak, for example, transfers reusable layer KV states and a boundary hidden state, then executes every profiled repair layer on the receiver [12]. This design overlaps state transfer with receiver recomputation, but it does not allow the sender to perform repair. We measure this behavior for a Qwen2.5-0.5B sender and a Qwen2.5-0.5B-Instruct receiver connected through a 100-Gbps link with ConnectX-6 network interface card. Both services use continuous batching [18] with a batch size of Sender GPU util. Receiver GPU util. Networking GPU util 020 40 Gbps 050 100 Time (s) 0 2 4 6 8      
+
+> Fig. 3. GPU utilization and network activity during six migrations at 100 Gbps with DroidSpeak. Attention
+> Hk-1
+> GQA
+> KV cache Qk
+> Kk
+> Vk
+> FFN
+> K1:k V1:k
+> Hidden states ××WQk
+> WKk
+> WVk
+> Norm Norm Hk
+> Hidden states Wup
+> Wdown
+> Layer k
+> Fig. 4. Schematic of a typical LLM layer. The red dashed box highlights the weight matrices required by the sender projection module.
+
+64. We execute six consecutive KV cache migrations with DroidSpeak on one uninterrupted serving timeline and sample the sender and receiver GPU utilization together with the transfer intervals. Figure 3 shows that DroidSpeak performs all repair on the receiver. This leaves room to accelerate migration by allowing the sender to produce projected KV states. Handoff treats sender KV projection as an optional migra-tion operation. The next two observations examine its resource cost and its effect on output quality. 
+
+B. Observation 2: Sender KV Projection Is Lightweight 
+
+Sender KV projection is lightweight because it requires only a small fraction of each receiver layer’s parameters. As Figure 4 shows, the red dashed box marks the receiver’s projection weights. The remaining receiver-layer parameters, including the feed-forward network (FFN) [16], are not stored or executed on the sender. This reduction is common across model architectures, al-though its exact magnitude is model-specific. Across four grouped-query attention (GQA) models [19], one KV pro-jection module accounts for 1.55%–4.35% of a full decoder layer’s parameter storage. The OLMo2 model uses multi-head attention (MHA) [16]. Its module is wider at 16.58%, which remains less than one fifth of a full layer. On an A100 GPU, projecting four layers over a 512-token prefix takes 0.98–2.16 ms across five GQA and MHA model pairs. A separate audit of 127 model configurations, including mixture-of-experts (MoE) and multi-head latent attention (MLA) mod-els [20], as well as hybrid-attention models, finds that storing up to 16 KV projection modules uses a median of about 0.77% of checkpoint storage and at most 9.04%. For each receiver layer k selected for projection, the sender retains one compatible hidden-state tensor HSk−1 and one corresponding KV projection module. A plan that projects m
+
+layers therefore stores m projection weight modules across requests and retains m hidden-state tensors only until mi-gration completes. At the operator level, this information is 0 5 10 15 20 25 31 
+
+> Projected layer Qwen2.5-7B → Instruct Mistral-7B → OpenHermes OLMo2-7B → Instruct
+> 0.0% 0.0% 0.0% 0.0% 0.0% 0.0% 0.0% 0.0% 0.0% 0.0% 0.0% +0.3% 0.0% 0.0% 0.0% +1.2% +2.0% 0.0% +1.0% +0.3% +2.0% 0.0% 0.0% 0.0% 0.0% +0.6% +1.5% +0.3% N/A N/A N/A N/A +2.0% 0.0% 0.0% 0.0% 0.0% +0.7% 0.0% +0.7% +0.9% +0.5% -2.0% 0.0% -0.5% -0.8% +2.7% +0.2% +0.7% -1.6% +1.5% +0.7% +2.0% +0.7% +2.0% 0.0% +0.2% +2.0% 0.0% +2.8% +2.8% +2.0% +2.8% +0.3% 0.0% 0.0% 0.0% +0.4% -1.4% +1.4% +1.4% +2.2% +1.1% +1.7% +2.6% +0.1% +4.4% +5.5% +2.8% +6.4% +2.9% +0.3% +1.3% -0.6% +1.6% -0.6% +1.6% +1.8% +2.0% +0.4% +2.8% +0.5% +1.4% +0.5% +1.1% +0.4%
+
+Fig. 5. Single-layer receiver-attention projection sensitivity on HotpotQA for multiple 7B model pairs. 
+
+sufficient to construct the projected layer-k KV state. The remaining question is whether KV cache constructed from sender-produced hidden states preserves the receiver’s task accuracy. Observation 3 addresses this question through offline profiling. 
+
+C. Observation 3: Sender KV Projection Has High Quality 
+
+Fine-tuning can alter hidden-state representations, so apply-ing the receiver’s KV projection to a sender hidden state does not necessarily preserve receiver quality. DroidSpeak tests direct reuse by replacing one native receiver-layer KV state with the sender’s existing KV state. Handoff tests a distinct perturbation: it applies that receiver layer’s KV projection to the preceding sender hidden state and replaces the native cache with the resulting projected KV state. We perform this single-layer substitution offline for each model pair and receiver layer, keeping all other layers native. Figure 5 reports the mean signed F1-score change in per-centage points relative to full receiver computation, averaged over 200 HotpotQA [21] contexts. The experiment isolates the quality effect of this projection and identifies layers where the projected-KV route is locally unsafe. Handoff uses single-layer results only to screen primitive routes and validates each complete construction plan end to end. Execution plans may share a validation record only if they preserve both the construction plan and numerical protocol. Changes to precision, kernels, or arithmetic require revalidation. Together, these observations show that sender KV projection is a lightweight, profile-gated operation that expands where projected KV states can be produced. KV cache construction should be treated as a resource-aware placement decision rather than a receiver-only repair step. 
+
+Key insight 
+
+Cross-model KV cache migration should co-optimize compute and network across the sender GPU, network, and receiver GPU within a single scheduling domain. IV. D ESIGN 
+
+A. Overview 
+
+Handoff coordinates migration work across the sender GPU, network, and receiver GPU to minimize KV cache migration latency. It separates how each receiver layer’s KV state is Receiver-recomputed KV Reused KV Sender-projected KV        
+
+> Hidden states
+> Sender
+> KV cache Receiver attentions
+> Sender-side KV projection
+> Decode
+> Reused KV
+> KV
+
+Fig. 6. An example plan combining direct KV reuse, KV projection, and continuous full-layer recomputation. Sender Receiver         
+
+> State GPU GPU State
+> HState k-1
+> Original KVC k
+> HState k-1
+> T a r g e t
+> KVC k
+> Compute HState k-1
+> Original KVC k
+> P r o j . KVC kCompute
+> Networking
+> ①Directly reusing
+> ③Receiver projection
+> ②Sender projection
+> ④Full-layer recomputation
+
+Fig. 7. Four routes: ① direct reuse ( DR ), ② sender-side projection ( SP ), 
+
+③ receiver-side projection ( RP ), and ④ continuous full-layer recomputation (CR ). Routes ② and ③ can produce the same projected KV state under a matching numerical protocol, but remain distinct construction routes. The CR 
+
+needs to produce the receiver hidden state required by the next layer. 
+
+constructed from where and when the corresponding oper-ations run. A logical KV cache construction plan specifies direct reuse, sender-projected KV, receiver-projected KV, or continuous full-layer recomputation for each layer. The exe-cution plan binds the required operations and schedules them. Figure 6 shows one execution plan that mixes these choices across layers. Offline, single-layer profiling filters locally unsafe choices and measures route costs. CROSS searches the remaining space and validates promising complete construction plans end to end. Handoff compiles an execution plan only after its construction plan passes validation for each model pair and resource regime. Handoff targets structured multi-agent workflows where the intended receiver is known before sender prefill, so the controller retains the hidden states and projection modules needed by the eligible plans. For dynamic routing among a finite set of candidate receivers, Handoff could retain the union of their required hidden states and modules at addi-tional sender memory cost. During migration, it maps observed sender load, receiver load, and bandwidth to a profiled regime and executes the corresponding plan. Plan search and quality profiling remain off the request path. 
+
+B. Migration Routes and Primitive Operations 
+
+For an L-layer receiver and layer k, let CSk and HSk−1
+
+denote the sender’s layer KV state and hidden state entering the layer, respectively. Let CRk and HRk denote the receiver’s target KV state and hidden state leaving the layer. Figure 7 shows four distinct construction routes. S, N, and R denote operations assigned to the sender GPU, network, and receiver GPU, respectively. The route vector is 
+
+ρ = ( a1, . . . , a L), ak ∈ { DR , SP , RP , CR }, (2) so ak explicitly distinguishes sender-side projection from receiver-side projection. The two routes remain separate choices in ρ due to distinct resources and numerical execu-tions, even when producing the same projected KV state. 
+
+Route ①: Direct KV reuse ( DR ). For ak = DR , Handoff transfers CSk without migration computation. The primitive screen admits this choice only when sender provenance is safe for the model pair and layer. 
+
+Route ②: sender-side KV projection ( SP ). For ak = SP , the sender applies the receiver’s layer-k KV projection to HSk−1
+
+and transfers the resulting projected KV state. This route uses sender compute and sends a KV payload. 
+
+Route ③: receiver-side KV projection ( RP ). For ak = RP ,Handoff transfers HSk−1 and the receiver applies its layer-k KV projection locally. This route uses receiver compute and sends a hidden-state payload. Under matching receiver projection weights, dtype, kernels, and numerical protocol, SP and RP 
+
+can produce the same receiver KV state CRk without HRk . They remain distinct route choices and require separate validation records for the complete construction plan. 
+
+Route ④: Continuous full-layer recomputation ( CR ). For 
+
+ak = CR , the receiver executes the complete layer and produces both CRk and HRk . Consecutive CR choices form a receiver-hidden-state chain. Let χk = 1[ak = CR ] and let 
+
+b1 = χ1, bk = max(0 , χ k − χk−1),∑︁ Lk=1 bk ≤ Kseg .
+
+(3) Each bk = 1 starts a full-layer segment. Layer 1 starts from the receiver embedding, while a later segment starts from a retained and transferred HSk−1 and propagates HR internally. Reuse or projection breaks the chain. Thus Kseg = 1 per-mits one contiguous continuation interval, while larger values permit multiple recomputation segments. Across the evaluated models, profiling found that allowing at most two segments balances quality and latency. We therefore use Kseg = 2 for every model except Qwen2.5-0.5B, for which one segment is sufficient and we use Kseg = 1 .Single-layer profiles screen the DR , SP , and RP routes and measure their costs. They may also guide the segment budget, but only an end-to-end test of ρ validates the complete provenance composition. CROSS next chooses a validated construction plan and optimizes its execution plan. 
+
+C. Quality-Validated CROSS Model 
+
+Notation contract. A CROSS instance is indexed by model pair m and resource regime η over L receiver layers. The route vector ρ = ( a1, . . . , a L) uses the four choices in Equation (2), while π ∈ Eη (ρ) denotes a physical execution plan. For a primitive o, the tuple (Io, O o, d ηo , r o, γ o) gives its inputs, outputs, profiled duration, assigned resource, and route. The plan directed acyclic graph (DAG) is Gπ = ( Xπ ∪ { z}, E π ),where z is the receiver-ready sink, τπ (o) is the completion time of o, and Tprefix (π) = τπ (z). The target cache set is 
+
+CR = {CR 
+
+> 1
+
+, . . . , C RL }. Qfull and Qρ are the Full-recompute and route-vector task scores, and VR ρ is the complete-plan validation record. BS is the sender memory budget, Sender GPU Network Receiver GPU Receiver artifacts                      
+
+> Hk-1 Ck
+> SNRHk-1 Ck
+> N
+> Layer kSender artifacts Hk
+> NRHk
+> Ck+1
+> SNCk+1
+> Layer k+1
+> Hk+1
+> NRHk+1
+> ...
+> Available Target Scheduled op Optional
+> Ck+2
+> SNCk+2
+> NNN
+> ... End
+> ①③④②
+> Fig. 8. CROSS operation graph. OR choices select distinct ①DR ,②SP ,
+> ③RP , and ④CR producers. The receiver-ready sink (End) forms an AND dependency over all target layer KV states.
+
+and MH (ℓ), Mproj (k), and M max buf (π) denote hidden-state, projection-module, and peak temporary memory. 
+
+Planning scope. CROSS treats the sender GPU, network, and receiver GPU as unary resources S, N , and R. Operations are non-preemptive but may overlap across resources. Profiles account for tensor parallelism and background load. 
+
+Complete validity. Single-layer profiles first define the screened space Ωscreen . CROSS then validates each proposed 
+
+ρ end to end: 
+
+V (ρ) = Profile (ρ; Dprof , ν, ϵ ) ∈ { 0, 1},
+
+Ωvalid = {ρ ∈ Ωscreen : V (ρ) = 1 }. (4) 
+
+Dprof , ν, and ϵ denote the profiling data, numerical protocol, and quality gate. The validator uses task-native percentage scores with ϵ = 2% and accepts ρ when Qfull − Qρ ≤ ϵ. For each accepted ρ, the validator stores the profiling conditions and scores in a validation record VR ρ. CROSS validates the full plan because per-layer results do not compose. 
+
+Execution plan. Eη (ρ) contains the execution plans that realize ρ. Artifact identities encode tensor type, layer, location, and provenance; each operation’s route label γo must match 
+
+ρ.Figure 8 shows the AND/OR graph. Its zero-duration sink 
+
+z requires every target KV state in CR, and the all-recompute chain remains available. An execution plan π ∈ Eη (ρ) selects operations Xπ ,binds each non-initial input to a producer, and orders each resource. The resulting producer and resource-order edges form Gπ = ( Xπ ∪ { z}, E π ). The plan is feasible if Gπ is acyclic, its producers implement ρ, Eq. (3) holds, and sender memory satisfies ∑︁  
+
+> ℓ∈H π
+
+MH (ℓ)+ ∑︁ k∈L SP (π)Mproj (k)+ M max buf (π) ≤ BS . (5) Here, Hπ , LSP (π), and M max buf denote retained hidden states, sender-projected layers, and peak temporary memory. For a tensor-parallel sender, CROSS checks Eq. (5) per worker using shard-local costs and budgets. For a fixed ρ, let Tprefix (π) = τπ (z) and Fη (ρ) =min π∈E η (ρ) Tprefix (π). CROSS solves 
+
+min ρ∈Ωvalid Fη (ρ). (6) Let C⋆ denote the minimum in Equation (6). Under a fixed numerical protocol ν, plans realizing the same ρ share VR ρ;reordering operations can change latency without altering tensors. Switching between SP and RP or changing precision, kernels, or arithmetic requires a new validation record. 
+
+D. Solving CROSS 
+
+Fixed-plan evaluation. For a feasible plan π, let Pred π (o)
+
+denote the artifact and resource predecessors of operation o.The earliest completion times are 
+
+τπ (o) = dηo + max p∈Pred π (o)τπ (p), C(π) = τπ (z), (7) With dηz = 0 , scheduling each operation as soon as its last predecessor completes attains this bound. A topological pass computes the exact makespan in O(|Xπ | + |Eπ |) time. 
+
+Strong NP-hardness. Generalized CROSS is strongly NP-hard by a reduction from three-machine Job Shop [22]. The reduction maps the three machines to S, N , and R, represents job order with artifact dependencies, fixes all producers, and removes the memory limit. It preserves deadline feasibility. This result applies to the general formulation and does not imply that every layer-structured instance is hard. 
+
+Generate, validate, and update. Equation (4) is an expensive oracle, so CROSS invokes it from an anytime branch-and-bound search. Full recomputation provides the initial validated incumbent U . Q holds open states, and B holds rejected construction plans. CROSS expands the state with the lowest 
+
+L(q) and validates only complete candidates (ρt, π t) faster than U . If a candidate already has a matching validation record, CROSS reuses the recorded result. Otherwise, it ex-ecutes πt end to end and stores a validation record if ρt
+
+passes. A validated candidate lowers U . If validation fails, CROSS adds ρt to B. With one-hot choice variables zk,a for 
+
+a ∈ { DR , SP , RP , CR }, it also imposes ∑︁ 
+
+> Lk=1
+
+zk,a tk ≤ L − 1. (8) Under the fixed protocol ν, this cut removes the rejected construction plan and every execution plan that realizes it. 
+
+Branch-and-bound search. Each state q fixes part of ρ, along with producer bindings and resource orders. These choices determine mandatory operations Xq and a partial DAG Gq .CROSS branches on any unresolved producer, route, binding, or resource conflict and discards infeasible states. It uses the following admissible lower bound: 
+
+L(q) = max (︁ LP( Gq ), max r∑︁ o∈Xq , r o=r dηo , A (q))︁ . (9) Here LP( Gq ) is the longest mandatory path in the partial DAG. Each term lower-bounds completion time. The first two capture the mandatory critical path and assigned unary-resource work. To compute A(q), CROSS chooses the re-maining producers independently and ignores queues. CROSS prunes any state with L(q) ≥ U . The remaining branches cover every per-layer route assignment, producer binding, and resource order in the screened space. 
+
+Termination and optimality. Let LQ = min q∈Q L(q), where 
+
+min ∅ = + ∞, and let LF = min( U, L Q). Any unresolved plan extends a state in Q and therefore has latency at least 
+
+LQ. Every completed plan has either failed validation or been accounted for in U . Hence, under the fixed protocol ν and within Ωscreen ,
+
+LF ≤ C⋆ ≤ U, gap = ( U − LF )/U (10) at any early stop. If Q is empty or LQ ≥ U , the gap is zero and the incumbent is optimal within Ωscreen under the profiled costs dηo . Otherwise, the incumbent remains validated while CROSS searches for a faster plan. 
+
+E. Compiled Plan Contract 
+
+The solution for instance (m, η ) is a compiled deployment plan rather than a layer-route vector: 
+
+Plan ⋆m,η =(︁ ρ⋆, π ⋆, H⋆, M⋆, T ⋆
+
+> prefix
+
+, VR ρ⋆ , π full )︁ . (11) 
+
+π⋆ contains the primitive operations, producer bindings, and three resource orders that realize ρ⋆. H⋆ and M⋆ contain the required sender hidden states and resident projection modules. The remaining fields store the latency, validation record, and full-recompute fallback. The strategy table maps (m, η ) to the compiled plan. Entries may share ρ⋆ and VR ρ⋆ while using different schedules. Retention eligibility is fixed before sender prefill. For the known model pair m, let Pelig (m) be the set of compiled plans that runtime may select across eligible resource regimes. The compiler installs 
+
+Hkeep =⋃︁ P ∈P elig (m)H(P ),
+
+Mkeep =⋃︁ P ∈P elig (m)M(P ). (12) The controller reserves these assets during sender execution. If either union exceeds its budget, it narrows the eligible regime set or commits to one plan before prefill. This preserves adaptation during KV cache migration without requiring the sender to retain assets for unrelated receiver models. At migration time, Handoff verifies that the model, retained state, numerical protocol, and validation record match the compiled plan before dispatch. The executor starts an oper-ation after its inputs and assigned resource are ready, then releases receiver decode when z completes. The runtime never combines individually screened choices into an unvalidated construction plan. V. I MPLEMENTATION 
+
+We implement Handoff as a Python controller with vLLM [4]. Its offline phase contains the primitive profiler with validator, CROSS solver, a store for validation strategies, and the plan compiler. Its online phase contains the resource monitor, strategy-table lookup, and executor (Figure 9). Receiver Sender         
+
+> Networking Planner Resource monitor
+> Base model Fine-tuned model Handoff controller
+> Profiler CROSS solver Strategy table
+> Offline Online Fig. 9. Handoff profiles and validates complete construction plans offline, then selects an optimized execution plan.
+
+For each model pair, the profiler records the KV cache construction choice, physical placement, provenance, opera-tion time, payload size, memory cost, and single-layer SP /RP 
+
+screening results. CROSS emits promising complete execution plans under the measured compute and network regime and passes them to the profiler. The profiler then executes each plan end to end in the real implementation: a pass stores VR ρ and tightens the validated incumbent, while a failure adds Eq. (8). In both cases, search continues while the frontier can beat the incumbent. Each validation record is keyed by model-pair version, the route vector, and numerical protocol. Execution plans reuse a validation result only when their route vector and numerical protocol match. Offline profiling of the 70B model pair completes within about 20 minutes. The compiler emits Eq. (11) only for validated construction plans and installs Eq. (12) for the known model pair before sender prefill. During migration, the monitor maps sender load, receiver load, and bandwidth to a profiled regime. Handoff checks the retained state, validation record, and model ver-sion, then dispatches operations as their inputs and resources become ready. VI. E VALUATION 
+
+We evaluate Handoff across five aspects: performance across nine model pairs, sensitivity to network bandwidth, task qual-ity preservation, projection memory overhead, and an ablation study of sender-side KV projection. 
+
+A. Evaluation Configuration 1) Cluster configurations: Our testbed comprises two servers with Intel Xeon Platinum 8358P processors. Each server provides 128 hardware threads and 2 TB of mem-ory. The two servers contain 16 NVIDIA A100-SXM4-80GB GPUs in total and are connected by a link rated at up to 400 Gbps. Each model-pair profile places the sender and receiver on distinct GPUs, and both model paths execute in BF16 with vLLM continuous batching. We repeat each workload run 64 times. To evaluate communication sensitivity, we run the system under controlled bandwidth settings of 10, 25, 50, 100, 200, and 400 Gbps. Every latency and throughput point is measured directly at its corresponding setting and covers GPU execution and network transfer. Normalized panels divide each measured value by Full recompute for the same model pair and setting. Unless stated otherwise, GPUs run at native speed.                                       
+
+> TABLE I MODEL -PAIR ABBREVIATIONS USED IN THE EVALUATION .
+> Abbreviation sender model receiver model
+> L31-8B →ILlama-3.1-8B Base Instruct L31-8B →TA Llama-3.1-8B Base ToolACE [26] L31-70B →ILlama-3.1-70B Base Instruct M24B →AB Mistral-Small-24B-Instruct Arcee-Blitz M7B →OH Mistral-7B [27] OpenHermes O2-7B →IOLMo2-7B Base Instruct Q25-05B →IQwen2.5-0.5B Base Instruct Q25-7B →IQwen2.5-7B Base Instruct Q3-8B →IQwen3-8B Base Instruct
+
+2) Models: We evaluate nine sender–receiver pairs from four model families: three Llama-3.1 pairs [23], two Mistral pairs, one OLMo-2 pair [24], two Qwen2.5 pairs, and one Qwen3 pair [25]. The pairs cover model sizes from 0.5B to 70B parameters and include both base-to-instruction and instruction-to-specialist transitions. We use Kseg = 2 for every pair except Q25-05B → I, which uses Kseg = 1 . Table I defines the abbreviations used in the evaluation. 
+
+3) Datasets: The workload contains prompts from GSM8K [28], MATH-500 [29], a 500-problem subset of MATH [30], and LongBench [31]. The LongBench subset covers question answering and summarization tasks, includ-ing HotpotQA [21], MultiFieldQA [31], NarrativeQA [32], GovReport [33], and MultiNews [34]. The quality study also includes 2WikiMultiHopQA [35] and LongBench code com-pletion [36], [37]. We pool 5% of examples from each dataset into a single profiling set Dprof for single-layer screening and paired complete-plan validation against Full recompute (ϵ = 2% ). CROSS compiles one plan per (m, η ) from Dprof 
+
+and reuses it across all datasets. Figure 12 evaluates that shared plan on the remaining 95% of examples in each dataset. 
+
+4) Metrics: TTFT. Time from sender decode completion to the receiver’s first output token, measured directly and normalized to Full recompute. Lower is better. 
+
+E2E latency. Time from online plan selection for KV cache migration until the receiver’s prefix KV cache is ready for decode, including sender and receiver computation, network transfer, and critical-path synchronization, reported in millisec-onds. Lower is better. 
+
+Throughput. Completed migrations per second measured under sustained full load, normalized to Full recompute under the same setting. Higher is better. 
+
+Quality. We use task-native accuracy, F1, ROUGE-L, or code similarity to measure retention relative to Full recompute. For each model-pair/dataset case, we report the arithmetic mean of the per-sample scores. 
+
+5) Baselines: Full recompute rebuilds the complete re-ceiver KV cache and is our normalization reference. Direct reuse transfers sender KV without repair and is used only as a quality diagnostic. CacheBlend selectively repairs cached KV state assuming it is already resident on the receiver, without cross-node network transfer, serving as a bandwidth-invariant local reference [17]. DroidSpeak reuses profile-Full recompute CacheBlend DroidSpeak Hando ff L31-8B → IL31-8B → TA L31-70B → IM24B → AB M7B → OH O2-7B → IQ25-05B → IQ25-7B → IQ3-8B → I012Normalized TTFT L31-8B → IL31-8B → TA L31-70B → IM24B → AB M7B → OH O2-7B → IQ25-05B → IQ25-7B → IQ3-8B → I02468Normalized Thru. Fig. 10. TTFT and throughput across model pairs at 100 Gbps, normalized to full recompute. Lower TTFT and higher throughput are better. 10 25 50 100 200 400 010 20                                             
+
+> Llama-3.1-70B Base -> Instruct
+> Bandwidth （Gbps ）
+> Normalized Thru
+> Full recompute CacheBlend DroidSpeak Handoff 10 25 50 100 200 400 024
+> Mistral-24B -> Arcee-Blitz
+> Bandwidth （Gbps ）
+> Normalized Thru 10 25 50 100 200 400 0246Mistral-7B -> OpenHermes
+> Bandwidth （Gbps ）
+> Normalized Thru 10 25 50 100 200 400 024
+> Qwen3-8B Base -> Instruct
+> Bandwidth （Gbps ）
+> Normalized Thru 10 25 50 100 200 400 01000 2000 3000 Bandwidth （Gbps ）
+> E2E latency (ms) 10 25 50 100 200 400 0500 1000 1500 Bandwidth （Gbps ）
+> E2E latency (ms) 10 25 50 100 200 400 0500 1000 1500 Bandwidth （Gbps ）
+> E2E latency (ms) 10 25 50 100 200 400 01000 2000 Bandwidth （Gbps ）
+> E2E latency (ms)
+
+Fig. 11. Normalized throughput and E2E latency for four model pairs from 10 to 400 Gbps. Higher throughput and lower E2E latency are better. 
+
+admitted layer KV states and recomputes critical layer groups on the receiver [12]. 
+
+B. Evaluating Performance Improvements 
+
+Figure 10 shows that at 100 Gbps with native GPU exe-cution, Handoff reduces TTFT by 51.2% to 86.7% across the nine model pairs. Error bars indicate 95% confidence intervals. Its measured throughput is 2.1–7.6× that of Full recompute, the highest on every pair. On O2-7B → I, large MHA KV payloads push DroidSpeak past Full recompute, whereas Handoff reduces TTFT by 80.7% relative to DroidSpeak. To test bandwidth sensitivity, we measure all methods from 10 to 400 Gbps at native GPU speed. Figure 11 reports normalized throughput and E2E latency in milliseconds for four model pairs at each bandwidth. Handoff achieves the best performance across most bandwidth settings, with its largest advantage over DroidSpeak at 10 Gbps. On L31-70B, full re-computation for 2.7K-token prefixes takes about 2 s across 80 layers with four-GPU tensor-parallel synchronization. Because GQA keeps KV states small, Handoff reaches about 21 ×
+
+throughput at 400 Gbps. 
+
+C. Quality Preservation 
+
+Due to space limits, Figure 12 reports task quality for seven model pairs on three datasets. The remaining two pairs show similar results. Handoff stays closest to full recompute across most cases, with at most 2.1% absolute task-score loss, and matches or exceeds DroidSpeak in 17 cases. By contrast, direct reuse suffers score drops because copying KV states across models without validation does not reliably preserve receiver behavior. 
+
+D. KV Projection Memory Overhead 
+
+Figure 13 measures KV projection’s incremental cost af-ter deployment by decomposing GPU capacity into model weights, request context, preserving space, runtime space, and receiver KV projection weights stored on the sender. Runtime space includes normal inference activations, temporary projec-tion buffers, and retained hidden states, which are reclaimed incrementally during migration as each layer’s KV cache is reconstructed, avoiding persistent memory overhead. With BF16 parameters and 32 concurrent 4K-token requests, KV projection weights consume at most 0.04% of memory. L31-70B uses four GPUs, M24B and O2-7B use two, and every other pair uses one. O2-7B needs a second GPU because MHA stores KV state per head, increasing context memory over GQA [19]. 
+
+E. Ablation Study 
+
+We compare Handoff with Handoff w/o SP, which disables sender-side KV projection ( SP ) while retaining DR , RP , CR ,and CROSS scheduling. Due to space limits, Figure 14 reports only Mistral-7B → OpenHermes; the other model pairs behave similarly. Across network bandwidths, Handoff w/o SP reaches 
+
+1.2–3.1× normalized throughput and outperforms DroidSpeak by 1.2–4.2× via receiver-side routes and CROSS scheduling. Adding SP offloads KV construction to the sender GPU and raises normalized throughput to 2.5–5.5×.Full recompute Direct reuse DroidSpeak Hando ff L31-8B -> I L31-8B -> TA L31-70B -> I M7B -> OH O2-7B -> I Q25-7B -> I Q3-8B -> I 020 40 
+
+> 2WikiMQA dataset
+> F1 score (%) L31-8B -> I L31-8B -> TA L31-70B -> I M7B -> OH O2-7B -> I Q25-7B -> I Q3-8B -> I 10 20 30 40 50
+> MultiNews dataset
+> ROUGE-L score (%) L31-8B -> I L31-8B -> TA L31-70B -> I M7B -> OH O2-7B -> I Q25-7B -> I Q3-8B -> I 40 60 80
+> LCC dataset
+> CodeSim score (%)
+
+Fig. 12. Task-quality evaluation on seven model pairs and 3 datasets. Handoff loses at most 2.1% absolute task score vs. Full recompute (higher is better). 0.02% 0.02% 0.04% 0.02% 0.04% 0.04% 0.01% 0.01% 0.04% Projection Runtime Preserving Context Weights GPU memory occupation 050 100 L31-8B -> I L31-8B -> TA L31-70B -> I M24B -> AB M7B -> OH O2-7B -> I Q25-05B -> I Q25-7B -> I Q3-8B -> I 
+
+Fig. 13. GPU memory use with BF16 parameters and 32 concurrent 4K-token requests, normalized to A100-80GB capacity. KV projection weights use at most 0.04% of GPU memory. Full recompute DroidSpeak Hando ff w/o SP Hando ff 
+
+> Normalized Thru
+
+02468Bandwidth （Gbps ）
+
+10 25 50 100 200 400 Mistral-7B -> OpenHermes 
+
+Fig. 14. Sender-side KV projection ( SP ) improves throughput for Mistral-7B 
+
+→ OpenHermes across network bandwidths. 
+
+VII. R ELATED WORK 
+
+Cross-model cache reuse. Some systems change model training so their caches match. ICaRus freezes a shared cache-producing encoder during fine-tuning [10]. Activated low-rank adaptation (LoRA) delays adapter activation, which pre-serves reusable base-model prefix blocks [38]. Other systems adapt state after training. Cache-to-Cache trains projection and fusion modules [11]. DroidSpeak first uses single-layer experiments to identify sensitive layers, then restricts deploy-ment choices to contiguous recomputation groups and profiles each complete group configuration end to end [12]. This restriction makes exhaustive configuration profiling quadratic in layer count. Handoff works with direct reuse, KV projec-tion, and continuous full-layer recomputation. KV projection has sender- and receiver-side realizations, so Handoff uses optimizer-guided lazy validation rather than assuming per-layer composability or enumerating the richer space. 
+
+KV cache recomputation and movement. CacheBlend se-lectively recomputes tokens when fusing cached RAG chunks and overlaps that work with cache loading [17]. KVPR splits CPU-to-GPU traffic between activation transfer and KV re-computation [39]. CacheGen compresses and streams KV state to reduce transfer delay [40]. These methods optimize compute or transfer within one model. Handoff faces the same resource trade-off plus cross-model compatibility. PagedAttention and RadixAttention manage KV memory and prefix reuse [4], [5]. Mooncake and P/D-Serve move KV state across serving instances [6], [15]. These substrates can move or manage a cache only after the consumer can interpret it. Handoff supplies receiver-compatible layer KV states and validates their complete provenance composition. VIII. D ISCUSSION 
+
+Migration may not remain feasible under abrupt changes. 
+
+Large resource fluctuations can invalidate CROSS’s plan, while substantial demand shifts may severely reduce plan effectiveness. In either case, the direct remedy is to recompute the strategy. Efficient online adaptation remains future work. 
+
+The planning abstraction can extend to unrelated base models. Our evaluation covers same-family model pairs with well-defined layer correspondence and KV projections. Cache-to-Cache shows that learned translation modules can bridge different base models [11]; supporting this setting requires adding translation as another route with its compute, resident state, and complete-plan validation, which we leave to future work. IX. C ONCLUSION 
+
+Cross-model serving shares the same prefix, but KV caches cannot be reused directly across different LLMs. State-of-the-art migration repairs this on the receiver, leaving the sender GPU idle. Handoff brings sender compute into the plan via CROSS to co-optimize compute and network for fast KV cache migration across multi-LLM agents. For each layer, CROSS chooses a migration route, decides where pro-jection runs, and schedules computation and communication along that route. Handoff profiles and validates complete construction plans end to end before deployment. Real-world evaluations on a 16-GPU cluster show that, at 100 Gbps, Handoff reduces TTFT by up to 80.7% relative to state-of-the-art methods across nine model pairs, with minimal memory overhead while preserving inference quality. REFERENCES [1] S. Yao, J. Zhao, D. Yu, I. Shafran, K. R. Narasimhan, and Y. Cao, “React: Synergizing reasoning and acting in language models,” in NeurIPS 2022 Foundation Models for Decision Making Workshop , 2022. [2] Q. Wu, G. Bansal, J. Zhang, Y. Wu, B. Li, E. Zhu, L. Jiang et al. , “Au-togen: Enabling next-gen llm applications via multi-agent conversation,” 
+
+arXiv preprint arXiv:2308.08155 , 2023. [3] S. Kim, S. Moon, R. Tabrizi, N. Lee, M. W. Mahoney, K. Keutzer, and A. Gholami, “An llm compiler for parallel function calling,” in Forty-first International Conference on Machine Learning , 2024. [4] W. Kwon, Z. Li, S. Zhuang, Y. Sheng, L. Zheng, C. H. Yu, J. Gonzalez 
+
+et al. , “Efficient memory management for large language model serving with pagedattention,” in Proceedings of the 29th symposium on operating systems principles , 2023, pp. 611–626. [5] L. Zheng, L. Yin, Z. Xie, C. Sun, J. Huang, C. H. Yu, S. Cao et al. ,“Sglang: Efficient execution of structured language model programs,” 
+
+Advances in neural information processing systems , vol. 37, pp. 62 557– 62 583, 2024. [6] Y. Jin, T. Wang, H. Lin, M. Song, P. Li, Y. Ma, Y. Shan et al. , “P/d-serve: Serving disaggregated large language model at scale,” arXiv preprint arXiv:2408.08147 , 2024. [7] X. Ai, Z. Li, Y. Zhu, Z. Chen, S. Liu, and Y. Xu, “Netjit: Bridging the gap from traffic prediction to preknowledge for distributed machine learning,” Proceedings of the ACM on Measurement and Analysis of Computing Systems , vol. 9, no. 1, pp. 1–25, 2025. [8] Y. Zhang, H. Li, Z. Wang, S. Feng, X. Yang, D. Wang, B. Zhang 
+
+et al. , “Mtrouter: Cost-aware multi-turn llm routing with history–model joint embeddings,” in Proceedings of the 64th Annual Meeting of the Association for Computational Linguistics (Volume 1: Long Papers) ,2026, pp. 44 206–44 226. [9] B. Wu, R. Zhu, Z. Zhang, P. Sun, X. Liu, and X. Jin, “dLoRA: Dynamically orchestrating requests and adapters for LoRA LLM serv-ing,” in 18th USENIX Symposium on Operating Systems Design and Implementation (OSDI 24) , 2024, pp. 911–927. [10] S. Woo, J. Kil, H. Kim, M. Kim, J. Kim, A. Seo, S. Lee et al. , “Icarus: Identical cache reuse for efficient multi model inference,” ICLR , 2026. [11] T. Fu, Z. Min, H. Zhang, J. Yan, G. Dai, W. Ouyang, and Y. Wang, “Cache-to-cache: Direct semantic communication between large lan-guage models,” ICLR , 2026. [12] Y. Liu, Y. Huang, J. Yao, S. Feng, Z. Gu, K. Du, H. Li et al. , “Droid-Speak: KV cache sharing across fine-tuned model variants,” in 23rd USENIX Symposium on Networked Systems Design and Implementation (NSDI 26) , 2026, pp. 319–338. [13] Y. Zhong, S. Liu, J. Chen, J. Hu, Y. Zhu, X. Liu, X. Jin et al. , “Dist-Serve: Disaggregating prefill and decoding for goodput-optimized large language model serving,” in 18th USENIX Symposium on Operating Systems Design and Implementation (OSDI 24) . USENIX Association, 2024, pp. 193–210. [14] S. Agarwal, B. Hu, A. Mao, A. Akella, and S. Venkataraman, “SYM-PHONY: Enabling Compute-Memory disaggregation in LLM serving systems,” in NSDI , 2026, pp. 2027–2041. [15] R. Qin, Z. Li, W. He, J. Cui, H. Tang, F. Ren, T. Ma et al. , “Mooncake: A kvcache-centric disaggregated architecture for llm serving,” ACM Transactions on Storage , 2024. [16] A. Vaswani, N. Shazeer, N. Parmar, J. Uszkoreit, L. Jones, A. N. Gomez, Ł. Kaiser et al. , “Attention is all you need,” Advances in neural information processing systems , vol. 30, 2017. [17] J. Yao, H. Li, Y. Liu, S. Ray, Y. Cheng, Q. Zhang, K. Du et al. ,“Cacheblend: Fast large language model serving for rag with cached knowledge fusion,” in Proceedings of the twentieth European conference on computer systems , 2025, pp. 94–109. [18] G.-I. Yu, J. S. Jeong, G.-W. Kim, S. Kim, and B.-G. Chun, “Orca: A distributed serving system for Transformer-Based generative models,” in 
+
+16th USENIX Symposium on Operating Systems Design and Implemen-tation (OSDI 22) . USENIX Association, 2022, pp. 521–538. [19] J. Ainslie, J. Lee-Thorp, M. De Jong, Y. Zemlyanskiy, F. Lebr´ on, and S. Sanghai, “Gqa: Training generalized multi-query transformer models from multi-head checkpoints,” in Proceedings of the 2023 Conference on Empirical Methods in Natural Language Processing , 2023, pp. 4895– 4901. [20] A. Liu, B. Feng, B. Wang, B. Wang, B. Liu, C. Zhao, C. Dengr et al. ,“Deepseek-v2: A strong, economical, and efficient mixture-of-experts language model,” arXiv preprint arXiv:2405.04434 , 2024. [21] Z. Yang, P. Qi, S. Zhang, Y. Bengio, W. Cohen, R. Salakhutdinov, and C. D. Manning, “HotpotQA: A dataset for diverse, explainable multi-hop question answering,” in Proceedings of the 2018 Conference on Empirical Methods in Natural Language Processing , 2018, pp. 2369– 2380. [22] M. R. Garey, D. S. Johnson, and R. Sethi, “The complexity of flowshop and jobshop scheduling,” Mathematics of Operations Research , vol. 1, no. 2, pp. 117–129, May 1976. [23] A. Grattafiori, A. Dubey, A. Jauhri, A. Pandey, A. Kadian, A. Al-Dahle, A. Letman et al. , “The llama 3 herd of models,” arXiv preprint arXiv:2407.21783 , 2024. [24] T. OLMo, P. Walsh, L. Soldaini, D. Groeneveld, K. Lo, S. Arora, A. Bhagia et al. , “2 olmo 2 furious,” arXiv preprint arXiv:2501.00656 ,2024. [25] A. Yang, A. Li, B. Yang, B. Zhang, B. Hui, B. Zheng, B. Yu et al. ,“Qwen3 technical report,” arXiv preprint arXiv:2505.09388 , 2025. [26] W. Liu, X. Huang, X. Zeng, X. Hao, S. Yu, D. Li, S. Wang et al. ,“ToolACE: Winning the points of LLM function calling,” ICLR , 2025. [27] A. Q. Jiang, A. Sablayrolles, A. Mensch, C. Bamford, D. S. Chap-lot, D. d. l. Casas, F. Bressand et al. , “Mistral 7b,” arXiv preprint arXiv:2310.06825 , 2023. [28] K. Cobbe, V. Kosaraju, M. Bavarian, M. Chen, H. Jun, L. Kaiser, M. Plappert et al. , “Training verifiers to solve math word problems,” 
+
+arXiv preprint arXiv:2110.14168 , 2021. [29] H. Lightman, V. Kosaraju, Y. Burda, H. Edwards, B. Baker, T. Lee, J. Leike et al. , “Let’s verify step by step,” in International Conference on Learning Representations , 2024, pp. 39 578–39 601. [30] D. Hendrycks, C. Burns, S. Kadavath, A. Arora, S. Basart, E. Tang, D. Song et al. , “Measuring mathematical problem solving with the MATH dataset,” in Proceedings of the Neural Information Processing Systems Track on Datasets and Benchmarks , vol. 1, 2021. [31] Y. Bai, X. Lv, J. Zhang, H. Lyu, J. Tang, Z. Huang, Z. Du et al. ,“LongBench: A bilingual, multitask benchmark for long context under-standing,” in Proceedings of the 62nd Annual Meeting of the Association for Computational Linguistics (Volume 1: Long Papers) , 2024, pp. 3119– 3137. [32] T. Koˇ cisk´ y, J. Schwarz, P. Blunsom, C. Dyer, K. M. Hermann, G. Melis, and E. Grefenstette, “The NarrativeQA reading comprehension chal-lenge,” Transactions of the Association for Computational Linguistics ,vol. 6, pp. 317–328, 2018. [33] L. Huang, S. Cao, N. Parulian, H. Ji, and L. Wang, “Efficient atten-tions for long document summarization,” in Proceedings of the 2021 Conference of the North American Chapter of the Association for Computational Linguistics: Human Language Technologies , 2021, pp. 1419–1436. [34] A. Fabbri, I. Li, T. She, S. Li, and D. Radev, “Multi-News: A large-scale multi-document summarization dataset and abstractive hierarchical model,” in Proceedings of the 57th Annual Meeting of the Association for Computational Linguistics , 2019, pp. 1074–1084. [35] X. Ho, A.-K. Duong Nguyen, S. Sugawara, and A. Aizawa, “Con-structing a multi-hop QA dataset for comprehensive evaluation of reasoning steps,” in Proceedings of the 28th International Conference on Computational Linguistics , 2020, pp. 6609–6625. [36] T. Liu, C. Xu, and J. McAuley, “Repobench: Benchmarking repository-level code auto-completion systems,” arXiv preprint arXiv:2306.03091 ,2023. [37] D. Guo, C. Xu, N. Duan, J. Yin, and J. McAuley, “Longcoder: A long-range pre-trained language model for code completion,” in International Conference on Machine Learning . PMLR, 2023, pp. 12 098–12 107. [38] K. Greenewald, L. Lastras, T. Parnell, V. Shah, L. Popa, G. Zizzo, C. Gu-nasekara et al. , “Activated lora: Fine-tuned llms for intrinsics,” Advances in Neural Information Processing Systems , vol. 38, pp. 53 022–53 049, 2025. [39] C. Jiang, L. Gao, H. E. Zarch, and M. Annavaram, “Kvpr: Efficient llm inference with i/o-aware kv cache partial recomputation,” in Findings of the Association for Computational Linguistics: ACL 2025 , 2025, pp. 19 474–19 488. [40] Y. Liu, H. Li, Y. Cheng, S. Ray, Y. Huang, Q. Zhang, K. Du et al. ,“Cachegen: Kv cache compression and streaming for fast large language model serving,” in Proceedings of the ACM SIGCOMM 2024 Confer-ence , 2024, pp. 38–56.
