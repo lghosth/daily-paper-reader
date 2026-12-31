@@ -1,0 +1,1226 @@
+Title: BridgeChain: Online Bridge-Evidence Recovery for Constant-Budget KV Cache Compression
+
+URL Source: https://arxiv.org/pdf/2612.36074v1
+
+Published Time: Wed, 23 Dec 2026 01:50:10 GMT
+
+Number of Pages: 23
+
+Markdown Content:
+# BridgeChain: Online Bridge-Evidence Recovery for Constant-Budget KV Cache Compression 
+
+Jinhua Cui 1,2 Sitong Wang 1 Shiqiang Nie 3
+
+Song Liu 3 Debin Liu 4 Laurence T. Yang 4 
+
+> 1Huazhong University of Science and Technology
+> 2State Key Lab of Processors, Institute of Computing Technology, Chinese Academy of Sciences
+> 3Xi’an Jiaotong University 4Zhengzhou University
+
+Abstract 
+
+Query-aware key-value (KV) cache compres-sion evicts prefix tokens using direct attention from a trailing observation window, and of-ten discards downstream bridge evidence that shares weak direct attention with the question in multi-hop reasoning. This paper proposes BridgeChain, a training-free online recovery method with zero extra forward passes and a fixed retained-prompt KV budget. Because streaming attention already produces the row-wise causal log-sum-exp (LSE), BridgeChain buffers these statistics on a compact set of probed layers and reconstructs arbitrary at-tention columns on demand in linear mem-ory. Guided by anchor saliency at the prompt tail, BridgeChain sets a per-head replacement quota, traces linked clauses forward and back-ward while suppressing diffuse template inter-ference, and swaps low-score base slots one-to-one without overwriting retained on-chain evidence. Across three models and four com-pressors, BridgeChain raises 16K five-hop en-tity recall by 9.66 percentage points and un-seen LONGCODEU DRA identifier F1 by 9.05 percentage points on average. BridgeChain preserves general long-context accuracy while adding 3.30% time-to-first-token overhead at 16K. 
+
+1 Introduction 
+
+Long-context question answering (QA) and reposi-tory understanding require large language models to integrate evidence scattered across tens of thou-sands of tokens (Trivedi et al., 2022; Hsieh et al., 2024; Li et al., 2025a). To control memory cost, query-aware key-value (KV) cache compressors such as SnapKV (Li et al., 2024), PyramidKV (Cai et al., 2025), GraphKV (Li et al., 2025b), and Ada-KV (Feng et al., 2025) keep a fixed slot budget via direct attention from a trailing observation window and evict the remaining prefix. Compression occurs before decoding, and the question usually names only the starting entity, sharing weak direct atten-tion with downstream bridge and answer clauses. As Figure 1(a) shows, direct scoring keeps Hop-1 
+
+X1 = 94712 while evicting X2 = X1 through X5 = X4 . On 16K shuffled five-hop variable tracking on Qwen2.5-7B under a tight per-head KV budget of 256 slots, full-chain exact match (Exact-5) falls from 84.0% with an uncompressed KV cache (Full KV) to between 0.0% and 8.0% across the four compressors, while widening the window crowds out prefix slots. Although the question attends weakly to down-stream hops, intermediate retrieval heads already encode self-attention links between related clauses during prefill (Wu et al., 2025). Because stream-ing attention already produces each row normalizer as the causal log-sum-exp (LSE) (Dao, 2024), any column of later queries attending to an anchor key can be recomputed on demand in O(N ) memory, turning the causal mask from a blocker into a free index. Building on this insight, BridgeChain reuses prefill causal LSE to recover evicted downstream clauses bidirectionally from question anchors via one-to-one replacement within each head budget, as Figure 1(b) shows. This paper makes three contributions. First, this paper quantifies hop-by-hop defining-clause loss across query-aware compressors under tight KV budgets. Second, this paper proposes BridgeChain, a training-free single-prefill recovery method with zero extra forward passes, linear transient mem-ory via fused kernels, and strict protection of al-ready retained on-chain evidence. Third, evalua-tion across three models, four compressors, and nine benchmarks maps the operating regime of BridgeChain, showing strong gains on explicit de-pendency chains and code tracing, zero degradation on general tasks, and a retention-versus-answer gap on long-prose QA in MuSiQue. 1arXiv:2612.36074v1 [cs.CL] 22 Dec 2026 (a) Existing Query-Aware Eviction, Single-Hop Blindness   
+
+> Hop 2
+> X2 = X1
+> Evicted
+> Hops 3– K
+> X5 = X4
+> Evicted
+> Hop 1
+> X1 = 94712
+> Kept
+> Window W
+> Query
+> 94712
+> Direct Attention
+> Only Hop 1 retained under tight budget B, downstream chain broken
+> (b) BridgeChain, Attention-Space Chain Recovery
+> Hop 2
+> X2 = X1
+> Recovered
+> Hops 3– K
+> X5 = X4
+> Recovered
+> Hop 1
+> X1 = 94712
+> Anchor
+> Window W
+> Query
+> 94712
+
+Figure 1: Direct trailing-window KV eviction versus BridgeChain under tight per-head KV budgets. (a) Window scoring keeps Hop 1 X1 = 94712 while evicting downstream clauses. (b) BridgeChain recovers downstream clauses. Full KV SnapKV PyramidKV GraphKV Ada-KV 
+
+> 025 50 75 100
+> Accuracy & Recall (%)
+
+(a) 16K RULER-VT Shuffled, B=256       
+
+> 94.8 84.0
+> 54.2
+> 6.0
+> 34.6
+> 0.0
+> 62.8
+> 8.0
+> 46.4
+> 2.0
+> 5-Hop Recall Exact-5
+> H1 H2 H3 H4 H5 All-5
+> Hop Link & Joint Retention (Full KV = 100%) 015 30 45
+> Strict Link Integrity (%)
+
+(b) Strict Per-Hop Link Integrity, B=256 
+
+> SnapKV PyramidKV GraphKV Ada-KV
+> 45.4 21.1 28.8
+> 22.8
+> 9.0 0.1–6.9%
+
+Figure 2: Downstream multi-hop degradation on Qwen2.5-7B-Instruct at per-head KV budget B = 256 over 16K RULER-VT Shuffled prompts. (a) Full-chain Exact-5 accuracy. (b) Strict defining-clause link integrity per hop and joint all-5-link retention. 
+
+2 Background and Motivation 
+
+Query-aware KV cache eviction. Consider a grouped-query attention (GQA) decoder with L
+
+layers, Hq query heads, Hkv KV heads, and head dimension D, whose BF16 prompt cache occupies 
+
+2LH kv N D elements for length N . For layer l,KV head h, and in-group query head g, the com-pressor averages causal attention P (l)
+
+> win
+
+(h, g, w, j )
+
+from trailing window w ∈ [0 , W ) to prefix j ∈
+
+[0 , N − W ) over g and w, then applies odd-kernel pooling k = 5 to obtain s(l)1 (h, j ) =AvgPool1D k( ¯P (l)
+
+> win
+
+(h, j )) . Under per-head bud-get Bl,h with mean B, the compressor protects 
+
+S = 4 leading sink slots (Xiao et al., 2024) and the trailing W = 64 window as F, leaving 
+
+Ul,h = max(0 , B l,h −|F| ) free slots. SnapKV uses uniform budgets, PyramidKV favors shallow lay-ers, Ada-KV allocates per-head slots by attention concentration, and GraphKV penalizes key-vector redundancy. 
+
+Downstream evidence retention loss. To diag-nose Figure 2(a), we inspect eight evenly spaced in-terior layers on 100 16K RULER variable-tracking (VT) (Hsieh et al., 2024) prompts on Qwen2.5-7B-Instruct (Qwen Team, 2024) at per-head budget 
+
+B = 256 . Strict Link Integrity at hop m requires keeping all subwords of the left-hand variable and its right-hand source, including the numeric value at hop 1, in the m-th defining clause. Figure 2(b) shows retention falls to between 9.0% and 28.8% at hop 3, stays between 11.7% and 32.4% at hops 4 and 5, and reaches only 0.1% to 6.9% jointly across all five hops in a single head. Reallocating slots across layers or heads alone does not eliminate this blind spot. 
+
+Two obstacles to reusing prefill attention. Trac-ing prefill self-attention from a hop-1 anchor with-out extra forward passes or quadratic memory faces two obstacles. First, the causal mask blocks an ear-lier anchor, such as hop 1 near 7K, from attending forward to hop 2 near 13K. That link appears only when the 13K query attends back to the 7K key, requiring a vertical column scan over later queries without materializing the N × N matrix. Sec-ond, high-frequency template tokens spread diffuse attention across irrelevant positions, misleading naive peak selection, whereas full-sequence nor-malization dilutes real bridges as N grows. Short questions also leave document tokens in the trailing window and heterogeneous budgets leave narrow heads with few free slots, requiring bounded re-placement. 23 The BridgeChain Method 
+
+BridgeChain is a training-free online recovery mechanism with zero extra forward passes that composes with query-aware KV compressors un-der a fixed retained-prompt KV budget. Its four single-prefill stages appear in Appendix C Figure 4, with seven scanned core hyperparameters and fixed structural constants shared across all models and benchmarks in Appendix D Table 8. Stage 1 buffers queries, keys, and causal LSE on probed layers for the first obstacle in Section 2. Stage 2 sets a replacement quota and picks anchors from tail saliency, exiting early when no peak stands out. Stage 3 traces clauses bidirectionally in fused ker-nels with second-order specificity for the second obstacle. Stage 4 swaps low-score base slots one-to-one while protecting retained on-chain evidence. 
+
+3.1 Cross-Depth Causal LSE Reuse 
+
+Cross-paragraph retrieval heads concentrate in the middle to upper-middle section of the decoder (Wu et al., 2025; Cai et al., 2025). Probing all lay-ers both adds memory cost and mixes in shallow-layer local syntax and final-layer output noise. BridgeChain therefore samples Lp layers evenly across an interior depth span [δlo , δ hi ], excluding the shallowest syntactic layers and final output lay-ers, to form the probed-layer set P. The sampling fraction and default depth bounds are listed in Ap-pendix D Table 8. Following FlashAttention in keeping row-level log-sum-exp for on-demand recomputation (Dao, 2024), Stage 1 buffers the natural-log causal 
+
+LSE (l)(h, g, j ) = log ∑︁ jt=0 exp( q(l) 
+
+> h,g,j
+
+· k(l)
+
+> h,t
+
+/√D)
+
+of probed layer l ∈ P during streaming atten-tion, where q(l) 
+
+> h,g,j
+
+and k(l) 
+
+> h,t
+
+are the position-encoded query and historical keys. The buffered BF16 tensors (Q(l), K (l)) and the FP32 LSE (l) occupy 
+
+2LpN D (Hq + Hkv ) + 4 LpHqN bytes of transient memory, which is released right after Stage 3 trac-ing ends or upon Stage 2 early exit. The compacted prompt KV budget stays identical to the base com-pressor. 
+
+3.2 Adaptive Replacement Control from Anchor Saliency 
+
+A fixed W = 64 observation window includes trail-ing document tokens when the question is short and triggers false anchors, and peak magnitudes shift across model families, so a single absolute threshold does not transfer. Stage 2 restricts hop-1 scoring to the final Wq prompt positions to reduce contamination from trailing document tokens. Let-ting Nctx = max( S, N − W ), Stage 2 computes the tail-focused specificity s(l)1,spec (j) over [S, N ctx )
+
+by Eq. (1). 
+
+s(l)1,spec (j) = max    
+
+> h,g, w ∈[W−Wq,W )
+
+P (l)
+
+> win
+
+(h, g, w, j )2∑︁  
+
+> Nctx −1
+> j′=S
+
+P (l)
+
+> win
+
+(h, g, w, j ′) + ε ,
+
+(1) The smoothing term ε suppresses sink-slot pertur-bation and the squared numerator suppresses dif-fuse distributions. Over a margin-trimmed prefix in-terval [alo , a hi ), Stage 2 averages the top kc probed layers at each position into a cross-layer consen-sus curve ¯s1,spec (j). To form a backup consensus 
+
+s1,cons (j), Stage 2 takes the maximum of s(l)1 over key-value heads per probed layer, normalizes by the peak, and sums across probed layers. To transfer across models, BridgeChain uses the ratio of the dominant peak to the background. Stage 2 runs non-maximum suppression (NMS) on 
+
+¯s1,spec , records the dominant peak c1, masks the top Kexcl peak neighborhoods, and averages the remaining top Kbg background positions into ¯bbg .The gate then computes the peak-to-background signal-to-noise ratio SNR 1 = c1/(¯bbg + 10 −4) and maps SNR 1 to a replacement scale α via floor cmin 
+
+and ramp [θlo , θ hi ] in Eq. (2). 
+
+α = I(c1 ≥ cmin ) · clip (︃ SNR 1 −θlo 
+
+θhi − θlo 
+
+, 0, 1)︃ .
+
+(2) Here I(·) is the indicator function. The gate acts as a piecewise-linear replacement-magnitude regula-tor with an activation floor rather than a multi-hop binary classifier. If α = 0 , the transient buffers are released and execution falls back to the base com-pressor. Otherwise, up to Amax starting anchors are selected from ¯s1,spec and s1,cons , with details in Appendices B and C. 
+
+3.3 Bidirectional Cross-Hop Tracing and Scoring Bidirectional causal probability reconstruction. 
+
+Stage 3 takes a local span S(p) of half-width rspan 
+
+centered on anchor p and masks an exclusion band of radius rexcl so tokens near the anchor are not taken as the next hop. Let z(l) 
+
+> u,v
+
+= q(l) 
+
+> h,g,u
+
+· k(l)
+
+> h,v
+
+/√D
+
+denote the scaled dot products, as illustrated in Figure 3. Reusing the Stage-1 causal LSE (l), the 3Key Position t   
+
+> 0pN
+> Query Pos.  jpj
+> N
+> Causal Mask
+> Span S(p)
+
+×  
+
+> Blocked Bwd Pbwd
+> Fwd Pfwd
+> Native LSE [ N]
+> Exact LSE( j)
+
+Figure 3: Bidirectional causal geometry and exact LSE reuse in Eq. (3). Backward search reads a horizontal row strip from S(p), while forward search reads a vertical column strip normalized row-wise by LSE( j).
+
+forward column-band probability P (l) 
+
+> fwd
+
+from a later query j ≥ p + rexcl to a span key s ∈ S (p) and the backward row-band probability P (l) 
+
+> bwd
+
+from a span query to an earlier key j < p − rexcl follow Eq. (3) and vanish elsewhere. 
+
+P (l)
+
+> fwd
+
+(j → s) = exp (︁ min( z(l) 
+
+> j,s
+
+−LSE (l)(j), 0) )︁ ,P (l)
+
+> bwd
+
+(s → j) = exp (︁ min( z(l) 
+
+> s,j
+
+−LSE (l)(s), 0) )︁ .
+
+(3) Here min( ·, 0) prevents rounding errors from pro-ducing probabilities above one. For true probability 
+
+P , a naive logistic sigmoid yields σ(z − LSE) = 
+
+P/ (1 + P ) ≤ 0.50 , which together with ε = 0 .25 
+
+caps Eq. (5) below τ2 = 0 .50 and blocks forward expansion, verified in Appendix J. 
+
+Block-trimmed second-order quality scoring. 
+
+Drawing on the inverse participation ratio (IPR), Stage 3 squares the cross-hop probability to sup-press the diffuse tail, protecting sparse recurring entities while penalizing template tokens that dif-fuse over the whole sequence. BridgeChain splits the context into Nblk non-overlapping blocks Ib
+
+of length Bblk , with forward and backward effec-tive subsets I+ 
+
+> b
+
+= Ib ∩ [p + rexcl , N ctx ) and I− 
+
+> b
+
+=
+
+Ib ∩[S, p −rexcl ). Let M (l)
+
+> b,h,g
+
+(s) be the bidirectional second-order mass of token s in block b. Subtract-ing the Keff = min( Ktrim , N blk ) block indices b
+
+with the largest mass M (l)
+
+> b,h,g
+
+(s) yields the tail back-ground fan-out F (l)
+
+> tail ,h,g
+
+(s). With dir ∈ { fwd , bwd }
+
+and P (l)
+
+> dir ,h,g
+
+(j, s ) denoting P (l)
+
+> fwd ,h,g
+
+(j → s) or 
+
+P (l)
+
+> bwd ,h,g
+
+(s → j), Eq. (4) and Eq. (5) give the single-layer edge specificity σ(l) 
+
+> dir
+
+(j) and the top-
+
+kc layer-averaged consensus spec trim (j).
+
+M (l)
+
+> b,h,g
+
+(s) = ∑︂ 
+
+> j∈I +
+> b
+
+(︁ 
+
+P (l)
+
+> fwd ,h,g
+
+(j → s))︁ 2
+
++∑︂ 
+
+> j∈I −
+> b
+
+(︁ 
+
+P (l)
+
+> bwd ,h,g
+
+(s → j))︁ 2,F (l)
+
+> tail ,h,g
+
+(s) = max (︂ 0,∑︂ 
+
+> b
+
+M (l)
+
+> b,h,g
+
+(s)
+
+−∑︂ 
+
+> b∈TopK Keff
+
+M (l)
+
+> b,h,g
+
+(s))︂ ,
+
+(4) 
+
+σ(l) 
+
+> dir
+
+(j) = max 
+
+> h,g, s ∈S (p)
+
+P (l)
+
+> dir ,h,g
+
+(j, s )2
+
+F (l)
+
+> tail ,h,g
+
+(s) + P (l)
+
+> dir ,h,g
+
+(j, s )2 + ε ,
+
+spec trim (j) = 1
+
+kc∑︂ l∈Top kc (P,j )
+
+max (︁ σ(l)
+
+> fwd
+
+(j), σ (l)
+
+> bwd
+
+(j))︁ . (5) Trimming the top Ktrim blocks preserves sparse re-curring entities while suppressing diffuse tokens, and any candidate outside those blocks satisfies 
+
+Ftail ≥ P 2 and thus σ < 0.50 = τ2, combining background suppression with sparse candidate fil-tering. 
+
+Bounded branch chain assembly. Stage 3 walks up to Amax starting anchors in order, updating the global visited mask only after selecting the highest-scoring path from the current anchor, so failed branches do not constrain subsequent searches. Each unvisited anchor initializes up to bw branches above a base threshold τ2 at hop 2 and extends each greedily up to Tmax hops, with the thresh-old raised by ∆τ per hop. A candidate path C
+
+with |C| ≥ 2 aggregates per-hop scores by Eq. (6) with hop-distance decay γ and length exponent βlen ,keeping at most Cmax high-scoring chains. The re-covered token sequence Π is assembled core-first, placing the peak-center core tokens of each hop before the surrounding outer-ring tokens, so periph-eral tokens of early hops do not crowd out core evidence of later hops under a tight quota. The full algorithm is in Appendix C. 
+
+Score( C) = ( |C|− 1) −βlen 
+
+> |C|
+
+∑︂ 
+
+> m=2
+
+γm−2spec trim ,m .
+
+(6) 4Block accumulation and per-split top-Ktrim track-ing are fused into four Triton (Tillet et al., 2019) kernels before cross-split global merging. With T
+
+total steps, the added tracing buffer O(LpN D (Hq +
+
+Hkv )) and band scan O(T L pHq|S (p)|N D ) both grow linearly in N , while compacted prompt KV stays O(B) per head. 
+
+3.4 Replacement under Heterogeneous Head Budgets 
+
+After releasing buffers, Stage 4 writes Π into the fixed budget. Stage 4 sets kmax (l, h ) = 0 on the first Lmin shallow layers and narrow heads with fewer than Fmin free slots. On remaining can-didate heads, two-tier soft routing ranks heads by s(l)1 long-range mass, giving weight tl,h = 1 
+
+to the top half and half that to the rest. With 
+
+¯U = max(1 , 1
+
+> LH kv
+
+∑︁ l,h Ul,h ), linear narrow-head scaling ϕl,h = min(1 , U l,h / ¯U ), replacement cap 
+
+Mmax , and fraction cap ρmax give Eq. (7). 
+
+kmax (l, h ) = clip (︂ round (︁ min( Mmax , U l,h ρmax )
+
+· tl,h ϕl,h α)︁ , 0, U l,h )︂ . (7) 
+
+ϕl,h ≡ 1 under uniform budgets and tight-ens smoothly on narrow heterogeneous heads. Evictable base-retained prefix slots are termed donor slots. Donor protection score d(l)(h, j )
+
+equals s(l)1 (h, j ) on static-scoring compressors and reverse selection rank Ul,h − r with r ∈{0, . . . , U l,h − 1} on iterative deduplicating com-pressors. Given base retained set Rl,h , strict donor exclusion restricts donors to Dl,h = Rl,h \
+
+(F ∪ Π) so retained on-chain tokens are never overwritten. After stable sorting, Stage 4 sets 
+
+kl,h = min( kmax (l, h ), |Π \ R l,h |, |D l,h |), swaps the lowest-d(l) slots of Dl,h one-to-one with the first kl,h tokens of Π\R l,h , and gathers the compact KV cache. This conserves capacity and satisfies 
+
+Rl,h ∩ Π ⊆ R ′ 
+
+> l,h
+
+∩ Π, proved in Appendix B. 
+
+4 Experimental Setup 
+
+Platform. All experiments run on one NVIDIA A100-SXM4-80GB with PyTorch 2.14.1, CUDA 13.0, Transformers 5.24.1, and Triton 3.8.0, using BF16 inference, FP32 reduction, streaming scaled dot-product attention (SDPA), and greedy decoding in shared-prefill equal-budget batches. We evaluate Qwen2.5-7B-Instruct (Qwen Team, 2024), Meta-Llama-3.1-8B-Instruct (Llama Team, 2024), and Qwen2.5-14B-Instruct (Qwen Team, 2024) against Full KV and SnapKV (Li et al., 2024), PyramidKV (Cai et al., 2025), GraphKV (Li et al., 2025b), and Ada-KV (Feng et al., 2025) at primary bud-get B = 256 . BridgeChain wraps each compressor at equal budget against its unmodified baseline, de-noted Base. Primary ablations and timing run on Qwen2.5-7B, with 14B scaling in Appendices H and J, and model and hyperparameter details in Appendix D. 
+
+Benchmark suite. Evaluation spans nine bench-marks across three suites in Appendix D Table 7. Controlled 16K five-hop tasks comprise RULER-VT Shuffled (Hsieh et al., 2024) and lowercase Wiki-5Hop 16K, scored by word-boundary entity recall and Exact-5 requiring all five target enti-ties in the prediction. Real multi-hop tasks up to 22.3K tokens cover LONGCODEU DRA (Li et al., 2025a), BABILong QA2 8K (Kuratov et al., 2024), and MuSiQue (Trivedi et al., 2022). General tasks up to 31.5K tokens cover LongBench (Bai et al., 2024) Qasper, NarrativeQA, LCC, and GovRe-port. Hyperparameters are locked on disjoint Long-Bench dev splits and a 25-diagnostic versus 28-unseen LONGCODEU DRA split in Appendix D, with post-hoc sensitivity scans run only after freez-ing. Exact-5 uses Holm-adjusted exact McNemar tests, per-cell tables mark unadjusted 2,000-sample paired bootstrap 95% CIs, and the global evalua-tion across all 108 comparisons additionally applies Benjamini-Hochberg false-discovery-rate correc-tion at 0.05. 
+
+5 Main Results 
+
+5.1 Controlled 16K Five-Hop Chain Tracing 
+
+In Table 1, BridgeChain raises controlled 16K five-hop entity recall across all three models and four compressors by 9.66 percentage points on average, lifting RULER-VT Shuffled by 14.18 and lower-case Wiki-5Hop 16K by 5.13 percentage points. The recovery magnitude tracks how much evidence the base compressor lost. Under PyramidKV on Qwen2.5-7B with tight deep budgets, recall re-bounds by 36.2 percentage points while staying bounded by deep-layer capacity. When the base already retains most evidence, as in Qwen2.5-14B with GraphKV or Ada-KV at 80.4% to 84.6%, gains narrow to roughly one percentage point. Full-chain Exact-5 recovers in tandem on Qwen2.5-7B RULER-VT Shuffled, rising from between 2.0% and 8.0% to between 42.0% and 50.0% across 5Model Benchmark Full KV SnapKV PyramidKV GraphKV Ada-KV Base Ours Base Ours Base Ours Base Ours Qwen2.5-7B RULER-VT Shuffled 94 .8 54 .2 82 .6∗ 34 .6 70 .8∗ 62 .8 84 .0∗ 46 .4 83 .4∗                                               
+
+> Wiki-5Hop 16K 81 .863 .270 .6∗52 .059 .0∗68 .674 .6∗63 .671 .4∗
+> Llama-3.1-8B RULER-VT Shuffled 90 .266 .873 .266 .473 .4∗67 .677 .2∗60 .075 .2∗
+> Wiki-5Hop 16K 93 .877 .484 .6∗76 .483 .6∗82 .086 .8∗79 .285 .4∗
+> Qwen2.5-14B RULER-VT Shuffled 96 .680 .283 .267 .271 .680 .481 .484 .685 .4
+> Wiki-5Hop 16K 88 .877 .280 .069 .670 .083 .284 .080 .084 .0∗
+
+Table 1: Controlled 16K 5-hop entity recall in percent at per-head KV budget B = 256 comparing Base against BridgeChain, denoted Ours. Bold ∗ marks paired bootstrap 95% confidence intervals (CIs) above zero.                                                                                                  
+
+> Model Benchmark Full KV SnapKV PyramidKV GraphKV Ada-KV Base Ours Base Ours Base Ours Base Ours Qwen2.5-7B LONGCODEU DRA 64 .78 17 .27 27 .61 ∗8.08 17 .58 ∗18 .03 30 .44 ∗19 .72 29 .84 ∗
+> BABILong QA2 8K 50 .00 17 .00 27 .00 ∗8.00 11 .00 26 .00 31 .00 25 .00 31 .00
+> MuSiQue 29 .47 22 .36 25 .28 ∗21 .96 24 .23 ∗22 .88 25 .15 ∗23 .11 23 .94
+> Llama-3.1-8B LONGCODEU DRA 62 .57 9.19 19 .51 ∗10 .24 20 .00 ∗15 .05 24 .17 ∗15 .40 23 .88
+> BABILong QA2 8K 34 .00 21 .00 24 .00 21 .00 23 .00 24 .00 26 .00 33 .00 31 .00
+> MuSiQue 33 .83 28 .17 29 .42 27 .36 28 .29 28 .78 29 .50 29 .89 30 .01
+> Qwen2.5-14B LONGCODEU DRA 74 .63 21 .22 33 .16 ∗13 .95 31 .83 ∗22 .07 36 .40 ∗21 .34 35 .73 ∗
+> BABILong QA2 8K 57 .00 17 .00 27 .00 ∗9.00 16 .00 ∗32 .00 33 .00 30 .00 31 .00
+> MuSiQue 37 .16 34 .97 34 .15 32 .65 31 .32 35 .04 35 .53 34 .32 35 .22
+
+Table 2: Real code and multi-hop QA scores in percent at per-head KV budget B = 256 comparing Base against BridgeChain, denoted Ours, for LONGCODEU DRA Identifier F1, BABILong QA2 8K Exact Match, and MuSiQue QA F1. Bold ∗ marks 95% CIs above zero. 
+
+SnapKV, GraphKV, and Ada-KV, with full results in Appendix E Table 9. Prefill-only retention analysis on the 100 Qwen2.5-7B RULER-VT Shuffled prompts in Ap-pendix A Table 5 confirms that BridgeChain sig-nificantly raises variable coverage and five-hop defining-clause link integrity from Section 2 in probed layers, consistent with single-head recovery and cross-head complementarity. 
+
+5.2 Real Long-Text Multi-Hop Reasoning 
+
+Table 2 shows that BridgeChain gains concen-trate on explicit and compact dependencies. On LONGCODEU DRA, BridgeChain improves all 12 model-compressor pairs, raising identifier F1 by 11.55 percentage points on average across all 53 examples, by 9.05 across the 28 strictly unseen examples, and by 11.94 to 17.88 on Qwen2.5-14B. On BABILong QA2 8K for two-step state track-ing, accuracy rises by 4.00 percentage points on average, with the largest gains on the two Qwen2.5 models. In contrast, on multi-paragraph QA in MuSiQue, BridgeChain brings only a mild improvement on Qwen2.5-7B, with the average F1 gain narrowing to 0.88 percentage points and Qwen2.5-14B re-maining near the base. We next examine whether this bottleneck reflects failed support recovery or scattered retained tokens failing to lift answers. 
+
+5.3 Evidence Retention Versus Answer Gains 
+
+Aligning 160 MuSiQue prompts to per-hop anno-tations across all KV heads on four criteria from per-hop support coverage to single-head full-chain entity retention in Appendix F Table 10 shows that BridgeChain consistently raises all four levels at per-head KV budgets B = 256 and B = 512 .Yet Appendix F Table 11 shows that over 80% of prompts with rising support coverage keep un-changed QA F1, and Qwen2.5-14B raises final-hop answer and single-head entity retention signifi-cantly without lifting F1. Taken together, these find-ings show that retaining scattered evidence tokens under tight budgets is insufficient for long-prose multi-paragraph synthesis. 
+
+5.4 Comparison with Lookahead Decoding 
+
+Beyond static single-pass evictors, Lookahead Q-Cache (LAQ) (Wang et al., 2025) adds decoding steps to generate pseudo queries. We test 8-step 6LAQ Unified under our S = 4 and W = 64 pro-tocol and LAQ Official, which frees 60 extra his-torical slots. Serial decoding makes LAQ add 5.37 to 11.74 times the cache-preparation latency of BridgeChain, whose median overhead is 25.3 to 45.9 ms. In Table 3, BridgeChain beats LAQ Uni-fied by 5.94 points on average across the three multi-hop tasks. Direct paired 95% CIs against LAQ Official include zero on all three multi-hop tasks, while LAQ Official gains significantly only on single-document Qasper by 8.61 points at 11.54 times the latency, placing BridgeChain on the low-latency multi-hop Pareto frontier in Appendix I Figure 6 and Table 14. 
+
+5.5 General Long-Context Preservation 
+
+Across four LongBench general tasks totaling 820 prompts per model in Appendix G Table 12, BridgeChain has zero significant drops across 48 pairs, keeping per-compressor four-task means within −0.25 to +0 .64 and model means within 
+
+−0.09 to +0 .30 points of Base, as flat trailing at-tention exits early and gating with soft routing caps average swaps within 13% of free slots. Across all 108 comparisons over nine benchmarks, zero significant drops occur before or after Benjamini-Hochberg false-discovery-rate correction at 0.05, while 31 of 37 positive gains remain significant after correction. 
+
+5.6 End-to-End Inference System Efficiency 
+
+On one A100 with Qwen2.5-7B, BridgeChain matches SnapKV per-token decoding latency and concurrent throughput because compacted prompt KV capacity is unchanged. At per-head KV budget 
+
+B = 512 with tracing active at α = 1 , added time-to-first-token (TTFT) overhead drops from 7.20% at 4K to 3.30% at 16K with 1.01 GiB transient VRAM, and amortizes to 0.96% with 8.11 GiB transient VRAM on 128K synthetic inputs, closely matching the 8.10 GiB Stage-1 buffer formula. On Qwen2.5-14B with Lp = 12 , overhead drops from 2.81% at 16K to 1.41% at 64K with 2.26 to 9.09 GiB transient VRAM, detailed in Appendix H Fig-ure 5 and Table 13. 
+
+6 Analysis 
+
+6.1 Component Ablation 
+
+Table 3 and Appendix J Figure 7 on Qwen2.5-7B SnapKV show bidirectional tracing and strict donor exclusion drive recovery, with BF16 batch-                                           
+
+> Lookahead RULER-VT LONGCODEU MuSiQue Added Shuffled DRA Lat. ms
+> LAQ Unified 61 .225 .026 .1+349 .4
+> LAQ Official 76 .029 .728 .7+323 .5
+> BridgeChain 77 .227 .625 .3+45 .9
+> Ablation Exact-5
+> SnapKV 54 .417 .422 .44.0
+> BridgeChain 83 .227 .225 .346 .0
+> No Forward Walk 43 .231 .123 .72.0
+> No Multi-Hop 49 .817 .322 .03.0
+> No Backward Walk 66 .221 .524 .015 .0
+> No Strict Donor 74 .026 .624 .627 .0
+
+Table 3: Qwen2.5-7B SnapKV lookahead comparisons in percent on the first n = 50 RULER-VT Shuffled prompts with added latency in ms, top, and component ablations on all n = 100 prompts, bottom, at B = 256 .Full results are in Appendices I and J. 
+
+ing drift within 0.6 points on recall and 2.0 on Exact-5 against Tables 1 and 9. Hop-1 neighbor-hood or random swaps reach at most 24.6% recall on RULER-VT Shuffled, whereas removing for-ward scanning, multi-hop propagation, backward scanning, or strict donor exclusion cuts recall by 40.0, 33.4, 17.0, and 9.2 points. On LONGCODEU DRA, where callees typically precede call sites, re-moving backward scanning drops F1 by 5.8 points while disabling forward scanning or gating raises F1 by 3.8 and 5.0 points by focusing quota up-stream. Disabling gating or soft routing preserves multi-hop recall, as both curb swaps on general tasks. 
+
+6.2 Heuristic Alternatives 
+
+In Appendix I Table 15, widening the trailing window crowds out prefix slots under direct at-tention, and two-round one-way SnapKV trails BridgeChain across all four benchmarks. Itera-tive lexical BM25 (Robertson and Zaragoza, 2009) scores higher on verbatim RULER-VT Shuffled, yet lags by 9.72 to 11.76 points on LONGCODEU DRA where identifiers recur across unrelated func-tions, highlighting the limits of one-way and lexical heuristics. 
+
+6.3 Budget, Depth, and Length Generalization 
+
+Appendix J Figures 8 and 9 show gains peak at per-head KV budgets B ∈ { 128 , 256 } before converg-ing toward Full KV, while hyperparameters remain stable or show smooth multi-hop versus QA trade-offs. Raising the hop cap from 5 to 7 in Table 16 keeps 5-hop accuracy intact and adds 18.57 points on unseen 7-hop chains for a 42.57 point gain over SnapKV. At 128 × compression on 32K RULER-7VT Shuffled in Table 17, BridgeChain lifts mean recall by 31.70 points. 
+
+7 Related Work 
+
+Query-aware static eviction. Eviction-based compression hurts multi-hop reasoning (Yuan et al., 2024). SnapKV (Li et al., 2024), PyramidKV (Cai et al., 2025), GraphKV (Li et al., 2025b), Ada-KV (Feng et al., 2025), HeadKV (Fu et al., 2025), CAKE (Qin et al., 2025), and ChunkKV (Liu et al., 2025) improve allocation, deduplication, and block granularity, yet rely on trailing-window scoring. Related work targets multi-round reuse (Li et al., 2025c), query-agnostic reconstruction (Kim et al., 2025), accumulated-attention eviction (Zhang et al., 2023; Liu et al., 2023), sink slots (Xiao et al., 2024), and head profiling (Ge et al., 2024; Xiao et al., 2025). BridgeChain complements these static evic-tors via online recovery. 
+
+Dynamic reselection methods. LAQ (Wang et al., 2025) and EchoKV (Zou and Yuan, 2026) refine eviction via lookahead decoding or iterative query feedback, while Quest (Tang et al., 2024) and OmniKV (Hao et al., 2025) keep a resident full O(N ) cache. PRKV (Kim and Park, 2026) runs personalized PageRank on an attention graph, whereas ProofKV (Zhang, 2026) builds an of-fline reusable evidence index with a learned scorer and similarly notes high token retention yet low MuSiQue F1 under broken chains. BridgeChain needs neither offline indexing nor trained scorers, reusing causal LSE in one prefill under zero extra forward passes and a fixed O(B) prompt budget. 
+
+Inference systems and retrieval heads. Paged engines (Kwon et al., 2023; Zheng et al., 2024), dynamic offloading (Lee et al., 2024), streaming kernels (Dao, 2024; Tillet et al., 2019), retrieval-head studies (Wu et al., 2025), and implicit multi-hop analyses (Yang et al., 2024) provide the exe-cution primitives and mechanistic grounding for BridgeChain. 
+
+8 Conclusion 
+
+This paper quantifies multi-hop evidence loss in query-aware KV compression under tight budgets and introduces BridgeChain, which reuses pre-fill causal LSE for online recovery. Across three models, four compressors, and nine benchmarks, BridgeChain substantially improves five-hop recall and code dependency tracing with zero extra for-ward passes and a fixed retained-prompt budget. BridgeChain lies on the low-latency Pareto fron-tier against LAQ, while MuSiQue diagnostics show that keeping scattered support tokens yields limited answer gains on long prose. 
+
+Limitations 
+
+The limitations of BridgeChain lie mainly in the serving premise, the mechanism granularity, and the evaluation scope. First, like existing query-aware prefill compressors, BridgeChain assumes the user question sits at the end of the prompt and does not directly apply to multi-round shared prefix reuse or delayed question arrival (Li et al., 2025c), where question-free routes such as KVzip (Kim et al., 2025) are more suitable. Meanwhile, probed layers still buffer transient prefill tensors that grow linearly with sequence length and model size, adding peak memory pressure on very long contexts and larger models, and the current pro-totype uses static batching rather than continuous batching. Second, cross-hop tracing relies on con-textual entity and identifier associations under fixed local spans, and combines seven scanned core hy-perparameters with fixed structural constants in Appendix D Table 8, yielding smaller gains on long-prose multi-paragraph QA than on structured dependency tasks. Finally, evaluation covers three mid-sized models across two open-weight families on English text and Python code, with modest sam-ple sizes on LONGCODEU DRA and BABILong QA2. Extending to larger architectures, YaRN-scaled very-long-context accuracy evaluation (Peng et al., 2024), multilingual workloads, and adaptive span selection is left to future work. 
+
+Ethics Statement 
+
+All experiments use publicly available benchmarks and open-weight models under their respective li-censes, with no human subjects, manual annotation, or personal data collection. Because KV cache selection and replacement can alter how a model attends to safety constraints or negated instructions, the impact of such eviction on safety-sensitive tasks and refusal behavior warrants further study. The code, locked configurations, and analysis scripts will be released publicly to support reproducibility and independent safety evaluation. 8References 
+
+Yushi Bai, Xin Lv, Jiajie Zhang, Hongchang Lyu, Jiankai Tang, Zhidian Huang, Zhengxiao Du, Xiao Liu, Aohan Zeng, Lei Hou, Yuxiao Dong, Jie Tang, and Juanzi Li. 2024. LongBench: A bilingual, multi-task benchmark for long context understanding. In 
+
+Proceedings of the 62nd Annual Meeting of the Asso-ciation for Computational Linguistics (ACL) , pages 3119–3137. Zefan Cai, Yichi Zhang, Bofei Gao, Yuliang Liu, Yucheng Li, Tianyu Liu, Keming Lu, Wayne Xiong, Yue Dong, Junjie Hu, and Wen Xiao. 2025. Pyra-midKV: Dynamic KV cache compression based on pyramidal information funneling. In Proceedings of the 2nd Conference on Language Modeling (COLM) .ArXiv:2406.02069. Tri Dao. 2024. FlashAttention-2: Faster attention with better parallelism and work partitioning. In Proceed-ings of the 12th International Conference on Learn-ing Representations (ICLR) . ArXiv:2307.08691. Yuan Feng, Junlin Lv, Yukun Cao, Xike Xie, and S. Kevin Zhou. 2025. Ada-KV: Optimizing KV cache eviction by adaptive budget allocation for efficient LLM inference. In Advances in Neural Information Processing Systems (NeurIPS) .ArXiv:2407.11550. Yu Fu, Zefan Cai, Abedelkadir Asi, Wayne Xiong, Yue Dong, and Wen Xiao. 2025. Not all heads matter: A head-level KV cache compression method with integrated retrieval and reasoning. In Proceedings of the 13th International Conference on Learning Representations (ICLR) . ArXiv:2410.19258. Suyu Ge, Yunan Zhang, Liyuan Liu, Minjia Zhang, Jiawei Han, and Jianfeng Gao. 2024. Model tells you what to discard: Adaptive KV cache compres-sion for LLMs. In Proceedings of the 12th Inter-national Conference on Learning Representations (ICLR) . ArXiv:2310.01801. Jitai Hao, Yuke Zhu, Tian Wang, Jun Yu, Xin Xin, Bo Zheng, Zhaochun Ren, and Sheng Guo. 2025. OmniKV: Dynamic context selection for efficient long-context LLMs. In Proceedings of the 13th In-ternational Conference on Learning Representations (ICLR) .Cheng-Ping Hsieh, Simeng Sun, Samuel Kriman, Shan-tanu Acharya, Dima Rekesh, Fei Jia, Yang Zhang, and Boris Ginsburg. 2024. RULER: What’s the real context size of your long-context language models? In Proceedings of the 1st Conference on Language Modeling (COLM) . ArXiv:2404.06654. Jang-Hyun Kim, Jinuk Kim, Sangwoo Kwon, Jae W. Lee, Sangdoo Yun, and Hyun Oh Song. 2025. KVzip: Query-agnostic KV cache compression with context reconstruction. In Advances in Neural Information Processing Systems (NeurIPS) . ArXiv:2505.23416. Seojin Kim and Noseong Park. 2026. Global impor-tance estimation for KV cache eviction. In Advances in Neural Information Processing Systems (NeurIPS) .ArXiv:2611.24969. Yuri Kuratov, Aydar Bulatov, Petr Anokhin, Ivan Rod-kin, Dmitry Sorokin, Artyom Sorokin, and Mikhail Burtsev. 2024. BABILong: Testing the limits of LLMs with long context reasoning-in-a-haystack. In Advances in Neural Information Processing Sys-tems (NeurIPS), Datasets and Benchmarks Track .ArXiv:2406.10149. Woosuk Kwon, Zhuohan Li, Siyuan Zhuang, Ying Sheng, Lianmin Zheng, Cody Hao Yu, Joseph E. Gon-zalez, Hao Zhang, and Ion Stoica. 2023. Efficient memory management for large language model serv-ing with PagedAttention. In Proceedings of the 29th ACM Symposium on Operating Systems Principles (SOSP) , pages 611–626. Wonbeom Lee, Jungi Lee, Junghwan Seo, and Jaewoong Sim. 2024. InfiniGen: Efficient generative inference of large language models with dynamic KV cache management. In Proceedings of the 18th USENIX Symposium on Operating Systems Design and Imple-mentation (OSDI) , pages 155–172. Jia Li, Xuyuan Guo, Lei Li, Kechi Zhang, Ge Li, Jia Li, Zhengwei Tao, Fang Liu, Chongyang Tao, Yuqi Zhu, and Zhi Jin. 2025a. Benchmarking long-context language models on long code understanding. In Pro-ceedings of the 63rd Annual Meeting of the Associa-tion for Computational Linguistics (ACL) , volume 1, pages 27309–27327. Xuelin Li, Xiangqi Jin, and Linfeng Zhang. 2025b. GraphKV: Breaking the static selection paradigm with graph-based KV cache eviction. In Proceedings of the Conference on Empirical Methods in Natu-ral Language Processing (EMNLP) , pages 21899– 21909. Yucheng Li, Huiqiang Jiang, Qianhui Wu, Xufang Luo, Surin Ahn, Chengruidong Zhang, Amir Abdi, Dong-sheng Li, Jianfeng Gao, Yuqing Yang, and Lili Qiu. 2025c. SCBench: A KV cache-centric analysis of long-context methods. In Proceedings of the 13th In-ternational Conference on Learning Representations (ICLR) . ArXiv:2412.10319. Yuhong Li, Yingbing Huang, Bowen Yang, Bharat Venkitesh, Acyr Locatelli, Hanchen Ye, Tianle Cai, Patrick Lewis, and Deming Chen. 2024. SnapKV: LLM knows what you are looking for before genera-tion. In Advances in Neural Information Processing Systems (NeurIPS) . ArXiv:2404.14469. Xiang Liu, Zhenheng Tang, Peijie Dong, Zeyu Li, Yue Liu, Bo Li, Xuming Hu, and Xiaowen Chu. 2025. ChunkKV: Semantic-preserving KV cache compres-sion for efficient long-context LLM inference. In 
+
+Advances in Neural Information Processing Systems (NeurIPS) . ArXiv:2502.00299. 
+
+9Zichang Liu, Aditya Desai, Fangshuo Liao, Weitao Wang, Victor Xie, Zhaozhuo Xu, Anastasios Kyril-lidis, and Anshumali Shrivastava. 2023. Scis-sorhands: Exploiting the persistence of importance hypothesis for LLM KV cache compression at test time. In Advances in Neural Information Processing Systems (NeurIPS) . ArXiv:2305.17118. Llama Team. 2024. The Llama 3 herd of models. arXiv preprint arXiv:2407.21783 .Bowen Peng, Jeffrey Quesnelle, Honglu Fan, and Enrico Shippole. 2024. YaRN: Efficient context window extension of large language models. In Proceedings of the 12th International Conference on Learning Representations (ICLR) . ArXiv:2309.00071. Ziran Qin, Yuchen Cao, Mingbao Lin, Wen Hu, Shixuan Fan, Ke Cheng, Weiyao Lin, and Jianguo Li. 2025. CAKE: Cascading and adaptive KV cache eviction with layer preferences. In Proceedings of the 13th In-ternational Conference on Learning Representations (ICLR) . ArXiv:2503.12491. Qwen Team. 2024. Qwen2.5 technical report. arXiv preprint arXiv:2412.15115 .Stephen Robertson and Hugo Zaragoza. 2009. The probabilistic relevance framework: BM25 and be-yond. Foundations and Trends in Information Re-trieval , 3(4):333–389. Jiaming Tang, Yilong Zhao, Kan Zhu, Guangxuan Xiao, Baris Kasikci, and Song Han. 2024. Quest: Query-aware sparsity for efficient long-context LLM infer-ence. In Proceedings of the 41st International Con-ference on Machine Learning (ICML) , volume 235 of 
+
+Proceedings of Machine Learning Research , pages 47901–47911. ArXiv:2406.10774. Philippe Tillet, H. T. Kung, and David D. Cox. 2019. Triton: An intermediate language and compiler for tiled neural network computations. In Proceedings of the 3rd ACM SIGPLAN International Workshop on Machine Learning and Programming Languages (MAPL) , pages 10–19. Harsh Trivedi, Niranjan Balasubramanian, Tushar Khot, and Ashish Sabharwal. 2022. MuSiQue: Multi-hop questions via single-hop question composition. 
+
+Transactions of the Association for Computational Linguistics (TACL) , 10:539–554. Yixuan Wang, Shiyu Ji, Yijun Liu, Yuzhuang Xu, Yang Xu, Qingfu Zhu, and Wanxiang Che. 2025. Looka-head Q-cache: Achieving more consistent KV cache eviction via pseudo query. In Proceedings of the Con-ference on Empirical Methods in Natural Language Processing (EMNLP) , pages 34158–34174. Wenhao Wu, Yizhong Wang, Guangxuan Xiao, Hao Peng, and Yao Fu. 2025. Retrieval head mechanisti-cally explains long-context factuality. In Proceedings of the 13th International Conference on Learning Representations (ICLR) . ArXiv:2404.15574. Guangxuan Xiao, Jiaming Tang, Jingwei Zuo, Junx-ian Guo, Shang Yang, Haotian Tang, Yao Fu, and Song Han. 2025. DuoAttention: Efficient long-context LLM inference with retrieval and stream-ing heads. In Proceedings of the 13th International Conference on Learning Representations (ICLR) .ArXiv:2410.10819. Guangxuan Xiao, Yuandong Tian, Beidi Chen, Song Han, and Mike Lewis. 2024. Efficient streaming language models with attention sinks. In Proceedings of the 12th International Conference on Learning Representations (ICLR) . ArXiv:2309.17453. Sohee Yang, Elena Gribovskaya, Nora Kassner, Mor Geva, and Sebastian Riedel. 2024. Do large language models latently perform multi-hop reasoning? In 
+
+Proceedings of the 62nd Annual Meeting of the Asso-ciation for Computational Linguistics (ACL) , pages 10210–10229. Jiayi Yuan, Hongyi Liu, Shaochen Zhong, Yu-Neng Chuang, Songchen Li, Guanchu Wang, Duy Le, Hongye Jin, Vipin Chaudhary, Zhaozhuo Xu, Zirui Liu, and Xia Hu. 2024. KV cache compression, but what must we give in return? a comprehensive bench-mark of long context capable approaches. In Find-ings of the Association for Computational Linguistics: EMNLP 2024 , pages 4623–4648. Xingjian Zhang. 2026. ProofKV: Compiling com-plete evidence chains into reusable KV mem-ory for structured-evidence QA. arXiv preprint arXiv:2612.14415 . Accepted to Findings of EACL 2027. Zhenyu Zhang, Ying Sheng, Tianyi Zhou, Tianlong Chen, Lianmin Zheng, Ruisi Cai, Zhao Song, Yuan-dong Tian, Christopher Ré, Clark Barrett, Zhangyang Wang, and Beidi Chen. 2023. H2O: Heavy-hitter oracle for efficient generative inference of large lan-guage models. In Advances in Neural Information Processing Systems (NeurIPS) . ArXiv:2306.14048. Lianmin Zheng, Liangsheng Yin, Zhiqiang Xie, Chuyue Sun, Jeff Huang, Cody Hao Yu, Shiyi Cao, Christos Kozyrakis, Ion Stoica, Joseph E. Gonzalez, Clark W. Barrett, and Ying Sheng. 2024. SGLang: Efficient execution of structured language model programs. In 
+
+Advances in Neural Information Processing Systems (NeurIPS) , pages 62557–62583. ArXiv:2312.07104. JianKun Zou and Tongtong Yuan. 2026. EchoKV: Self-corrective KV cache eviction via iterative query feed-back. arXiv preprint arXiv:2611.05903 .
+
+10 Appendix overview. This appendix is organized into ten sections following the narrative order of the main text. Appendix A supplements the multi-granularity cache retention analysis of Sections 2 and 5.1. Appendix B and Appendix C supplement the method bounds, the replacement monotonic-ity, the full algorithm, and the fused-kernel details of Section 3. Appendix D gives the evaluation setup, the benchmark split, and the locked hyper-parameter configuration of Section 4. For the main results, Appendices E through H correspond to the full-chain exact-match rate, the MuSiQue ground-truth retention analysis, the general-task perfor-mance preservation, and the system efficiency of Sections 5.1, 5.3, 5.5, and 5.6, respectively. For alternative comparisons and in-depth analysis, Ap-pendix I covers the LAQ and heuristic comparisons of Sections 5.4 and 6.2, and Appendix J covers the component ablation, the budget and hyperpa-rameter sensitivity, and the chain-depth and length generalization of Sections 6.1 and 6.3. 
+
+A Multi-Granularity Cache Retention Analysis 
+
+Four retention criteria and baseline degrada-tion. To explain why base compressors retain some variable tokens yet break the chain at de-coding time, Table 4 reports probed-layer retention on 16K RULER-VT Shuffled prompts under four criteria ordered from loose to strict. These criteria progress from retaining a single subword or the full variable at any position to retaining the left-hand side or both sides of the equals sign within the defining clause. At a per-head budget of B = 256 ,partial subwords and cross-hop reoccurrence inflate the loosest criterion, giving GraphKV an apparent 58.88% all-5-hit rate. Once tightened to Strict Link Integrity, GraphKV drops to 0.09%, and the four base compressors retain all five hops jointly in only 0.09% to 6.94% of heads. Relaxing the budget to 
+
+B = 512 raises this metric to between 25.81% and 51.19%, showing that direct trailing-window scor-ing struggles to fully keep downstream assignment links under a tight budget. 
+
+Retention recovery and cross-head complemen-tarity after BridgeChain. Table 5 pairs the probed-layer five-hop joint retention before and after integrating BridgeChain on the same prefill cache. Under the relaxed budget B = 512 , all four compressors improve significantly across all four criteria, with five-hop Strict Link Integrity rising by 5.72 to 9.62 percentage points. Under the tight budget B = 256 , the first two variable-coverage criteria and Strict Link Integrity improve overall. Only the third criterion, the defining-clause left-hand variable, dips slightly on two configurations because the limited quota reassigns one-sided vari-able slots to missing downstream two-sided links. Comparing against the decoding results of the same samples in Section 5.1, among the 50 examples where GraphKV answers Exact-5, 40 have no sin-gle probed-layer head keeping all five hops under Strict Link Integrity on its own. Under a tight bud-get, no single head needs to assemble the whole chain, and cross-hop complementarity across multi-ple attention heads suffices for full-chain reasoning. 
+
+B BridgeChain Method Bounds and Replacement Properties 
+
+Boundary handling and adaptive scaling details. To make a single set of gating and routing rules robust across different input lengths, model depths, and heterogeneous head budgets without per-task tuning, this section supplements three boundary-handling details not expanded in the main text. First, BridgeChain computes the effective anchor interval [alo , a hi ) as alo =min( Nctx , max( S, min(64 , max( S, ⌊N/ 8⌋)))) 
+
+and ahi = max( alo , N ctx − 24) , which equals 
+
+[64 , N − W − 24) on standard long prompts. When ahi − alo < 64 on short prompts, BridgeChain falls back directly to [S, N ctx ),adapts the non-maximum-suppression spac-ing to deff = min( dnms , max(12 , ⌊N/ 20 ⌋)) ,and shrinks the exclusion radius to 
+
+reff excl = min( rexcl , max(12 , ⌊N/ 16 ⌋)) . Sec-ond, to maintain interior retrieval-layer cov-erage across model depths, BridgeChain sets 
+
+Lp = min( L, clip(round(0 .25 L), 8, 12)) and 
+
+kc = min( Lp, max(2 , round(0 .25 Lp))) . The probed-layer set P is spaced evenly and dedu-plicated within the proportional depth span 
+
+[δlo , δ hi ] = [0 .12 , 0.88] . The backup full-window consensus s1,cons (j) takes the maximum over key-value heads per probed layer, normalizes by the in-layer peak, and sums across probed layers. Third, to limit disturbance from shallow syntactic heads and extremely narrow heads, two-tier soft routing runs only on the candidate layer-head set C
+
+satisfying l ≥ Lmin = max(2 , round(0 .08 L)) and free slots Ul,h ≥ Fmin = 24 , with kmax (l, h ) = 0 
+
+outside C. Within C, Stage 4 ranks the top 11 Retention Criterion Baseline Hop 1 Hop 2 Hop 3 Hop 4 Hop 5 All-5 Joint 
+
+16K RULER-VT Shuffled, B = 256 , ordered from loosest to strictest 
+
+Loose Single-Subword SnapKV 85.25 81.62 79.81 80.66 59.12 46.97 At least 1 subword PyramidKV 84.16 75.28 72.47 74.25 54.22 37.81 of any mention GraphKV 88.41 86.72 85.78 85.78 69.44 58.88 Ada-KV 80.47 76.03 74.66 75.78 57.66 49.16 
+
+Any-Mention Exact Var SnapKV 68.69 62.97 59.22 62.12 38.38 17.22 All subwords of any PyramidKV 67.06 54.44 49.75 53.41 33.53 13.00 context mention GraphKV 48.25 37.22 34.84 37.56 25.06 4.06 Ada-KV 66.06 61.78 59.34 61.84 40.91 26.56 
+
+Defining-Clause Exact SnapKV 45.78 39.81 32.38 38.81 38.38 8.03 All subwords of LHS PyramidKV 43.94 33.75 25.69 33.03 33.53 2.44 variable name GraphKV 23.94 21.62 16.72 20.91 25.06 0.53 Ada-KV 47.34 42.03 35.72 41.78 40.91 14.69 
+
+Strict Link Integrity SnapKV 42.84 33.50 22.78 25.78 26.41 0.50 Full LHS and RHS PyramidKV 41.09 27.09 18.62 23.28 22.94 1.09 in defining clause GraphKV 21.12 14.66 8.97 11.69 13.12 0.09 Ada-KV 45.44 38.38 28.78 31.53 32.41 6.94 
+
+16K RULER-VT Shuffled, B = 512 , relaxed budget reference 
+
+Strict Link Integrity SnapKV 78.22 75.34 71.59 73.28 73.31 51.19 Full LHS and RHS PyramidKV 76.75 72.12 66.69 68.31 68.31 42.91 in defining clause GraphKV 54.00 51.47 46.69 48.22 50.66 25.81 Ada-KV 76.41 73.12 69.62 71.00 70.81 50.56 
+
+Table 4: Probed-layer per-hop and joint all-5-hop KV cache retention in percent on 100 held-out 16K RULER-VT Shuffled prompts for Qwen2.5-7B-Instruct at per-head KV budgets B = 256 and B = 512 . LHS and RHS denote the left-hand and right-hand sides of each defining clause. 
+
+Baseline Swaps Loose Single-Subword Any-Mention Exact Var Defining-Clause Exact Strict Link Integrity Base BridgeChain Base BridgeChain Base BridgeChain Base BridgeChain 
+
+16K RULER-VT Shuffled, per-head KV budget B = 256 
+
+SnapKV 36 .5 46 .97 83 .72 ∗ 17 .22 33 .09 ∗ 8.03 4.38 † 0.50 2.53 ∗
+
+PyramidKV 27 .9 37 .81 74 .88 ∗ 13 .00 27 .38 ∗ 2.44 2.41 1.09 1.22 
+
+GraphKV 37 .7 58 .88 87 .69 ∗ 4.06 31 .84 ∗ 0.53 2.56 ∗ 0.09 1.16 ∗
+
+Ada-KV 28 .1 49 .16 75 .41 ∗ 26 .56 35 .19 ∗ 14 .69 11 .19 † 6.94 9.78 ∗
+
+16K RULER-VT Shuffled, per-head KV budget B = 512 
+
+SnapKV 24 .0 80 .78 94 .00 ∗ 70 .78 79 .75 ∗ 56 .16 59 .16 ∗ 51 .19 58 .25 ∗
+
+PyramidKV 24 .1 78 .84 91 .84 ∗ 65 .84 76 .97 ∗ 50 .91 53 .72 ∗ 42 .91 52 .53 ∗
+
+GraphKV 28 .5 78 .50 94 .38 ∗ 49 .22 66 .53 ∗ 31 .00 35 .53 ∗ 25 .81 34 .16 ∗
+
+Ada-KV 21 .3 79 .00 90 .38 ∗ 68 .03 77 .25 ∗ 55 .34 57 .22 ∗ 50 .56 56 .28 ∗
+
+Table 5: Prefill-only paired Base versus BridgeChain probed-layer all-5-hop joint retention in percent across all four criteria from Table 4 on Qwen2.5-7B-Instruct over 100 held-out 16K RULER-VT Shuffled prompts. Bold ∗ and †
+
+mark paired bootstrap 95% CIs above and below zero. 
+
+max(1 , round( |C| · ftop )) layer-heads as primary retrieval heads in descending order of the total mass of s(l)1 (h, j ) over [alo , a hi ).
+
+Budget conservation and replacement mono-tonicity. Stage 4 narrows the evictable donor set to Dl,h = Rl,h \ (F ∪ Π) and truncates the actual replacement count to kl,h = min( kmax (l, h ), |Π \Rl,h |, |D l,h |). The replaced donor set El,h ⊆ D l,h 
+
+of kl,h slots satisfies El,h ∩ (F ∪ Π) = ∅, and the newly introduced token set Al,h ⊆ Π \ R l,h 
+
+of kl,h tokens is disjoint from Rl,h . The post-replacement retained set R′ 
+
+> l,h
+
+= ( Rl,h \E l,h )∪A l,h 
+
+therefore conserves the budget |R ′
+
+> l,h
+
+| = Bl,h and fully preserves the fixed set F ⊆ R ′
+
+> l,h
+
+. Even if 
+
+|D l,h | < k max (l, h ) under an extremely tight bud-get, the replacement never crosses into protected slots, which guarantees the per-token retention monotonicity Rl,h ∩ Π ⊆ R ′ 
+
+> l,h
+
+∩ Π and the ex-act net gain |R ′ 
+
+> l,h
+
+∩ Π| = |R l,h ∩ Π| + kl,h . This mechanically ensures that the one-to-one replace-ment both strictly respects the per-head budget cap and never overwrites the recovered chain tokens that the base compressor already retained. 12 Base Prefill & Evictor  BridgeChain Stages 1–4  Recovered 1-for-1 Slots  Transient Buffer  Early Exit Bypass                                
+
+> Prompt
+> Length N
+> L-Layer Prefill
+> LpProbed Layers
+> Base Scorer
+> Window W,s1
+> Base Eviction
+> Set R, Donor d(l)
+> Base Scores s1
+> Layer Probe &
+> LSE Capture
+> Causal LSE, l∈P
+> 1
+> Tail SNR Gate
+> Slice Wq, Top-4
+> Ramp α∈[0, 1]
+> 23Fused Triton
+> Fwd Trim Bwd Trim
+> Two-Branch Walk
+> Soft-Routed
+> GPU Swap
+> Quota kmax (l,h )
+> 4
+> l∈P
+> s1,spec α>0 Π, α
+> R,d(l)
+> Early Exit, α=0
+> Compressed KV Cache
+> Fixed Budget Bl,h
+> Sink
+> S
+> Base
+> Kept
+> Swap
+> Π
+> 1:1
+> Win.
+> W
+> Replaces lowest-d,
+> protects S, W, kept Π
+> Native
+> Swapped
+> Decode
+> Transient Probe Buffer ,Q[Lp, H kv , G, N, D ], K[Lp, H kv , N, D ], Causal LSE [ Lp, H kv , G, N ], freed before decode
+> Q, K , LSE Tiles
+
+Figure 4: System placement and four-stage single-prefill dataflow of BridgeChain alongside existing query-aware KV-cache eviction. 
+
+Model Parameters Layers Hidden Query KV Head QKV BF16 KV Size Heads Heads Dimension Bias per Token, KiB 
+
+Qwen2.5-7B-Instruct 7.6B 28 3,584 28 4 128 Yes 56 
+
+Meta-Llama-3.1-8B-Instruct 8.0B 32 4,096 32 8 128 No 128 
+
+Qwen2.5-14B-Instruct 14 .7B 48 5,120 40 8 128 Yes 192 
+
+Table 6: Architectural parameters and per-token BF16 KV-cache footprints in KiB of the three evaluated instruction-tuned language models. 
+
+C BridgeChain Single-Prefill Fused Algorithm 
+
+System placement and four-stage dataflow. 
+
+Figure 4 shows the system placement of BridgeChain alongside existing query-aware KV compressors and the four-stage single-prefill dataflow. During prefill, ordinary layers compute the trailing-window score as usual, and only the probed layers opportunistically buffer the queries, keys, and causal LSE in Stage 1. Stage 2 eval-uates the dominant-peak saliency of the focused trailing window, and if α = 0 , Stage 2 immediately releases the buffers and falls back to the native eviction path. When recovery is triggered, Stage 3 traces bidirectionally inside the fused kernels to assemble the recovered sequence and releases the probed-layer buffers right away. Finally, Stage 4 replaces the low-score donor slots within the exist-ing per-head budget, corresponding one-to-one to the stages of Section 3. 
+
+Full single-prefill algorithm. Algorithm 1 gives the complete execution flow of the four stages within a single prefill. In terms of the prefill inter-face, all base compressors and BridgeChain run on the PyTorch streaming SDPA backend compatible with FlashAttention. The probed-layer set P calls the streaming forward path returning the natural-log row normalization constant LSE , reusing the standard scaling factor 1/√D, rotary position en-coding, and causal mask. Evidence recovery thus completes online without modifying the single-prefill interface or adding an extra model forward pass. 
+
+On-chip block trimming and kernel fusion. 
+
+The four fused Triton kernels compute tiled dot products in on-chip registers, subtract LSE , and exponentiate to recover attention probabilities by Eq. (3). Without writing intermediate attention ma-trices to global memory, the kernels accumulate block second-order mass per split and track the top 
+
+Ktrim = 3 blocks before cross-split global merg-ing into Eq. (4). Since the exclusion-band width 
+
+2rexcl = 128 exceeds the block length Bblk = 48 ,the forward and backward effective blocks do not overlap, and BridgeChain only needs to aggregate the bidirectional total mass and subtract the glob-ally largest 3 blocks to exactly compute the tail background fan-out F (l) 
+
+> tail
+
+.
+
+D Evaluation Setup and Hyperparameter Configuration 
+
+Evaluated models and base-compressor imple-mentation. Table 6 lists the layer count, grouped-query attention head configuration, and per-token BF16 KV-cache footprint of the three instruction-tuned models, spanning two model families with parameter counts from 7.6 to 14.7 billion, key-value heads from 4 to 8, and per-token cache cost from 56 KiB to 192 KiB. To isolate eviction poli-cies under identical streaming SDPA kernels, BF16 13 Algorithm 1 BridgeChain Single-Prefill Multi-Hop Evidence Recovery 
+
+Input Prompt hidden states, probed layer set P, head budgets Bl,h 
+
+Output Compacted KV cache matching base persistent prompt KV budget 1: for each layer l ∈ { 0, . . . , L − 1} during single prefill do 
+
+2: Compute window importance s(l)1 from trailing W queries on GPU 3: if l ∈ P then 
+
+4: Run streaming attention returning LSE, store (Q(l), K (l), LSE (l))
+
+5: Compute focused tail specificity s(l)1,spec over last Wq queries 6: end if 
+
+7: end for 
+
+8: Aggregate Top-kc probed layers into ¯s1,spec , mask Top-Kexcl peaks for ¯bbg 
+
+9: Compute SNR 1 and scaling factor α via Eq. (2) 10: if α = 0 then 
+
+11: Free (Q(l), K (l), LSE (l), s (l)1,spec ) and apply native base eviction 12: return native compressed KV cache ▷ Fast exit 13: end if 
+
+14: Pick up to 3 anchors from ¯s1,spec and 1 fallback from s1,cons 
+
+15: Initialize global visited mask Vglob ← 0
+
+16: for each unvisited anchor astart with Vglob [astart ] = 0 do 
+
+17: Mask astart ± deff into Vanc ← Vglob , score Hop-2 spec trim outside Vanc , pick Kh2 peaks above τ2
+
+18: Skip anchor if no Hop-2 peak exists, otherwise spawn up to bw branches, initializing each Vb ← Vanc and masking its Hop-2 peak p2 ± deff into Vb
+
+19: for active branches b and hops m = 3 , . . . , T max do 
+
+20: Compute fused Triton split totals and Top-3 blocks, merge into joint F (l) 
+
+> tail
+
+via Eq. (4) 21: Score spec trim (j) outside Vb via Eq. (5), greedily extend if peak > τ m and mask new peak ±deff into Vb
+
+22: end for 
+
+23: Select best rollout (C∗, V best ) via Eq. (6), if |C∗| = 2 rank remaining Hop-2 peaks with mild late-position weighting 
+
+0.85 + 0 .30 p2 
+
+> Nctx
+
+and append up to Kh2 − 1 peaks to C∗ without altering Score( C∗), masking them into Vbest 
+
+24: Update Vglob ← Vglob ∨ Vbest 
+
+25: end for 
+
+26: Keep top chain and at most one secondary chain with |C| ≥ 2 and Score( C2) ≥ η2 Score( C1) up to Cmax = 2 , emit chain-ordered sequence Π placing all hop cores before outer rings within each chain 27: Free all probed (Q(l), K (l), LSE (l), s (l)1,spec ) buffers immediately 28: Build native baseline keep sets Rl,h and aligned donor scores d(l) across all layers 29: for all layers l and KV heads h do 
+
+30: Compute soft two-tier and tight-budget quota kmax (l, h ) via Eq. (7) 31: Set Dl,h ← R l,h \ (F ∪ Π) and kl,h ← min( kmax (l, h ), |Π \ R l,h |, |D l,h |), stable-sort Dl,h by (d(l), idx ), replace lowest-kl,h donors with top-kl,h missing from Π
+
+32: end for 
+
+33: Compact per-layer KV caches via final indices and free full prefix KV 34: return compacted KV cache 
+
+Suite Benchmark Task Structure Mean Held-Out n Max Primary Metric Tokens per Model Decode Controlled RULER-VT Shuffled Shuffled 5-hop bidirectional jumps 16 ,218 100 128 Recall, Exact-5 
+
+16K 5-Hop Wiki-5Hop 16K Shuffled natural chain in Wikipedia 16 ,089 100 128 Recall, Exact-5 
+
+Code and QA LONGCODEU DRA Repo code dependency tracing 12 ,780 53 128 Identifier F1 BABILong QA2 8K Two-fact state tracking in books 7,602 100 24 Exact Match MuSiQue 2 to 4 hop Wikipedia QA 16 ,407 160 32 Official QA F1 
+
+General Tasks Qasper Single-document paper QA 5,151 160 128 Official QA F1 NarrativeQA Long-story book and script QA 24 ,747 160 128 Official QA F1 LCC Repository-level code completion 3,192 460 64 Code Edit Similarity GovReport Government report summarization 11 ,838 40 512 ROUGE-L F1 
+
+Table 7: Characteristics, sample sizes per model, generation limits, and evaluation metrics of the 9 shared benchmarks across three suites. Mean Tokens reports mean prompt length under the Qwen2.5 tokenizer. 
+
+precision, and slot budgets rather than compar-ing across disparate repositories, we re-implement SnapKV, PyramidKV, GraphKV, and Ada-KV in a unified PyTorch streaming framework following their published selection rules, with trailing obser-vation window W = 64 , average-pooling kernel width k = 5 , and S = 4 leading sink slots at per-head KV budget B = 256 , and evaluate each BridgeChain variant directly against its matched Base implementation. PyramidKV allocates layer budgets linearly across depth with shallow-to-mean expansion factor β = 1 .5, Ada-KV allocates per-14 Parameter Value Role Parameter Value Role 
+
+Tier 1, Inherited Base-Compressor Protocol Constants, Fixed Across All Baselines 
+
+Window W , Pool k 64 , 5 Inherited SnapKV window and avg pool Protected sinks S 4 Inherited StreamingLLM sink slots 
+
+Tier 2, Seven Scanned Core Hyperparameters, Verified in Fig. 9 and Table 16 
+
+Probed layers Lp 0.25 L Clamped to [8 , 12] , 8 on 7B and 8B, 12 on 14B, Fig. 9 Query tail Wq 18 Focused anchor slice, Fig. 9 SNR ramp [θlo , θ hi ] [4 .5, 11 .0] Relative gate ramp, Fig. 9 Block trim Ktrim 3 Top-3 block trim, Fig. 9 Swap cap Mmax 56 Top-tier slot cap, Fig. 9 Routing floor ffloor 0.50 Lower-tier head weight, Fig. 9 Max hops Tmax 5 Depth cap, Table 16 
+
+Tier 3, Fixed Structural Constants and Constraints, Locked Without Per-Model or Per-Task Retuning 
+
+Depth span [δlo , δ hi ] [0 .12 , 0.88] Interior probed depth range Block length Bblk 48 Non-overlapping block size Fraction cap ρmax 0.30 Free-slot cap, 0.40 only at Mmax = 72 
+
+Top-tier share ftop 0.50 Primary retrieval head fraction Hop-2 floor τ2, ∆τ 0.50 , +0 .05 Progressive edge-score threshold Hop decay γ, βlen 0.85 , 0.50 Path decay and length norm Layer consensus kc 0.25 Lp Rounded ≥ 2 Top-kc
+
+mean, 2 on 7B and 8B, 3
+
+on 14B Anchor margins 64 , 24 Prefix and trailing boundary margins Peak exclusion Kexcl 4 Masked peaks in SNR background pool Floor cmin , Kbg 0.06 , 16 Noise floor and background count NMS dnms , Amax 48 , 4 Spacing, 3 spec and 1 fallback IPR smooth ε 0.25 Denominator smoothing constant Radii rspan , r excl 12 , 64 Bridge span and exclusion band Branch bw , Kh2 2, 4 Beam width and 2-hop states Max chains Cmax , η 2 2, 0.70 Kept chains and secondary floor Ring radii rcore , r ring 2, 5 Core-first inner and outer rings Swap bounds Lmin , F min 0.08 L, 24 Early skip 
+
+max(2 , round(0 .08 L)) 
+
+and min free slots Narrow-head factor Eq. (7) Linear 
+
+ϕl,h = min(1 , U l,h / ¯U )
+
+Donor pool Dl,h R\ (F ∪ Π) Excludes fixed slots and retained Π tokens Evictable clamp |D l,h | Caps kl,h at |D l,h | for strict monotonicity 
+
+Table 8: Three-tier specification of all locked parameters used in BridgeChain across Qwen2.5-7B-Instruct, Meta-Llama-3.1-8B-Instruct, and Qwen2.5-14B-Instruct, separating inherited base-compressor constants, seven scanned core hyperparameters, and fixed structural constants. 
+
+head budgets via layer-wide top-K scoring while guaranteeing at least 8 free slots per head, and GraphKV applies multiplicative decay-signal prop-agation with key cosine threshold τsim = 0 .50 and decay factor 0.50 . SnapKV, PyramidKV, and Ada-KV order donor slots by the static window score, whereas GraphKV assigns a reverse protection rank from the order of iterative deduplication selection. 
+
+Benchmark split and scoring details. Table 7 summarizes the mean token length, per-model sam-ple size, maximum decoding steps, and primary metric of the 9 benchmarks across three suites cov-ering controlled 16K five-hop, real code and multi-hop QA, and general long-context tasks. In the first suite, RULER-VT Shuffled uses a 100-example held-out set generated from seeds 5000 to 5099, whose first 50 prompts from seeds 5000 to 5049 form the shared n = 50 evaluation subset for looka-head, heuristic, budget-scaling, and sensitivity anal-yses, while Wiki-5Hop 16K uses 100 independent prompts from seeds 7000 to 7099 embedding 5 shuffled lowercase natural referential sentences into 16K Wikipedia text. Both benchmarks evaluate entity recall and Exact-5 via case-insensitive word-boundary matching without enforcing entity order or penalizing extra text. In the second suite, LONG-CODEU DRA is shuffled with seed 2026 and fil-tered to samples with 10,000 to 115,000 characters, 4,000 to 24,000 tokens, and at least 2 callee depen-dencies, yielding 53 examples. Among these 53 ex-amples, 25 served for diagnostic inspection during mechanism design and 28 remained strictly unseen until final frozen evaluation. On those 28 unseen examples, BridgeChain still improves all 12 model-compressor pairs by 9.05 percentage points on aver-age, namely 5.76 on Qwen2.5-7B, 8.75 on Llama-3.1-8B, and 12.64 on Qwen2.5-14B. A short re-minder is appended when the tail lacks instructions, and the primary metric, identifier F1, computes re-call by boundary-regex matching the ground-truth 15 function names and precision from explicit def 
+
+declarations, falling back to recall when no declara-tion exists. BABILong QA2 8K uses 100 examples with official exact-match scoring, while MuSiQue is taken from the LongBench subset, splitting a 40-example disjoint development set with seed 42 and evaluating the remaining 160 held-out examples under LongBench QA F1. The third suite covers Qasper, NarrativeQA, LCC, and GovReport from LongBench, likewise drawing a 40-example dis-joint development set with seed 42 and evaluating the remainder, with GovReport keeping the first 40 held-out examples to bound the 512-step decoding cost. Following LongBench conventions, QA F1 scores the first non-empty output line after SQuAD normalization, LCC computes SequenceMatcher 
+
+edit similarity on the first non-blank non-comment code line, and GovReport computes normalized token-level ROUGE-L F1. 
+
+Tiered hyperparameter configuration. Table 8 divides all locked BridgeChain parameters into three tiers. The first tier holds common window and sink-slot constants inherited from the base com-pressors, and the second tier holds strictly the seven core hyperparameters verified by the sensitivity and chain-depth extrapolation experiments of Sec-tion 6.3. The third tier holds structural bounds fixed uniformly across models and tasks without per-model or per-task tuning. 
+
+Artifacts, computational budget, and AI as-sistance. All benchmarks are in English, with LONGCODEU DRA and LCC containing Python code. Qwen2.5 models use Apache 2.0, Meta-Llama-3.1-8B-Instruct uses the Llama 3.1 Com-munity License, RULER, BABILong, and LONG-CODEU use Apache 2.0, LongBench uses MIT, MuSiQue uses CC BY 4.0, and Wiki-5Hop 16K derives from English Wikipedia under CC BY-SA 4.0, all used strictly for academic research consis-tent with intended use. Experiments run inference only on a single A100-SXM4-80GB GPU, totaling 20.3 logged GPU-hours across frozen evaluations, namely 3.82 for Qwen2.5-7B, 4.41 for Llama-3.1-8B, 7.86 for Qwen2.5-14B, and 4.20 for ablations and diagnostics, plus about 5 GPU-hours for pro-filing and sweeps. AI assistants were used only for coding support and English polishing, and the authors authored and verified all ideas, code, exper-iments, and claims. 
+
+E Full-Chain Exact-5 Detailed Results 
+
+Full-chain connectivity recovery analysis. Ta-ble 9 gives the complete full-chain Exact-5 corre-sponding one-to-one to Table 1, testing end-to-end connectivity across the whole five-hop chain under a tight budget. Comparing the two tables shows that although base compressors can retain some shallow-hop tokens, any missing downstream hop breaks the whole chain. For example, on the most degraded setting of Qwen2.5-7B on RULER-VT Shuffled, Exact-5 across the four base compres-sors drops to between 0.0% and 8.0%, whereas integrating BridgeChain to recover missing hops lifts Exact-5 substantially to between 15.0% and 50.0%. Llama-3.1-8B also improves Exact-5 on both five-hop tasks, while Qwen2.5-14B, whose base compressor already retains more complete chains, stays broadly on par, showing that the pri-mary gain of BridgeChain comes from repairing downstream chain breakage under tight budgets. 
+
+F MuSiQue Ground-Truth Retention Analysis 
+
+Four-level external ground-truth retention anal-ysis. To check whether the limited MuSiQue an-swer gain in Table 2 stems from failed cross-hop retrieval, we align each held-out passage to the official per-hop support annotations. Across all model key-value heads, we track four retention criteria outside the S = 4 leading sink slots and the W = 64 trailing observation window, ordered from loose to strict. All-Hop Support measures the share of heads keeping at least one token from the supporting paragraph of every hop. Bridge-Token Hit and Answer-Token Hit measure the share of heads keeping at least one token of an intermedi-ate bridge entity or the final-hop answer, respec-tively. All-Hop Entity Hit requires a single head to retain at least one entity token from every hop jointly, covering all intermediate bridge entities and the final answer. Samples whose entities can-not be matched literally due to rewriting are ex-cluded from the corresponding entity denominator rather than counted as zero, leaving 160 prompts for All-Hop Support, 158 for Bridge-Token Hit, 136 for Answer-Token Hit, and 135 for All-Hop Entity Hit. Table 10 shows that at a per-head bud-get of B = 256 , BridgeChain improves all 48 full-set comparisons across three models and four base compressors, with 42 statistically significant. Even on Qwen2.5-14B, whose answer F1 stays on 16 Model Benchmark Full KV SnapKV PyramidKV GraphKV Ada-KV Base Ours Base Ours Base Ours Base Ours Qwen2.5-7B RULER-VT Shuffled 84 .0 6.0 45 .0∗ 0.0 15 .0∗ 8.0 50 .0∗ 2.0 42 .0∗
+
+Wiki-5Hop 16K 27 .0 4.0 6.0 1.0 2.0 7.0 15 .0 5.0 6.0
+
+Llama-3.1-8B RULER-VT Shuffled 75 .0 23 .0 48 .0∗ 24 .0 44 .0∗ 33 .0 54 .0∗ 16 .0 49 .0∗
+
+Wiki-5Hop 16K 71 .0 26 .0 42 .0∗ 26 .0 37 .0 31 .0 46 .0∗ 38 .0 45 .0
+
+Qwen2.5-14B RULER-VT Shuffled 84 .0 32 .0 38 .0 11 .0 19 .0 35 .0 33 .0 35 .0 39 .0
+
+Wiki-5Hop 16K 52 .0 25 .0 24 .0 7.0 6.0 36 .0 38 .0 26 .0 36 .0
+
+Table 9: Complete 24-cell full-chain Exact-5 accuracy in percent at per-head KV budget B = 256 corresponding to Table 1, comparing Base against BridgeChain, denoted Ours. Bold ∗ marks Holm-adjusted exact two-sided McNemar p < 0.05 across the four base compressors per model-task pair. 
+
+Model Ground-Truth Metric SnapKV PyramidKV GraphKV Ada-KV Base BridgeChain Base BridgeChain Base BridgeChain Base BridgeChain Qwen2.5-7B All-Hop Support 56 .07 64 .49 ∗ 52 .16 62 .04 ∗ 80 .01 83 .45 ∗ 52 .73 60 .74 ∗
+
+112 KV heads Bridge-Token Hit 27 .72 32 .38 ∗ 24 .80 29 .23 ∗ 31 .88 36 .35 ∗ 27 .86 31 .89 ∗
+
+Answer-Token Hit 11 .46 14 .14 ∗ 9.33 12 .20 ∗ 18 .05 20 .30 12 .01 14 .25 ∗
+
+All-Hop Entity Hit 4.41 5.13 2.67 3.45 6.32 7.14 5.48 6.14 
+
+Llama-3.1-8B All-Hop Support 62 .09 69 .36 ∗ 59 .24 67 .46 ∗ 89 .12 90 .34 ∗ 52 .96 59 .56 ∗
+
+256 KV heads Bridge-Token Hit 30 .00 36 .00 ∗ 28 .64 33 .78 ∗ 34 .81 40 .52 ∗ 29 .31 33 .21 ∗
+
+Answer-Token Hit 13 .56 16 .83 ∗ 12 .48 15 .66 ∗ 20 .39 22 .63 14 .43 17 .18 ∗
+
+All-Hop Entity Hit 5.85 7.34 ∗ 5.04 6.43 ∗ 8.54 10 .26 ∗ 8.08 9.26 ∗
+
+Qwen2.5-14B All-Hop Support 56 .07 65 .15 ∗ 53 .82 63 .44 ∗ 82 .86 86 .42 ∗ 52 .45 60 .35 ∗
+
+384 KV heads Bridge-Token Hit 25 .42 30 .01 ∗ 23 .03 27 .11 ∗ 31 .22 35 .48 ∗ 25 .85 29 .50 ∗
+
+Answer-Token Hit 11 .09 15 .93 ∗ 9.52 14 .17 ∗ 17 .47 21 .38 ∗ 11 .89 16 .15 ∗
+
+All-Hop Entity Hit 3.68 6.11 ∗ 2.52 4.81 ∗ 6.50 8.74 ∗ 5.13 7.25 ∗
+
+Table 10: External ground-truth KV cache retention in percent on held-out MuSiQue prompts at per-head KV budget B = 256 across all KV heads. Bold ∗ marks paired bootstrap 95% CIs above zero. 
+
+BridgeChain Overall Support-Up Group No-Up Group Group Diff vs. Base ∆F1 n F1 Up Same Down ∆F1 n F1 Up Same Down ∆F1 Diff 95% CI 
+
+Qwen2.5-7B-Instruct 
+
+SnapKV +2 .91 82 6 71 5 +3 .31 78 6 68 4 +2 .50 +0 .82 [−4.63 , +5 .88] 
+
+PyramidKV +2 .27 75 6 64 5 +2 .92 85 4 78 3 +1 .70 +1 .21 [−3.17 , +6 .11] 
+
+GraphKV +2 .28 73 3 69 1 +1 .89 87 4 81 2 +2 .60 −0.71 [−4.90 , +3 .05] 
+
+Ada-KV +0 .83 79 8 66 5 +1 .70 81 4 71 6 −0.03 +1 .73 [−2.25 , +5 .78] 
+
+Meta-Llama-3.1-8B-Instruct 
+
+SnapKV +1 .25 81 4 75 2 −0.07 79 5 73 1 +2 .60 −2.66 [−6.55 , +0 .31] 
+
+PyramidKV +0 .93 84 4 75 5 +0 .76 76 3 71 2 +1 .12 −0.36 [−4.11 , +3 .33] 
+
+GraphKV +0 .72 59 3 55 1 +2 .36 101 2 96 3 −0.25 +2.61 ∗ [+0 .16 , +5 .64] 
+
+Ada-KV +0 .13 84 2 79 3 +0 .44 76 1 74 1 −0.23 +0 .67 [−1.36 , +2 .95] 
+
+Qwen2.5-14B-Instruct 
+
+SnapKV −0.82 68 4 58 6 −0.47 92 1 90 1 −1.08 +0 .61 [−2.85 , +4 .44] 
+
+PyramidKV −1.33 71 4 59 8 −2.31 89 1 87 1 −0.55 −1.76 [−5.53 , +1 .82] 
+
+GraphKV +0 .49 59 6 51 2 +1 .95 101 3 97 1 −0.37 +2 .32 [−0.96 , +6 .31] 
+
+Ada-KV +0 .90 71 6 64 1 +2 .05 89 0 87 2 −0.02 +2 .07 [−0.54 , +5 .49] 
+
+Table 11: Per-prompt BridgeChain minus Base decomposition pairing All-Hop Support gain against QA F1 change in percentage points at per-head KV budget B = 256 across 160 MuSiQue prompts, matched to Table 2. F1 Up, Same, and Down count prompts with increased, unchanged, and decreased QA F1, and Group Diff reports Support-Up minus No-Up mean ∆F1 using unrounded per-prompt scores. 
+
+par with the base compressor, all four retention metrics rise significantly. For example, last-hop Answer-Token Hit gains 3.91 to 4.84 percentage points, and single-head All-Hop Entity Hit starts between 2.52% and 6.50% under the base compres-sors and reaches between 4.81% and 8.74% with BridgeChain. On the deeper 3-to-4-hop subset of 41 prompts on Qwen2.5-7B, Bridge-Token Hit still rises by 5.57 to 6.79 percentage points at B = 256 ,whereas final Answer-Token Hit dips by 1.39 to 17 Model Benchmark Full KV SnapKV PyramidKV GraphKV Ada-KV Base Ours Base Ours Base Ours Base Ours Qwen2.5-7B Qasper 39 .00 27 .27 28 .52 25 .46 25 .62 26 .52 27 .50 28 .38 28 .52                                                                                                                                 
+
+> NarrativeQA 14 .81 11 .64 11 .87 11 .98 12 .08 12 .35 13 .17 12 .39 12 .07
+> LCC 24 .53 22 .57 22 .59 21 .52 22 .46 ∗23 .11 23 .12 22 .55 23 .23 ∗
+> GovReport 20 .56 14 .44 14 .67 14 .60 14 .29 15 .55 15 .24 14 .62 14 .74
+> 4-Task Avg. 24 .72 18 .98 19 .41 18 .39 18 .61 19 .38 19 .76 19 .48 19 .64
+> Llama-3.1-8B Qasper 34 .14 22 .08 23 .13 21 .14 20 .95 23 .42 24 .49 21 .53 22 .61
+> NarrativeQA 27 .93 24 .22 23 .75 25 .29 24 .18 21 .15 22 .74 23 .04 23 .60
+> LCC 47 .94 44 .50 44 .29 44 .23 44 .45 44 .09 44 .10 45 .57 45 .63
+> GovReport 21 .68 14 .88 14 .97 14 .73 14 .82 15 .58 15 .49 15 .07 15 .19
+> 4-Task Avg. 32 .92 26 .42 26 .54 26 .35 26 .10 26 .06 26 .70 26 .30 26 .76
+> Qwen2.5-14B Qasper 30 .13 17 .16 16 .81 16 .70 15 .76 18 .72 18 .45 18 .66 17 .94
+> NarrativeQA 15 .26 8.94 9.79 ∗9.50 9.66 10 .18 10 .02 9.37 9.31
+> LCC 45 .46 43 .59 42 .84 42 .01 42 .69 43 .09 42 .87 44 .13 43 .91
+> GovReport 19 .84 13 .88 14 .01 13 .55 13 .62 14 .72 14 .53 14 .38 14 .93 ∗
+> 4-Task Avg. 27 .67 20 .89 20 .86 20 .44 20 .43 21 .68 21 .47 21 .64 21 .52
+
+Table 12: General long-context scores in percent at per-head KV budget B = 256 across four LongBench benchmarks totaling 820 held-out prompts per model, comparing Base against BridgeChain, denoted Ours. Bold ∗
+
+marks paired bootstrap 95% CIs above zero. 
+
+2.02 percentage points as tight swap quotas prior-itize intermediate bridge entities. After relaxing the per-head budget to B = 512 , the four full-set retention metrics of the three models, including the All-Hop Entity Hit of Qwen2.5-7B, all rise further significantly, showing that cross-hop tracing recov-ers substantial support evidence on long prose. 
+
+Per-prompt reconciliation of retention gain and answer accuracy. To check at the per-question level whether extra retained evidence converts into answer gains, Table 11 splits the 160 samples paired with Table 2 into a Support-Up Group and a No-Up Group by whether All-Hop Support rises. Within each group, Table 11 counts questions with rising, unchanged, or dropping answer F1 in the F1 Up, Same, and Down columns, alongside the mean F1 change and the between-group difference Group Diff. Even within the Support-Up Group where cache support coverage rises, 83.1% to 94.5% of questions across three models and four compres-sors keep their answer F1 unchanged. For example, 71 of the 82 questions with rising retention un-der Qwen2.5-7B SnapKV score the same. In 11 of the 12 configurations the between-group mean-difference 95% confidence interval contains zero, and only Llama-3.1-8B GraphKV shows a signifi-cant positive difference of +2 .61 percentage points. Combined with the Table 10 result that Qwen2.5-14B improves all entity retention metrics without answer F1 growth, this two-step analysis shows that missing support tokens are not the sole bot-tleneck of long-prose question answering. Single-head all-hop entity coverage remains low at 3.45% to 10.26%, and scattered local fragments recovered under a tight budget cannot sustain multi-paragraph semantic synthesis. 
+
+G General Long-Context Performance Details 
+
+General-task performance preservation analy-sis. Table 12 lists the per-task scores and equal-weighted four-task means of the three models on the four general benchmarks Qasper, NarrativeQA, LCC, and GovReport with 820 held-out prompts per model. Across the 12 model-compressor pairs in Table 12, the four-task mean of BridgeChain stays closely aligned with each base compressor, differing by −0.25 to +0 .64 percentage points per pair. Averaged across compressors per model, the difference stays within −0.09 to +0 .30 percentage points, or −0.14 to +0 .39 percentage points when weighted by per-task sample counts across the 820 prompts. Zero statistically significant degradation appears in any of the 48 per-task comparisons or across all 108 comparisons spanning nine bench-marks either before or after Benjamini-Hochberg false-discovery-rate correction at 0.05, while 31 of 37 positive gains remain significant after correction. This stability comes from the relative-background gate exiting early on long-report summarization with flat attention, while gate ramp scaling and two-tier soft routing keep average per-head replacement on each task within 2.22 to 24.45 slots, preventing irrelevant replacements from disturbing the original context representation. 18 H End-to-End System Performance Details 
+
+Single-request long-sequence overhead analy-sis. Figure 5(a) and Table 13 evaluate the single-request running overhead of Qwen2.5-7B-Instruct from 4K up to 128K, where lengths above 32K run synthetic token sequences under the default model weights to measure kernel and memory scal-ing only. Because the on-chip fused Triton ker-nels eliminate intermediate-matrix global-memory reads and writes, online tracing in BridgeChain runs up to 10 .25 × faster at 128K than the unfused chunked PyTorch implementation. At per-head KV budget B = 512 with tracing fully active at α = 1 , the added time-to-first-token overhead relative to SnapKV drops from 7.20% at 4K to 3.30% and 44.5 ms with 1.01 GiB transient VRAM at the 16K evaluation length, and amortizes to 0.96% and 257.8 ms at 128K. The measured 128K peak VRAM delta of 8.11 GiB closely matches the 8.10 GiB theoretical Stage-1 buffer size from Section 3.1. An additional single-request profile on Qwen2.5-14B-Instruct with Lp = 12 and B = 512 
+
+shows the same scaling, with added TTFT amortiz-ing from 80.5 ms or 2.81% at 16K through 157.2 ms or 2.21% at 32K to 278.4 ms or 1.41% at 64K, transient peak VRAM increasing by 2.26, 4.53, and 9.09 GiB, and zero extra persistent prompt KV. Be-cause probed-layer buffers are released right before compaction, both the compacted prompt KV bud-get and per-token decoding latency stay consistent with SnapKV. 
+
+Multi-concurrency batched serving overhead analysis. Figure 5(b) and Figure 5(c) evalu-ate multi-concurrency serving performance across batch sizes from 2 to 64 at 16K context and per-head KV budget B = 256 . When decoding 1,024 steps after per-request prefill in our static-batching prototype, Full KV exhausts the 80 GiB GPU mem-ory at 32-way concurrency by keeping the full cache resident. In contrast, BridgeChain releases its probed-layer buffers at the end of each prefill, so the GPU holds at most the transient buffer of a single request at any moment. Across batch sizes 2 to 64, peak memory increases by approximately 0.95 GiB over SnapKV, while end-to-end output throughput including sequential prefill stays consis-tent with SnapKV throughout and reaches 1.21 ×
+
+Full KV at 16-way concurrency, with pure decod-ing throughput reaching 1.39 × Full KV. 
+
+I Alternative Comparison Details 
+
+LAQ accuracy-latency trade-off analysis. Fig-ure 6 and Table 14 detail the accuracy and added-latency comparison of Section 5.4 against Looka-head Q-Cache (LAQ) (Wang et al., 2025) at per-head KV budget B = 256 , reproducing the default enhanced configuration LAQ++ from the original paper that concatenates the trailing observation win-dow. LAQ first greedily generates 8 lookahead to-kens using a temporary compressed cache, then concatenates the trailing window and rescores pre-fix slots. Under the original default setting, LAQ Official keeps no leading sink slots and retains only 8 trailing window tokens in the final cache, free-ing 60 more historical slots than our S = 4 and 
+
+W = 64 protocol. In contrast, LAQ Unified aligns the head and tail guaranteed slots to S = 4 and 
+
+W = 64 . Serially executing 8 decoding forward passes adds a median of 227.5 to 349.4 ms for the two LAQ variants, which is 5.37 × to 11 .74 × the 25.3 to 45.9 ms added cost of BridgeChain. Across the three multi-hop benchmarks, BridgeChain aver-ages 5.94 percentage points above same-protocol LAQ Unified, lifting Exact-5 on RULER-VT Shuf-fled from 4.00% to 38.00%. Against LAQ Of-ficial with 60 extra historical slots, BridgeChain scores 1.20 percentage points higher on RULER-VT Shuffled and 2.08 and 3.46 percentage points lower in point estimate on LONGCODEU DRA and MuSiQue. Direct paired bootstrap 95% confi-dence intervals contain zero on all three multi-hop tasks. LAQ Official achieves a statistically signif-icant advantage only on single-document Qasper, improving F1 by 8.61 percentage points by surfac-ing answer clues through its first 8 generated tokens at an added latency of 291.9 ms. Thus, on multi-hop reasoning, BridgeChain lies on the measured low-latency high-accuracy Pareto frontier without extra decoding forward passes. 
+
+Zero-extra-decode heuristic alternative compar-ison. Table 15 presents the same-protocol com-parison of the zero-extra-decode heuristic alterna-tives from Section 6.2 on four representative bench-marks. Here RULER-VT Shuffled uses the first 50 prompts of the held-out set from seeds 5000 to 5049 with same-batch decoding, and all vari-ants keep S = 4 leading sink slots, a W = 64 
+
+trailing window, and strict donor exclusion. Two-round one-way SnapKV uses the hop-1 anchor local span as the second-round query window to rescore earlier context in one direction. Iterative 19 4K 8K 16K 32K 64K 128K 
+
+> Context Length
+> 110 100 1000
+> Latency (ms, Log)
+> 4.3x 5.3x 8.5x 9.5x 10.0x 10.2x
+
+(a) BridgeChain Kernel Speedup      
+
+> Chunked PyTorch Fused Triton
+> 24816 32 64
+> Batch Size at 16K
+> 20 40 60 80
+> Peak VRAM (GiB)
+> OOM
+> 79.3 GiB Limit
+
+(b) 16K Batched VRAM      
+
+> Full KV SnapKV BridgeChain
+> 24816 32 64
+> Batch Size at 16K
+> 0150 300 450 600
+> Throughput (tok/s)
+> 263 OOM@32
+> (c) 16K End-to-End Throughput
+> Full KV SnapKV BridgeChain
+
+Figure 5: End-to-end systems performance on Qwen2.5-7B-Instruct on an A100-80GB GPU. (a) BridgeChain fused Triton versus chunked PyTorch kernel speedup from 4K to 128K. (b) Batched 16K peak VRAM at per-head KV budget B = 256 across batch sizes 2 to 64. (c) 1,024-step batched end-to-end output throughput across batch sizes 2 to 64. 
+
+Full KV SnapKV BridgeChain Length TTFT TPOT VRAM TTFT TPOT VRAM TTFT TPOT VRAM 
+
+4K 284 .9 30 .28 14 .93 301 .4 30 .55 14 .93 323 .1 31 .12 15 .17 
+
+8K 590 .3 30 .78 15 .69 617 .7 30 .78 15 .69 643 .7 30 .68 16 .19 
+
+16K 1,306 .4 30 .94 17 .22 1,346 .2 31 .88 17 .22 1,390 .7 31 .35 18 .23 
+
+32K 3,162 .1 30 .47 20 .27 3,238 .1 30 .81 20 .28 3,308 .9 30 .85 22 .30 
+
+64K 8,575 .4 30 .35 26 .38 8,705 .5 30 .83 26 .41 8,861 .8 31 .27 30 .46 
+
+128K 26 ,698 .9 30 .59 38 .60 26 ,955 .2 30 .76 38 .65 27 ,213 .1 30 .66 46 .76 
+
+Table 13: Single-request time to first token (TTFT) and time per output token (TPOT) in ms, and peak prefill VRAM in GiB on Qwen2.5-7B-Instruct from 4K to 128K at per-head KV budget B = 512 with tracing fully active at α = 1 
+
+on an A100-80GB GPU. 0 150 300 50 60 70 80          
+
+> Task Score (%)
+> (a) RULER-VT Shuffled
+> 56.8
+> 77.2 (+46ms) 76.0 61.2
+> 0150 300 15 20 25 30 35
+> (b) LONGCODEU DRA
+> 17.3
+> 27.6 (+28ms) 29.7 25.0
+> 0150 300 20 24 28 32
+> (c) MuSiQue
+> 22.4
+> 25.3 (+42ms)
+> 28.7 26.1
+> 0150 300 25 30 35 40
+> (d) Qasper
+> 27.3 28.5 (+25ms)
+> 37.1 35.0
+> Additional Cache-Preparation Latency vs SnapKV (ms, Warm Median)
+> SnapKV BridgeChain, 0 Extra Steps LAQ Unified, 8 Steps LAQ Official, 8 Steps Pareto Frontier
+
+Figure 6: Accuracy versus additional cache-preparation latency against LAQ on Qwen2.5-7B-Instruct at per-head KV budget B = 256 on an A100-80GB GPU. Dashed curves mark non-dominated Pareto frontiers from Table 14. 
+
+Benchmark Task Score, % Additional Latency, ms Ratio vs. BridgeChain SnapKV LAQ LAQ BridgeChain LAQ LAQ BridgeChain LAQ LAQ Unified Official Unified Official Unified Official 
+
+RULER-VT Shuffled 56 .80 61 .20 76 .00 77 .20 +349 .4 +323 .5 +45 .9 7.61 × 7.05 ×
+
+LONGCODEU DRA 17 .27 25 .02 29 .69 27 .61 +324 .5 +309 .6 +28 .4 11 .43 × 10 .91 ×
+
+MuSiQue 22 .36 26 .05 28 .74 25 .28 +256 .1 +227 .5 +42 .4 6.04 × 5.37 ×
+
+Qasper 27 .27 34 .98 37 .13 28 .52 +297 .0 +291 .9 +25 .3 11 .74 × 11 .54 ×
+
+Table 14: Accuracy and additional cache-preparation latency against Lookahead Q-Cache (LAQ) on Qwen2.5-7B-Instruct at budget B = 256 on an A100-80GB GPU across the first n = 50 RULER-VT Shuffled prompts from seeds 5000 to 5049, LONGCODEU DRA n = 53 , MuSiQue n = 160 , and Qasper n = 160 , with warm median latency measured over n = 25 prompts per task. Bold marks the best score or lowest extra latency per row. 
+
+CPU BM25 (Robertson and Zaragoza, 2009) per-forms 5-hop retrieval by lexical overlap under two variants. CPU BM25 Matched aligns to the actual per-head replacement slots, whereas CPU BM25 Cap-56 applies a uniform 56-slot and 30% free-slot cap across all heads without soft routing or SNR 20 Method, Per-Head Budget B = 256 RULER-VT Shuffled LONGCODEU DRA MuSiQue Qasper                                
+
+> SnapKV 56 .817 .27 22 .36 27 .31
+> Two-Round SnapKV 18 .019 .00 24 .33 26 .16
+> CPU BM25 Matched 92 .417 .89 24 .67 25 .66
+> CPU BM25 Cap-56 92 .015 .85 25 .33 25 .68
+> BridgeChain 77 .227 .61 25 .28 28 .57
+> Table 15: Same-protocol heuristic alternatives in percent on Qwen2.5-7B-Instruct at per-head KV budget B= 256
+> across the first n= 50 RULER-VT Shuffled prompts from seeds 5000 to 5049, LONGCODEU DRA n= 53 ,MuSiQue n= 160 , and Qasper n= 160 . All variants share one prefill and equal-budget batched decoding per prompt with strict donor exclusion, introducing sub-0.1 percentage-point BF16 batching drift relative to Table 14 on Qasper.
+
+gating. Because the causal mask prevents an anchor from attending forward to later hops and the second round applies plain attention pooling without speci-ficity filtering, two-round one-way SnapKV fills its matched replacement quota with diffuse backward template tokens, evicting useful base slots and drop-ping recall on RULER-VT Shuffled from 56.8% under SnapKV to 18.0%, while also underperform-ing BridgeChain on the other three tasks. Iterative CPU BM25 achieves higher recall on RULER-VT Shuffled, where variable names repeat verbatim, and approaches BridgeChain on MuSiQue. On the code-dependency benchmark LONGCODEU DRA, 82.6% of traced edges share code tokens, yet common identifiers recur across many unre-lated functions. Pure lexical CPU BM25 therefore scores only 15.85% to 17.89%, trailing the 27.61% of BridgeChain by 9.72 to 11.76 percentage points. The two alternatives thus exhibit complementary failure modes on these benchmarks, whereas bidi-rectional tracing with causal LSE in self-attention space handles both shuffled positions and struc-turally ambiguous code dependencies. 
+
+J Component Ablation and Generalization Sensitivity Analysis 
+
+Sixteen-variant component ablation and cross-task patterns. Figure 7 presents the 16-variant ablation of Section 6.1 on Qwen2.5-7B SnapKV at per-head KV budget B = 256 across three repre-sentative benchmarks using equal-budget batched decoding. Because multi-variant batched decod-ing slightly perturbs BF16 matrix reduction order, scores exhibit a batching difference within 0.6 per-centage points on recall and F1 and up to 2.0 per-centage points on Exact-5 relative to the single-pair evaluations of Tables 1, 2, and 9, and all variants are compared in pairs under the same batching schedule. Across the three tasks, RULER-VT Shuf-fled is the most sensitive to the bidirectional trac-ing chain. Removing forward column scanning, multi-hop propagation, or backward row scanning drops recall by 40.0, 33.4, and 17.0 percentage points respectively, while replacing with the hop-1 neighborhood or random tokens reaches at most 24.6%. A separate exact-LSE normalization check on the same 100 prompts confirms that replacing exact causal LSE at 82.6% recall with Monte-Carlo sampled LSE or a logistic sigmoid drops recall to 58.8% and 42.8%. On LONGCODEU DRA, where callee definitions typically precede call sites, removing multi-hop propagation, span exclusion, focused-tail anchors, backward row scanning, or IPR specificity drops identifier F1 by 4.42 to 9.96 percentage points. In contrast, disabling forward column scanning or the SNR tail gate raises F1 by 3.84 and 4.95 percentage points by concentrating quota on upstream definition links. On MuSiQue, which is limited by long-text semantic synthesis, all variants stay within 3.33 percentage points. Remov-ing strict donor exclusion, deferred visited-mask updates, focused-tail anchors, or core-first ring or-dering also consistently degrades recall on shuffled five-hop chains, confirming their complementary roles under tight budgets. 
+
+Multi-budget and core-hyperparameter ro-bustness. Figure 8 evaluates the capacity boundary across per-head KV budgets B ∈{128 , 256 , 512 , 1024 } on Qwen2.5-7B-Instruct un-der equal-budget batched decoding. Across bud-gets, recovery gains peak in the tight-to-moderate regime and converge smoothly as capacity ap-proaches Full KV. At B = 128 , BridgeChain raises SnapKV, GraphKV, and Ada-KV by 46.0 to 53.2 percentage points on RULER-VT Shuf-fled. On LONGCODEU DRA and narrow-deep PyramidKV, the largest gains appear at B = 256 ,reaching 9.50 to 12.41 percentage points on DRA because B = 128 restricts available replacement slots, and all 16 DRA budget-compressor pairs 21 0 25 50 75 100 
+
+5-Hop Recall (%) 
+
+BridgeChain w/o Multi-Hop w/o Forward Walk w/o Backward Walk w/o IPR Specificity w/o Span Exclusion w/o Block Trim w/o Non-Blocking w/o Core-First Ring w/o Strict Donor w/o Tail Gate w/o Tail Anchors w/o Soft Routing Hop-1 Neighborhood Random Swap Ctrl SnapKV Baseline 
+
+(a) RULER-VT Shuffled, n=100   
+
+> 83.2
+> 49.8 43.2 66.2 73.4 77.8 83.8 75.6 78.6 74.0 83.2 79.6 84.6 24.6 18.6 54.4
+
+0 10 20 30 40 
+
+Identifier F1 (%) 
+
+(b) LONGCODEU DRA, n=53  
+
+> 27.2
+> 17.3 31.1 21.4 22.8 18.6 25.4 30.2 27.2 26.6 32.2 20.5 27.3 21.6 13.5 17.4
+
+20 22 24 26 28 
+
+Official QA F1 (%) 
+
+(c) MuSiQue, n=160  
+
+> 25.30
+> 21.97 23.70 23.97 24.32 22.55 24.39 24.02 25.79 24.59 25.70 23.96 25.15 24.02 23.21 22.41
+
+Figure 7: 16-variant SnapKV ablation on Qwen2.5-7B-Instruct at per-head KV budget B = 256 across RULER-VT Shuffled, LONGCODEU DRA, and MuSiQue under a shared prefill and equal-budget batched decoding. 128 256 512 1024 
+
+KV Budget per Head 
+
+050 100 
+
+> 5-Hop Recall (%)  Full KV 92.0%
+
+(a) RULER-VT Shuffled, n=50 
+
+128 256 512 1024 
+
+KV Budget per Head 
+
+020 40 60 
+
+> Identifier F1 (%)  Full KV 64.8%
+
+(b) LONGCODEU DRA, n=53 
+
+128 256 512 1024 
+
+KV Budget per Head 
+
+15 20 25 30 
+
+> Official F1 (%)  Full KV 29.5%
+
+(c) MuSiQue, n=160       
+
+> SnapKV PyramidKV GraphKV Ada-KV BridgeChain Base Full KV
+
+Figure 8: Multi-budget generalization across per-head KV budgets B ∈ { 128 , 256 , 512 , 1024 } and all four base compressors on Qwen2.5-7B-Instruct. (a) First n = 50 RULER-VT Shuffled prompts from seeds 5000 to 5049. (b) LONGCODEU DRA with n = 53 . (c) MuSiQue with n = 160 .55 65 75 85                       
+
+> Shuffled Recall (%)  Block Trim Ktrim
+> 78.0
+> Query Tail Wq
+> 78.0
+> SNR Ramp
+> 78.0
+> Swap Cap Mmax
+> 78.0
+> Floor ffloor
+> 78.0
+> Layers Lp
+> 78.0
+> 01235
+> 21 24 27 30
+> LongBench F1 (%)
+> 25.3 28.5
+> 12 18 24 36 48
+> 25.3 28.5
+> 3–8 4.5–11 6–14
+> 25.3 28.5
+> 32 44 56 72
+> 25.3 28.5
+> 00.25 0.5 1
+> 25.3 28.5
+> 4812
+> 25.3 28.5
+> RULER-VT Shuffled Recall MuSiQue F1 Qasper F1 Native SnapKV Baseline Locked Default
+
+Figure 9: Post-hoc sensitivity scan across six core hyperparameters on the frozen configuration of Qwen2.5-7B-Instruct at per-head KV budget B = 256 . Top row reports recall on the first n = 50 RULER-VT Shuffled prompts from seeds 5000 to 5049 in a 20-variant shared batch, introducing 0.4 to 0.8 percentage-point BF16 batching drift relative to Tables 14 and 15, bottom row reports MuSiQue and Qasper QA F1 with n = 160 , stars mark Table 8 defaults, and dashed lines mark native SnapKV. 
+
+remain positive. On MuSiQue, gains turn consis-tently slightly positive at B = 256 and flatten at larger budgets. Figure 9 further presents 20-variant batched post-hoc sensitivity scans across six core hyperparameters on the frozen configuration, rais-ing ρmax to 0.40 at Mmax = 72 so the cap re-mains active at B = 256 , where running all 20 variants in one batch on the first 50 RULER-VT prompts from seeds 5000 to 5049 introduces 0.4 to 0.8 percentage-point BF16 batching drift relative to Tables 14 and 15. Gate ramp [θlo , θ hi ], block trim 
+
+Ktrim , replacement cap Mmax , and soft-routing 22 16K Benchmark and Metric SnapKV BridgeChain                      
+
+> Tmax = 3 Tmax = 5 Tmax = 7
+> RULER-VT 5-Hop Shuffled, Entity Recall 56 .40 57 .60 79 .20 ∗79 .20 ∗
+> RULER-VT 5-Hop Shuffled, Full-Chain Exact-5 2.04.034 .034 .0
+> RULER-VT 7-Hop Shuffled, Entity Recall 36 .57 38 .57 60 .57 ∗79 .14 ∗
+> RULER-VT 7-Hop Shuffled, Full-Chain Exact-7 0.00.00.018 .0
+
+Table 16: Chain-depth generalization in percent across maximum hop caps Tmax ∈ { 3, 5, 7} on Qwen2.5-7B-Instruct with SnapKV at per-head KV budget B = 256 over an independent variable-hop prompt set from seeds 6200 to 6249 with n = 50 prompts each for 16K shuffled 5-hop and unseen 7-hop chains. Default BridgeChain uses Tmax = 5 , bold marks the highest score per row, and ∗ marks paired bootstrap 95% CIs above SnapKV.                               
+
+> Metric Full KV SnapKV PyramidKV GraphKV Ada-KV Base BridgeChain Base BridgeChain Base BridgeChain Base BridgeChain
+> Entity Recall 88 .00 43 .20 78 .40 ∗27 .20 65 .20 ∗60 .00 79 .20 ∗40 .40 74 .80 ∗
+> Full-Chain Exact-5 62 .00 2.034 .00.014 .012 .034 .02.032 .0
+
+Table 17: Context-length generalization in percent on 32K RULER-VT Shuffled under 128 × extreme compression at per-head KV budget B = 256 on Qwen2.5-7B-Instruct over n = 50 prompts. Bold marks higher paired scores and ∗ marks paired bootstrap 95% CIs above Base. 
+
+floor ffloor stay stable around the Table 8 defaults. Widening the query tail window Wq from 12 to 48 lifts RULER-VT recall from 78.0% to 83.6% while lowering MuSiQue and Qasper F1 from 26.45% and 30.00% to 22.11% and 26.86% due to trailing document leakage. Notably, nearby post-hoc points such as Wq = 12 , scoring 78.0%, 26.45%, and 30.00%, and SNR ramp [3 .0, 8.0] , scoring 78.0%, 26.08%, and 28.81%, even slightly outperform the dev-locked default at 78.0%, 25.30%, and 28.53% on QA, consistent with no retuning after freezing. On 28-layer Qwen2.5-7B, shrinking Lp to 4 layers may miss retrieval heads while expanding to 12 layers introduces non-retrieval-layer noise. A sepa-rate single-factor check on 48-layer Qwen2.5-14B at B = 256 validates scaling Lp proportionally to depth. Raising Lp from 8 to 12 on Qwen2.5-14B lifts LONGCODEU DRA identifier F1 by 12.37 to 19.15 percentage points across all four compressors with all 95% CIs above zero, stays within −0.14 to 
+
++0 .44 percentage points on MuSiQue, and trades off 1.20 to 8.80 percentage points on RULER-VT Shuffled. 
+
+Unseen deep-hop-chain extrapolation analysis. 
+
+Table 16 scans the maximum tracing-hop cap 
+
+Tmax ∈ { 3, 5, 7} on an independent 50-prompt variable-hop benchmark generated from seeds 6200 to 6249 for 16K shuffled 5-hop and unseen 7-hop chains, distinct from the seeds 5000 to 5049 subset of Tables 14 and 15. On the 5-hop chain, Tmax = 3 
+
+recovers only shallow-hop evidence due to early truncation. Relaxing the cap from 5 to 7 leaves re-call and Exact-5 unchanged at 79.20% and 34.0%, confirming that the per-hop threshold step ∆τ stops at the chain tail without adding noise. On the un-seen 7-hop chain, Tmax = 5 raises recall from 36.57% under SnapKV to 60.57%, while Exact-7 stays at 0.0% because the last two hops are trun-cated. Relaxing the cap to Tmax = 7 further lifts recall to 79.14%, adding 18.57 percentage points over Tmax = 5 and 42.57 percentage points over SnapKV while pushing Exact-7 to 18.0%, showing that the tracing mechanism extrapolates directly to deeper reasoning chains. 
+
+Extreme-compression-ratio length extrapola-tion analysis. Table 17 evaluates 50 shuffled five-hop prompts at 32K length and per-head KV budget 
+
+B = 256 , giving 128 × compression. As context doubles under fixed slots, base recall drops to be-tween 27.20% and 60.00% with Exact-5 between 0.0% and 12.0%. BridgeChain lifts recall signifi-cantly to between 65.20% and 79.20%, gaining 31.70 percentage points on average, and raises Exact-5 to between 14.0% and 34.0%. Block-trimmed specificity scoring thus resists background dilution in longer contexts. 23

@@ -1,0 +1,416 @@
+Title: Learning to Correct Attention Output for Key-Value Cache Merging
+
+URL Source: https://arxiv.org/pdf/2612.43487v1
+
+Published Time: Tue, 29 Dec 2026 04:52:44 GMT
+
+Number of Pages: 13
+
+Markdown Content:
+# Learning to Correct Attention Output for Key-Value Cache Merging 
+
+# Yiping Ji 1,2 Jiahao Zhang 1 Anton van den Hengel 1,2 Stephen Gould 1,31Metacognition AI 2AIML, Adelaide University 3Australian National University 
+
+# Abstract 
+
+Merging multiple similar tokens of the key-value (KV) cache into a single slot reduces the memory requirements of large language models and their multimodal counterparts (MLLMs). However, a merged slot represents many to-kens, and naively scoring it by its mean key and returning its mean value changes the attention output of the model. Previous work derives exact closed-form corrections of the score and the value when two tokens are merged, but these corrections degrade as more tokens are merged. Starting from these corrections, we improve prior work to better handle multi-token merges. For the score, a small network in each layer adds a learned residual to the closed form, computed from the query, low-order statistics of merged to-kens, and a latent code representing the slot’s keys. For the value, a slot returns the mean over merged values plus a correction term. This term is a function of the value–key co-variance matrix, which is too large to store, and we propose a memory-efficient low-rank approximation of it that a slot can store and update as tokens are merged. On two MLLMs and three long-video question-answering benchmarks, our method is more accurate than every merging and eviction baseline when the cache is reduced to 10% of its size. We further show its effectiveness on LLM benchmarks. Project page: https://metacognitionai.github.io/ kv-merge-correction/ 
+
+# 1. Introduction 
+
+The key-value (KV) cache in large language models (LLMs) and multimodal LLMs (MLLMs) stores the keys and values of every previous token, per layer and attention head, so that later tokens can attend to them without re-computing them. Its size is linear in the context, and for long documents, multi-turn agents, and video, where every frame adds hundreds of tokens that largely repeat the pre-vious frame, the KV cache becomes the dominant memory cost of inference. A large body of work aims to manage the size of KV cache, which can be divided into two broad families. Eviction methods [27, 31, 50] drop tokens that have received little attention and never revisits them, while merging methods [34, 49] fold similar tokens into a single KV slot and return an average. However, averaged keys and values that are fixed at merge time for a specific query do not tell the full story when the query changes. At high com-pression (multi-token merges), approximating the merged entries by their means results in significant errors in the at-tention output. What a slot should store and compute for a later query is therefore the central question of merging. Prior work [2] wrote the contribution of a merged cluster to attention in closed form rather than as a heuristic. Cor-recting a merge is therefore not a matter of inventing an ad hoc term but of choosing a surrogate distribution for the merged samples, and every choice gives a closed-form cor-rection. The two-atom corrections proposed in the paper are exact for pairwise merges only since two moments de-termine a two-point distribution but cannot model the dis-tribution once more than two tokens are merged. Yet pair-wise merging can at most halve the size of the cache. Any stronger compression needs slots that have absorbed more tokens. This raises up a question: How can we be more accurate when more tokens are merged? In this paper we learn a residual on top of the closed-form score correction, and for the value we return the mean value of a slot plus a correction term that is derived from high-dimension second-order statistics. The residual is affine in the query, and its weights are predicted in each layer by a small network from the slot’s statistics and a com-pact code of the keys that the slot has absorbed (Fig. 1a). It is zero before training, so the method starts from the closed-form correction. Prior work [2] derived the correction term of the value but did not use it, because it needs a matrix of statistics that is too large to store; we propose a low-rank form of it that is memory efficient and fits in a slot. Ev-erything a slot stores is updated as tokens are merged, and the networks are trained to match the attention output of the unmerged cache, with the base model frozen. We evaluate on two video MLLMs, LLaVA-OneVision-7B [25] and Qwen3-VL-8B [3], on three long-video question-answering benchmarks, LongVideoBench [39], MLVU [52] and Video-MME [12]. We also evaluate on two LLMs, Llama-3.1-8B-Instruct [15] and Qwen3-8B [42], 1arXiv:2612.43487v1 [cs.LG] 27 Dec 2026 (a) Merging         
+
+> input tokens (text, or video patches) m= 4 m= 3
+> KV cache
+> D1,D2: merged clusters, one slot each a merged slot also keeps m,μ,σ2,a key code, { ut,bt}
+
+(b) Corrected Attention                         
+
+> true score of cluster D:log ∑
+> i∈D
+> eq⊤ki/√d
+> Ours: s=s0(m,μ,σ2) + gz(⋅)
+> v=̄v+∑
+> t
+> (q⊤bt/√d)ut
+
+(c) Video MLLM        
+
+> mean over 2 models × 3 benchmarks
+> D1D2
+> D1D2
+> 0.0 0.2 0.4 0.6
+> Attention Weight
+> Full Cache
+> D1D2
+> Naive Merge
+> D1D2
+> Ours
+> 0.1 0.3 0.5 1
+> Relative Cache Size
+> 85 90 95 100
+> Accuracy (% of Full)
+> C1 In fi niPot-V L-C1 (Ours) C2 Full Cache L-C2 (Ours) TOVA
+
+Figure 1. Overview. (a) As the input is read, similar tokens are merged into one slot of the KV cache. A merged slot keeps the number of its tokens and the mean and variance of their key norms; our methods add a code of the keys and the factors {ut, b t} (purple). (b) An illustration on a synthetic example: the attention weights of one query on two merged clusters, D1 and D2, and three single tokens. Scoring a slot by its mean key (naive merge) changes the weights of the full, unmerged cache, and the corrected score recovers them; the bars under Ours use the closed-form score s0 without the learned residual. (c) Accuracy relative to the unmerged cache on video question answering, averaged over two MLLMs and three benchmarks (Sec. 5.1). 
+
+on three benchmarks, LongBench [4], LongHealth [1] and MATH-500 [18]. With a tenth of the cache, counting every-thing a slot stores, our method is more accurate than existing merging and eviction methods on every MLLM and bench-mark, and we also show its effectiveness on LLM bench-marks. We make the following contributions: • We employ a small neural network to learn a residual on top of the closed-form score, for accurate score approxi-mation in merged slots ( m > 2). • We use a low-rank approximation of the value–key co-variance matrix to apply the value correction of prior work [2] to large slots without storing the full matrix. • We show that our method lowers the error of the atten-tion output by up to 35% relative to the best closed-form correction when many tokens are merged (Fig. 2). With a tenth of the cache, it keeps on average 94.7% of the full-cache accuracy on video benchmarks, against 90.9% for the second-best method (Fig. 1c). 
+
+# 2. Related Work 
+
+Eviction. Most methods bound the KV cache by discard-ing entries. H2O [50] keeps the tokens with the largest ac-cumulated attention, StreamingLLM [41] keeps the initial sink tokens and a recent window, SnapKV [27] selects to-kens per layer from the attention of the prompt’s last win-dow, TOVA [31] drops the token the current query attends to least, and KVzip [22] scores entries without a query by how well they reconstruct the context. Recent work scores entries by their effect on the output rather than by atten-tion [11, 14]. For video LLMs the same idea is applied to vi-sual tokens while the frames are encoded: InfiniPot-V [23] and StreamMem [44] keep a bounded cache by dropping redundant or unattended tokens, and ReKV [9] moves the cache off the GPU and retrieves from it once the question is known. All of these decide which entries survive; a token that is evicted cannot contribute to any later query. 
+
+Merging. Merging replaces a group of entries by one summary, so every token leaves a trace. Prior work dif-fers in which entries are grouped and how their aver-age is weighted: by key cosine similarity [37], by fold-ing evicted entries into retained ones [36, 49], on val-ues only [46], within semantic chunks [40], or by online key clustering [47]. GRKV [32] fits the merge weights so that the compressed attention output matches the full one, and DMC [29] and Still [30] learn the compression itself. In vision, ToMe [5] and its successors for image and MLLMs [7, 43] merge or prune visual tokens before or in-side the language model, where one token then stands for its group in every layer. In all of these the summary is fixed when the merge is made, so it cannot adapt to a query that arrives later. We keep a standard key-similarity criterion and change what a merged slot computes. 
+
+Correcting attention after merging. A merged entry that is scored as a single token under-counts the tokens it rep-resents. KeepKV [34] adds a count term to the logit of a merged entry, SelKV [6] replaces the count by an attention ratio estimated at prefill, and ResKV [48] restores the atten-2tion mass of evicted entries with residual entries. The work closest to ours [2] shows that the exact score of a merged cluster is the cumulant generating function of its key dis-tribution and its exact value the mean value under that dis-tribution tilted by the query, so that every correction is a choice of surrogate distribution; its two-atom surrogates are exact for two-token merges under every query. These cor-rections are fixed functions of a few stored moments, and beyond pairs no such function is exact. We start from the closed form and learn to approximate more accurately. 
+
+# 3. Preliminaries 
+
+Attention over a merged cache. Consider one attention head in one layer. Its KV cache holds a key and a value, 
+
+ki, v i ∈ Rd, for each of the n tokens processed so far. For a new query q, scaled dot-product attention computes the logits ℓi = q⊤ki/√d and returns y =∑︁ ni=1 aivi with a =softmax( ℓ1, . . . , ℓ n).Suppose a set C of m of these tokens is replaced by a single cache entry, which we call a slot . The output y is unchanged, for every query, if the slot enters the softmax with the score s⋆(q) and returns the value v⋆(q) [2], where 
+
+s⋆(q) = log ∑︂ 
+
+> i∈C
+
+eℓi , (1) 
+
+v⋆(q) = ∑︂ 
+
+> i∈C
+
+eℓi−s⋆(q) vi. (2) Both quantities depend on the query and on every member of C, but the members are no longer in the cache. A merg-ing method is therefore defined by what a slot stores and by how it approximates s⋆ and v⋆ from what is stored. It is standard to use cosine similarity to decide which tokens share a slot: two entries merge when the cosine similarity of their keys is at least a threshold τ , and lowering τ shrinks the cache. Slots grow as the sequence is encoded, so every-thing a slot stores must be computable from the counts and stored statistics of the parts being merged. 
+
+Closed-form corrections. Writing E for the average over the members of a slot, Eq. (1) reads s⋆(q) = log m +log E[eℓ]. Replacing the members’ logit distribution by a surrogate with two atoms gives a score and a value in closed form [2]. We use two of these corrections, variants 4 and 6 of [2], which we refer to as C1 and C2 (correction 1 and cor-rection 2), both as training-free baselines and as the starting point of our method. Both store the count m, the mean value μv = E[v], and the mean μr and variance σ2 
+
+> r
+
+of the members’ key norms ri = ∥ki∥. Let ˆk be the unit direction of the slot’s stored key and ζ = q⊤ ˆk/ √d the logit of that direction. 
+
+C1 treats the keys of a slot as aligned, ki = ri ˆk, so that 
+
+ℓi = riζ, and places two atoms of equal mass at the norms 
+
+μr ± σr :
+
+s(q) = log m + μr ζ + log cosh( σr ζ), (3) 
+
+v(q) = μv + tanh( σr ζ)
+
+σr(︁ Φ − μr μv)︁ , (4) where Φ = E[rv ] is a third d-vector kept in the slot. The stored key is μr ˆk.
+
+C2 drops the alignment assumption and places the two atoms on the logits themselves. It stores the mean key ¯k =
+
+E[k], so the mean logit ¯z = q⊤ ¯k/ √d is available exactly, and its score is 
+
+s(q) = log m + ¯ z + log cosh(˜ x), (5) 
+
+˜x2 = σ2 
+
+> r
+
+ζ2 + tr Σ kk 
+
+d − 1 ∥q⊥∥2, (6) where ˜x2 estimates the variance of the members’ logits. Here tr Σ kk = σ2 
+
+> r
+
++ μ2 
+
+> r
+
+− ∥ ¯k∥2 is the total variance of the slot’s keys, which needs no further storage, and ∥q⊥∥2 =
+
+∥q∥2/d − ζ2 is the energy of the query orthogonal to the slot’s direction. The value of C2 is the mean μv for every query. 
+
+# 4. Method 
+
+The corrections of Sec. 3 describe the logits of a slot by two atoms. Once a slot has absorbed many tokens, two moments no longer determine its logits, and no fixed formula of the stored statistics recovers s⋆ and v⋆. We keep the closed forms and extend each side by what a slot can afford to store (Fig. 1). For the score, we learn a residual on top of the closed-form score, which reads the slot’s statistics and a small learned code of its keys (Sec. 4.1). For the value, we add the first-order term of v⋆ in closed form, from a rank-4 factorisation of the slot’s value–key covariance; nothing on the value side is learned (Sec. 4.2). This gives two methods, L-C1 and L-C2, which differ only in the closed-form score they start from. 
+
+4.1. Learned score correction 
+
+Slot code. A merged slot stores what C2 stores, m, ¯k, μv ,
+
+μr and σ2 
+
+> r
+
+, and in addition a code 
+
+c = E[︁ ϕ(ki)]︁ ∈ R24 , (7) the average over its members of an encoder ϕ applied to each key. Like the mean key, the code of a merged slot is the count-weighted mean of the codes of its parts, so it is maintained without access to the members. The code de-pends on the keys only. 
+
+Residual score correction The score of a merged slot is 
+
+s(q) = s0(q) + 1
+
+√d w⊤q + β, (w, β ) = g(︁ [ f, c ])︁ ,
+
+(8) 3where s0 is a closed-form score, f ∈ R4 collects scalar statistics of the slot, and g is an MLP that outputs a vector 
+
+w ∈ Rd and a scalar β. The learned residual is affine in the query, and its weights depend on the slot alone: w and β are computed once for a slot after each merge pass, from what the slot stores, and scoring the slot for a query then costs one more inner product. L-C1 takes the score of C1, Eq. (3), as 
+
+s0, evaluated on the direction of the mean key, ˆk = ¯k/ ∥¯k∥;L-C2 takes the score of C2, Eq. (5). The last layer of g is initialised to zero, so that s = s0 before training. Unmerged tokens keep their exact logits. 
+
+Networks. Both networks are small MLPs with two hid-den layers of width 128 and GELU activations. The encoder 
+
+ϕ maps a key in Rd to R24 , and the head g maps its 28 in-puts, the 4 statistics and the 24-dimensional code, to the 
+
+d + 1 numbers of w and β; w is multiplied by a fixed scale, the root mean square of the keys of the layer. Each layer of the MLLM has its own ϕ and g, shared by its heads. 
+
+Features. The statistics f are computed from what the slot stores: log m, σr /μ r , ∥¯k∥/μ r and √tr Σ kk /μ r .
+
+4.2. Value correction 
+
+Let δi = ℓi − ¯z be the deviation of a member’s logit from the mean logit of its slot. Eq. (2) reads v⋆(q) = E[eδ v]/E[eδ ],and since E[δ] = 0 , its expansion to first order in δ is [2] 
+
+v⋆(q) ≈ μv + E[︁ δ (v − μv )]︁ = μv + 1
+
+√d Σvk q, (9) where Σvk = E[︁ (v − μv )( k − ¯k)⊤]︁ ∈ Rd×d is the value– key covariance of the slot. C2 keeps only the first term. C1 keeps the second under its alignment assumption: with ki =
+
+ri ˆk the covariance has rank one, Σvk = (Φ −μr μv ) ˆk⊤, and Eq. (4) agrees with Eq. (9) to first order in ζ.A full Σvk is too large to store, which is why C2 returns 
+
+μv [2]. We keep its truncated SVD of rank 4 as two vectors per factor, Σvk ≈∑︁ 4 
+
+> t=1
+
+utb⊤ 
+
+> t
+
+with ut, b t ∈ Rd: bt is a right singular vector, a unit direction in key space on which the query is projected, and ut is the left singular vector scaled by its singular value, the change of the value along that di-rection. We return 
+
+v(q) = μv + 1
+
+√d
+
+> 4
+
+∑︂ 
+
+> t=1
+
+(︁ 
+
+b⊤ 
+
+> t
+
+q)︁ ut. (10) L-C1 and L-C2 both use this value. Unlike score correction, this has no learned parameters. 
+
+Maintaining the factors. The members of a slot are not kept, so its factors are updated at every merge. When parts 
+
+p, each with mp tokens and means ¯kp and μv,p , merge into                                                                
+
+> Entry k, v Stat. ΦcFactors Total Unmerged token 512 ––––512 C1 slot 512 12 512 ––1,036 C2 slot 512 12 –––524 L-C1 / L-C2 slot 512 12 –96 –620 with m≥9512 12 –96 1,056 1,676 Table 1. Size of a cache entry in bytes, per KV head and layer, at
+> d= 128 . The key and the value ( k, v ; for a merged slot, ¯kand
+> μv) are stored in bf16, 2·2dbytes. The statistics m,μrand σ2
+> r
+> (Stat.), Φ∈Rdand the code c∈R24 are stored in fp32, 4 bytes a number. The factors are eight vectors in Rd, stored in int8 with one fp32 scale each, 8 ( d+ 4) bytes.
+
+a slot of m =∑︁ p mp tokens, the law of total covariance gives 
+
+Σvk =∑︂ 
+
+> p
+
+mp
+
+m(︂ Σvk,p + ( μv,p − μv )( ¯kp − ¯k)⊤)︂ , (11) where the first term is the covariance within the parts and the second the covariance between their means. The update needs only what the parts store, so its cost does not grow with the size of the slot. We replace each Σvk,p by the part’s rank-4 factors and keep the four leading singular directions of the result, computed with a randomized SVD [17]. In practice, we keep factors only on slots with m ≥ 9, so that a smaller part enters Eq. (11) with Σvk,p = 0 , and apply the correction of Eq. (10) only on slots with m ≥ 17 ; smaller slots return μv . We did not tune these two thresholds further. Eq. (11) itself is exact: the stored factors are approximate because the truncation is repeated at every merge and small parts enter without factors. 
+
+Slot size. Table 1 lists what a cache entry stores and its size. A merged slot of L-C1 or L-C2 takes 620 bytes per KV head and layer, against 512 for an unmerged token, and 1,676 once it holds the factors. 
+
+4.3. Learning objective 
+
+Only the score is trained: the encoder ϕ and the head g of each layer. The target is the attention output of the un-merged model, so training uses no answer labels. For a query q of a layer, let o⋆(q) be the attention output over the original tokens, and ˜o(q) the output when each merged slot is scored by Eq. (8) and returns the value of Eq. (10), with every other token exact. We minimise 
+
+L = Eq⃦⃦ ˜o(q) − o⋆(q)⃦⃦ 2. (12) The value correction is in place during training, so g is fitted to the error that remains with it. Each layer is trained on its own, on activations recorded from the unmerged model. 4LLaVA-OneVision-7B Qwen3-VL-8B Method LVB MLVU VMME LVB MLVU VMME Full cache 57.6 67.5 57.4 61.8 70.8 66.3 TOVA 47.6 60.0 48.8 50.6 58.8 56.6 InfiniPot-V 51.8 61.7 53.0 50.3 60.5 57.8 C1 51.5 60.3 52.4 55.7 62.1 59.2 C2 55.2 63.0 53.3 53.1 61.2 60.3 L-C1 (ours) 55.0 64.7 55.7 56.6 65.6 63.3        
+
+> L-C2 (ours) 55.2 64.5 55.4 55.9 65.3 62.8 Table 2. Accuracy (%) with the cache at 10% of the unmerged cache, the leftmost points of Fig. 3, on LongVideoBench (LVB), MLVU and Video-MME (VMME). The most accurate compressed cache of each column is in bold.
+
+# 5. Experiments 
+
+5.1. MLLMs on Video Understandings 
+
+5.1.1. Setup Models and benchmarks. We evaluate on two MLLMs, LLaVA-OneVision-7B [25] and Qwen3-VL-8B [3], and on three long-video question-answering benchmarks: LongVideoBench [39] (validation split, 1,337 questions on 753 videos), MLVU [52] (the 2,171 multiple-choice ques-tions of its dev split, on 1,241 videos) and Video-MME [12] (2,700 questions on 900 videos). No subtitles are used. Frames are sampled at 0.5 fps, and a video with more than 64 frames keeps 64, taken uniformly. Answers are decoded greedily, and we report accuracy, the fraction of questions whose answer letter is correct. 
+
+Merging. Two entries merge when the cosine similarity of their keys is at least a threshold τ . A merge pass runs after every frame for LLaVA-OneVision-7B and after every two frames for Qwen3-VL-8B, whose visual tokens each cover two frames. Every visual token takes part, including those of the newest frame. Text tokens are never merged, and the question comes after the last frame. 
+
+Cache size. We measure the cache in the bytes it stores after the last frame (Table 1), averaged over the videos of a benchmark and relative to the unmerged cache. Methods are compared at 10, 30 and 50%: each merging method is run at several thresholds τ , and the run nearest the target size is used. 
+
+Baselines. We compare with the two closed-form correc-tions of Sec. 3, C1 and C2 [2], which no training is required, and with two eviction methods, TOVA [31] and InfiniPot-V [23]. TOVA keeps the tokens that the last query attends 0.60 0.65 0.70 0.75 0.80 0.85 0.90 0.95      
+
+> merge threshold
+> 0.02 0.05 0.1 0.2
+> ‖o ⋆ − o‖/‖o ⋆ ‖
+> K2V2 K4V1P L-K2V (Ours) L-K4V (Ours)
+> Figure 2. Relative error of the attention output, ∥˜o−o⋆∥/∥o⋆∥,against the merge threshold τ, for LLaVA-OneVision-7B on three videos of the validation split of LongVideoBench: the mean over the question tokens, layers and heads.
+
+to most. InfiniPot-V selects tokens by their temporal re-dundancy and the norm of their values, and we run it at its standard settings. 
+
+Training. L-C1 and L-C2 are trained once for each MLLM, on 20 videos from the test split of LongVideoBench (18 for training, 2 held out), and are used on all three benchmarks; none is trained on MLVU or Video-MME. We run the MLLM without merging on these videos, record the keys, values and queries of every layer, and replay the merging at ten thresholds τ between 0.50 and 0.80. Half of the training queries are question tokens and half are visual tokens at an intermediate point of the video. Each layer is trained for 10,000 steps of 16 queries with AdamW (learning rate 10 −3, weight decay 
+
+10 −4), a cosine schedule and gradient clipping at 1. 
+
+5.1.2. Main results Attention output error. Fig. 2 measures how closely each method reproduces the attention output of the un-merged cache, the target of our training (Eq. (12)). For LLaVA-OneVision-7B on three videos of the validation split of LongVideoBench, we compare the attention output of the question tokens on the merged cache with that on the unmerged cache, in every layer and head, at merge thresh-olds τ from 0.60 to 0.95. At thresholds up to 0.90, L-C2 has the lowest error, 0.113 at τ = 0 .60 against 0.172 for C2 and 0.273 for C1, and L-C1, 0.125 at τ = 0 .60 , is below both closed-form corrections up to 0.85. At 0.85 and above, where fewer tokens are merged, the errors of C2, L-C1 and L-C2 are within 0.006 of each other. 
+
+Accuracy. Fig. 3 shows the accuracy of all methods against the cache size(10%, 30% and 50%). On both 50.1 10.2 0.3 0.5 0.7 0.50 0.55                           
+
+> LLaVA-OV-7B accuracy
+> LongVideoBench (val)
+> 0.1 10.2 0.3 0.5 0.7 0.600 0.625 0.650 0.675
+> MLVU (dev)
+> 0.1 10.2 0.3 0.5 0.7 0.50 0.55
+> Video-MME
+> 0.1 10.2 0.3 0.5 0.7
+> relative cache size
+> 0.50 0.55 0.60
+> Qwen3-VL-8B accuracy
+> 0.1 10.2 0.3 0.5 0.7
+> relative cache size
+> 0.60 0.65 0.70
+> 0.1 10.2 0.3 0.5 0.7
+> relative cache size
+> 0.60 0.65
+> C1 (two-atom) C2 (logit) TOVA In fi niPot-V full cache L-C1 (Ours) L-C2 (Ours)
+
+Figure 3. Accuracy against cache size, relative to the unmerged cache, for LLaVA-OneVision-7B (top row) and Qwen3-VL-8B (bottom row). Each method is run at 10, 30 and 50% of the unmerged cache. The dotted line and the star mark the unmerged cache, where every curve ends. The horizontal axis is logarithmic, and the vertical axis is stretched towards low accuracy. 
+
+MLLMs and all three benchmarks, two of which are never seen in training, one of L-C1 and L-C2 is the most accu-rate method at almost every size. As the cache grows, ev-ery method approaches the unmerged cache, so at 50% the methods are within a few points of one another. They sep-arate as the cache shrinks, and the 10% cache, where the least is kept, is where the methods differ most. At 10% (Table 2), one of our two methods is the most accurate on every MLLM and benchmark; on LongVideoBench with LLaVA-OneVision-7B, L-C2 ties with C2. L-C1 is 4.7 to 7.3 points above TOVA and 2.7 to 6.4 points above InfiniPot-V. It is 0.9 to 3.5 points above the better of the two closed-form corrections in five of the six settings, and 0.2 points below it in the sixth, LongVideoBench with LLaVA-OneVision-7B. Its accuracy at 10%, averaged over the two MLLMs and the three bench-marks, is 60.2%; the same average is 57.7% for the best baseline, C2, and 63.6% for the unmerged cache. With a tenth of the cache, L-C1 keeps 91.6 to 97.0% of the ac-curacy of the unmerged cache. L-C1 and L-C2 are within 0.3 points of each other on LLaVA-OneVision-7B, and on Qwen3-VL-8B L-C1 is 0.4 to 0.7 points higher. At 30 and 50%, L-C1 keeps at least 96.8% and 98.0% of the un-merged accuracy, and a baseline is ahead of both our meth-ods in only three settings, all on Video-MME, by at most 0.5 points. These results hold across datasets. Both methods are trained once, on 20 videos from the test split of LongVideoBench, and the same trained networks are eval-uated on all three benchmarks: MLVU and Video-MME are never seen in training, and no training video is in the validation split of LongVideoBench. The advantage is not smaller on the unseen benchmarks. At 10%, L-C1 is 1.7 to 3.5 points above the best baseline on MLVU and Video-MME; on LongVideoBench it is 0.9 points above the best baseline with Qwen3-VL-8B and 0.2 points below it with LLaVA-OneVision-7B. We did not tune the choice of train-ing data: the 20 videos were drawn at random once. 
+
+5.2. LLMs 
+
+To show the effectiveness of our method, we further evalu-ate our method in LLMs, where the tokens of a long prompt are merged as the prompt is read and merging continues during generation. 
+
+5.2.1. Setup Models and benchmarks. We evaluate on Llama-3.1-8B-Instruct [15] and Qwen3-8B [42], the latter with think-ing disabled, and on three benchmarks. LongBench v1 [4] has 16 English datasets of long-context question answer-ing, summarisation, few-shot learning, synthetic tasks and code completion (3,750 samples); we use its prompts and metrics and report the mean of the 16 dataset scores. LongHealth [1] has 400 multiple-choice questions on the clinical records of 20 patients, and MATH-500 [18] has 500 problems, for which the model generates up to 2,048 to-kens; for both we report accuracy. For Qwen3-8B, Long-Bench prompts of more than 31,500 tokens are truncated in the middle, as LongBench prescribes for models with a 32k context. For Llama-3.1-8B-Instruct no prompt is truncated. 610.2 0.3 0.5 0.7 0.6 0.8                         
+
+> Llama-3.1-8B accuracy
+> LongHealth
+> 0.3 0.4 0.5 0.7 10.45 0.50
+> MATH500
+> 0.2 0.3 0.4 0.5 135 40 45 50
+> LongBench v1
+> 10.2 0.3 0.5 0.7
+> relative cache size
+> 0.5 0.6 0.7 0.8
+> Qwen3-8B accuracy
+> 0.3 0.4 0.5 0.7 1
+> relative cache size
+> 0.5 0.6 0.7 0.8
+> 0.2 0.3 0.4 0.5 1
+> relative cache size
+> 35 40 45 50
+> C1 (two-atom) C2 (logit) TOVA full cache L-C1 (Ours) L-C2 (Ours)
+
+Figure 4. Accuracy (LongBench v1: score) against cache size, relative to the unmerged cache, for Llama-3.1-8B-Instruct (top row) and Qwen3-8B (bottom row). Each point is one merge threshold. The dotted line and the star mark the unmerged cache, where every curve ends. The horizontal axis is logarithmic and, in the MATH-500 and LongBench panels, compressed above 0.5; the vertical axis is stretched towards low accuracy. 
+
+Merging. Tokens are merged by the same criterion as for video. A merge pass runs after every chunk of the prompt and of the generated tokens; a chunk has 1,024 tokens on LongBench and LongHealth and 32 on MATH-500. The instruction that precedes the context and a recent window of the newest tokens, 1,024 on LongBench and LongHealth and 256 on MATH-500, are never merged. 
+
+Cache size. We measure the cache in the bytes it stores at the end of generation (Table 1), summed over the samples of a benchmark and divided by the bytes of an unmerged cache of all prompt and generated tokens; for LongBench this is averaged over the 16 datasets. Methods are not matched at fixed sizes here: each is run at several thresholds τ , which covers caches from about 20% to between 50 and 80% of the unmerged one, and we compare the curves of accuracy against size. On MATH-500 the instruction and the recent window are about a third of the tokens, which bounds the smallest cache. 
+
+Baselines. We compare with C1, C2 and TOVA, as in Sec. 5.1.1. TOVA keeps the instruction and the recent win-dow, like the merging methods, and evicts after each chunk. 
+
+Training. L-C1 and L-C2 are trained once for each LLM and used on all three benchmarks; none is trained on LongHealth, MATH-500 or a sample of LongBench. The 165 training prompts are built from the training splits of the sources of 15 LongBench datasets, 11 per dataset, in Long-Bench’s format and lengths (MultiFieldQA has no training split); prompts whose context or question occurs in Long-Bench are removed. We replay the merging at 15 thresholds 
+
+τ between 0.65 and 1 and compute the loss on the queries of the last 1,024 tokens of a prompt. Each layer is trained for 5,000 steps. 
+
+5.2.2. Main results 
+
+Fig. 4 shows the same comparison for the two LLMs. As for video, every method approaches the unmerged cache as the cache grows, and the methods separate when the cache is small. At small and medium caches, L-C1 and L-C2 are the most accurate methods on LongHealth and, for Qwen3-8B, on MATH-500. On LongBench and, for Llama-3.1-8B-Instruct, on MATH-500, all methods lie close together and ours are close to the best baseline. The gap is largest at the smallest caches, about 20% of the unmerged one, on LongHealth. With Llama-3.1-8B-Instruct, L-C2 reaches 61.0% at 20.4% of the cache, where TOVA and C2 have 55.5 and 55.0% at 19.4 and 19.5%. With Qwen3-8B, L-C1 reaches 61.5% at 20.4%, where the best baseline, C1, has 52.0% at 21.7%. On MATH-500 with Qwen3-8B, at about a third of the cache, L-C1 and L-C2 reach 56.8 and 57.2%, against 52.0 and 52.6% for C1 and C2, and TOVA needs a cache one fifth larger for 58.0%; with Llama-3.1-8B-Instruct the five methods are within one point of each other there. On LongBench, at 20% of the cache, the better of our two methods is within 0.4 points 7L-C1 L-C2 Benchmark Full w/o g w/o VC Full w/o g w/o VC                                           
+
+> Llama-3.1-8B-Instruct
+> LongHealth 58.8 52.5 59.8 61.0 55.3 60.3 MATH-500 41.8 40.0 38.4 42.4 40.6 41.4 LongBench v1 37.5 36.6 37.1 38.0 36.4 37.1
+> Qwen3-8B
+> LongHealth 61.5 60.8 58.3 58.8 50.3 57.0 MATH-500 56.8 63.0 51.2 57.2 51.8 52.8 LongBench v1 38.2 38.4 36.3 38.1 36.4 36.4 Table 3. Ablation of L-C1 and L-C2 on the LLMs: accuracy (LongBench v1: score) at the smallest cache of Fig. 4, about 20% of the unmerged cache on LongHealth and LongBench v1 and about 33% on MATH-500. w/o g: the learned residual is re-moved, so the score is the closed-form s0(not retrained). w/o VC: the value correction is removed, so a merged slot returns its mean value (the score is retrained). Each variant is compared with the full method at about the same cache size.
+
+of TOVA, the best baseline, and 0.4 to 2.5 points above the better closed-form correction. The learned methods are also well above the closed-form corrections they start from. On LongHealth at about 20% of the cache, L-C1 is 6.0 and 9.5 points above C1 for Llama-3.1-8B-Instruct and Qwen3-8B, and L-C2 is 6.0 and 9.3 points above C2. On MATH-500 with Qwen3-8B, they are 4.8 and 4.6 points above C1 and C2. On LongBench the gain is smaller, 0.4 to 2.6 points. 
+
+5.3. Ablation 
+
+Table 3 removes each of the two components of our meth-ods on the LLMs, at the smallest cache of Fig. 4: the learned residual (w/o g; nothing is retrained) and the value correc-tion (w/o VC; the score is retrained). Each variant is run at a threshold that brings its cache within one percentage point of the full method’s, except for four runs on MATH-500 (up to 3.2 points). Without the learned residual, the result is lower in ten of the twelve settings: by 6.3 and 5.8 points on LongHealth with Llama-3.1-8B-Instruct, 8.5 points for L-C2 on LongHealth with Qwen3-8B, and 0.8 to 5.4 points in the other seven. It is higher in two, for L-C1 with Qwen3-8B: by 6.2 points on MATH-500 and 0.1 on LongBench. Without the value correction, the result is lower in eleven of the twelve settings, by 0.4 to 5.6 points; the largest drops, 5.6 and 4.4 points, are on MATH-500 with Qwen3-8B. It is higher in one, L-C1 on LongHealth with Llama-3.1-8B-Instruct, by 1.0 points. 
+
+5.4. Inference Speed 
+
+We time Llama-3.1-8B-Instruct at batch size 1 on one H100 GPU, on NarrativeQA prompts in LongBench’s for-                      
+
+> Prefill (s) Decode (ms/token) Method 8k 63k 8k 63k C1 0.392 4.75 8.20 8.72 C2 0.369 4.07 7.99 8.34 L-C1 (ours) 0.505 6.39 8.89 9.57 L-C2 (ours) 0.509 6.51 8.89 9.57 Table 4. Prefill and per-token decoding time of Llama-3.1-8B-Instruct for prompts of 8k and 63k tokens.
+
+mat truncated to 8,000 and 63,000 tokens, generating 128 tokens, and report the median of 20 runs. Prefill time in-cludes every merge pass. C1 and C2 are run at the cache size of our methods, about 18% and 11% of the unmerged cache. Prefill takes 29 to 60% longer with L-C1 and L-C2 than with C1 and C2, and decoding 8 to 15% longer per token (Table 4). 
+
+# 6. Limitations and future work 
+
+The score of a merged slot can be approximated better. The residual is predicted from what a slot stores, and for slots that have absorbed many tokens the score is still not exact. Our methods are slower than the closed-form correc-tions. With Llama-3.1-8B-Instruct, prefill takes 29 to 60% longer and decoding 8 to 15% longer per token (Table 4). We also find that the attention output error is not a very reliable proxy for accuracy and sometimes low at-tention output error does not buy accuracy. Our networks are trained to match the attention output of the unmerged cache, one layer at a time. For LLaVA-OneVision-7B on LongVideoBench, L-C2 has the lowest attention output er-ror, up to 35% below that of C2 (Fig. 2), but with a tenth of the cache its accuracy, 55.2%, is the same as that of C2. A more accurate score, and a training objective that follows the accuracy of the model more closely, are left for future work. 
+
+# 7. Conclusion 
+
+We presented a method that corrects merged slots of the KV cache once they have absorbed more than two tokens, where the closed-form corrections are no longer exact. For the score, a small network in each layer learns a residual on top of the closed-form score correction. For the value correction, a slot returns its mean value plus a correction term, computed from a low-rank factorisation of its value– key covariance that is updated as tokens are merged. The networks are trained on one dataset to match the attention output of the unmerged cache, with the model frozen and no labels, and generalise to other datasets. On two MLLMs and three long-video question-answering benchmarks, our method is more accurate than every merging and eviction 8baseline when the cache is reduced to 10% of its size, and it is also effective on LLM benchmarks. We hope that this work encourages further study of what a merged slot should store and return, so that the KV cache stays accurate at high compression. 
+
+# References 
+
+[1] Lisa Adams, Felix Busch, Tianyu Han, Jean-Baptiste Ex-coffier, Matthieu Ortala, Alexander L¨ oser, Hugo J. W. L. Aerts, Jakob Nikolas Kather, Daniel Truhn, and Keno Bressem. LongHealth: A question answering bench-mark with long clinical documents. arXiv preprint arXiv:2401.14490 , 2024. [2] Anonymous. A surrogate distribution perspective on key-value cache merging. In ICLR , 2027. [3] Shuai Bai, Yuxuan Cai, Ruizhe Chen, Keqin Chen, Xionghui Chen, Zesen Cheng, et al. Qwen3-VL technical report. arXiv preprint arXiv:2511.21631 , 2025. [4] Yushi Bai, Xin Lv, Jiajie Zhang, Hongchang Lyu, Jiankai Tang, Zhidian Huang, Zhengxiao Du, Xiao Liu, Aohan Zeng, Lei Hou, Yuxiao Dong, Jie Tang, and Juanzi Li. LongBench: A bilingual, multitask benchmark for long context under-standing. In ACL , 2024. [5] Daniel Bolya, Cheng-Yang Fu, Xiaoliang Dai, Peizhao Zhang, Christoph Feichtenhofer, and Judy Hoffman. Token merging: Your ViT but faster. In ICLR , 2023. [6] Soumia Bouyahiaoui, Manel Kara laouar, Aicha Boutorh, and Mohamed Hadj Ameur. SelKV: Selective KV cache merging with per-token merge-or-drop and attention com-pensation. arXiv preprint arXiv:2607.16213 , 2026. [7] Liang Chen, Haozhe Zhao, Tianyu Liu, Shuai Bai, Junyang Lin, Chang Zhou, and Baobao Chang. An image is worth 1/2 tokens after layer 2: Plug-and-play inference acceleration for large vision-language models. In ECCV , 2024. [8] Pradeep Dasigi, Kyle Lo, Iz Beltagy, Arman Cohan, Noah A. Smith, and Matt Gardner. A dataset of information-seeking questions and answers anchored in research papers. In 
+
+NAACL , 2021. [9] Shangzhe Di, Zhelun Yu, Guanghao Zhang, Haoyuan Li, Tao Zhong, Hao Cheng, Bolin Li, Wanggui He, Fangxun Shu, and Hao Jiang. Streaming video question-answering with in-context video KV-cache retrieval. In ICLR , 2025. [10] Alexander Fabbri, Irene Li, Tianwei She, Suyi Li, and Dragomir Radev. Multi-News: A large-scale multi-document summarization dataset and abstractive hierarchical model. In ACL , 2019. [11] Yuan Feng, Junlin Lv, Haoyu Guo, Yukun Cao, S. Kevin Zhou, and Xike Xie. CriticalKV: Optimizing KV cache evic-tion from an output perturbation perspective. In ICML , 2026. [12] Chaoyou Fu, Yuhan Dai, Yongdong Luo, Lei Li, Shuhuai Ren, Renrui Zhang, Zihan Wang, Chenyu Zhou, Yunhang Shen, Mengdan Zhang, Peixian Chen, Yanwei Li, Shaohui Lin, Sirui Zhao, Ke Li, Tong Xu, Xiawu Zheng, Enhong Chen, Caifeng Shan, Ran He, and Xing Sun. Video-MME: The first-ever comprehensive evaluation benchmark of multi-modal LLMs in video analysis. In CVPR , pages 24108– 24118, 2025. [13] Bogdan Gliwa, Iwona Mochol, Maciej Biesek, and Alek-sander Wawer. SAMSum corpus: A human-annotated dia-logue dataset for abstractive summarization. In Proceedings of the 2nd Workshop on New Frontiers in Summarization ,2019. [14] Raghavv Goel, Junyoung Park, Mukul Gagrani, Dalton Jones, Matthew Morse, Harper Langston, Mingu Lee, and Chris Lott. CAOTE: KV cache selection for LLMs via at-tention output error-based token eviction. arXiv preprint arXiv:2504.14051 , 2025. [15] Aaron Grattafiori, Abhimanyu Dubey, Abhinav Jauhri, Ab-hinav Pandey, Abhishek Kadian, Ahmad Al-Dahle, et al. The Llama 3 herd of models. arXiv preprint arXiv:2407.21783 ,2024. [16] Daya Guo, Canwen Xu, Nan Duan, Jian Yin, and Julian McAuley. LongCoder: A long-range pre-trained language model for code completion. In ICML , 2023. [17] Nathan Halko, Per-Gunnar Martinsson, and Joel A. Tropp. Finding structure with randomness: Probabilistic algorithms for constructing approximate matrix decompositions. SIAM Review , 53(2):217–288, 2011. [18] Dan Hendrycks, Collin Burns, Saurav Kadavath, Akul Arora, Steven Basart, Eric Tang, Dawn Song, and Jacob Steinhardt. Measuring mathematical problem solving with the MATH dataset. In NeurIPS , 2021. [19] Xanh Ho, Anh-Khoa Duong Nguyen, Saku Sugawara, and Akiko Aizawa. Constructing a multi-hop QA dataset for comprehensive evaluation of reasoning steps. In COLING ,2020. [20] Luyang Huang, Shuyang Cao, Nikolaus Parulian, Heng Ji, and Lu Wang. Efficient attentions for long document sum-marization. In NAACL , 2021. [21] Mandar Joshi, Eunsol Choi, Daniel Weld, and Luke Zettle-moyer. TriviaQA: A large scale distantly supervised chal-lenge dataset for reading comprehension. In ACL , 2017. [22] Jang-Hyun Kim, Jinuk Kim, Sangwoo Kwon, Jae W. Lee, Sangdoo Yun, and Hyun Oh Song. KVzip: Query-agnostic KV cache compression with context reconstruction. In 
+
+NeurIPS , 2025. [23] Minsoo Kim, Kyuhong Shim, Jungwook Choi, and Simyung Chang. InfiniPot-V: Memory-constrained KV cache com-pression for streaming video understanding. In NeurIPS ,2025. [24] Tom´ aˇ s Koˇ cisk´ y, Jonathan Schwarz, Phil Blunsom, Chris Dyer, Karl Moritz Hermann, G´ abor Melis, and Edward Grefenstette. The NarrativeQA reading comprehension chal-lenge. TACL , 6:317–328, 2018. [25] Bo Li, Yuanhan Zhang, Dong Guo, Renrui Zhang, Feng Li, Hao Zhang, Kaichen Zhang, Peiyuan Zhang, Yanwei Li, Zi-wei Liu, and Chunyuan Li. LLaVA-OneVision: Easy visual task transfer. Transactions on Machine Learning Research ,2025. [26] Xin Li and Dan Roth. Learning question classifiers. In COL-ING , 2002. [27] Yuhong Li, Yingbing Huang, Bowen Yang, Bharat Venkitesh, Acyr Locatelli, Hanchen Ye, Tianle Cai, Patrick Lewis, and Deming Chen. SnapKV: LLM knows what you are looking for before generation. In NeurIPS , 2024. 
+
+9[28] Tianyang Liu, Canwen Xu, and Julian McAuley. Re-poBench: Benchmarking repository-level code auto-completion systems. In ICLR , 2024. [29] Piotr Nawrot, Adrian Ła´ ncucki, Marcin Chochowski, David Tarjan, and Edoardo M. Ponti. Dynamic memory compres-sion: Retrofitting LLMs for accelerated inference. In ICML ,2024. [30] Charles O’Neill, Alex Sandomirsky, Harry Partridge, Mu-dith Jayasekara, and Max Kirkby. Still: Amortized KV cache compaction in a single forward pass. arXiv preprint arXiv:2606.07878 , 2026. [31] Matanel Oren, Michael Hassid, Nir Yarden, Yossi Adi, and Roy Schwartz. Transformers are multi-state RNNs. In 
+
+EMNLP , 2024. [32] Junjie Peng, You Wu, Haoyi Wu, Jialong Han, Xiaohua Xie, Kewei Tu, and Jianhuang Lai. GRKV: Global regression for training-free KV cache compression in long-context LLMs. In EMNLP , pages 49990–50014, 2026. [33] Uri Shaham, Elad Segal, Maor Ivgi, Avia Efrat, Ori Yoran, Adi Haviv, Ankit Gupta, Wenhan Xiong, Mor Geva, Jonathan Berant, and Omer Levy. SCROLLS: Standardized CompaRison over long language sequences. In EMNLP ,2022. [34] Yuxuan Tian, Zihan Wang, Yebo Peng, Aomufei Yuan, Zhiming Wang, Bairen Yi, Xin Liu, Yong Cui, and Tong Yang. KeepKV: Achieving periodic lossless KV cache com-pression for efficient LLM inference. In AAAI , pages 33259– 33267, 2026. [35] Harsh Trivedi, Niranjan Balasubramanian, Tushar Khot, and Ashish Sabharwal. MuSiQue: Multihop questions via single-hop question composition. TACL , 10:539–554, 2022. [36] Zhongwei Wan, Xinjian Wu, Yu Zhang, Yi Xin, Chao-fan Tao, Zhihong Zhu, Xin Wang, Siqi Luo, Jing Xiong, Longyue Wang, and Mi Zhang. D2O: Dynamic discrimi-native operations for efficient long-context inference of large language models. In ICLR , 2025. [37] Zheng Wang, Boxiao Jin, Zhongzhi Yu, and Minjia Zhang. Model tells you where to merge: Adaptive KV cache merg-ing for LLMs on long-context tasks. arXiv 2407.08454 ,2024. [38] Wikimedia Foundation. Wikimedia downloads. https: //dumps.wikimedia.org , 2023. English Wikipedia, dump of 2023-11-01. [39] Haoning Wu, Dongxu Li, Bei Chen, and Junnan Li. LongVideoBench: A benchmark for long-context inter-leaved video-language understanding. In NeurIPS , 2024. [40] Shunlong Wu, Hai Lin, Shaoshen Chen, Tingwei Lu, Yongqin Zeng, Shaoxiong Zhan, Hai-Tao Zheng, and Hong-Gee Kim. SemantiCache: Efficient KV cache compression via semantic chunking and clustered merging. arXiv preprint arXiv:2603.14303 , 2026. [41] Guangxuan Xiao, Yuandong Tian, Beidi Chen, Song Han, and Mike Lewis. Efficient streaming language models with attention sinks. In ICLR , 2024. [42] An Yang, Anfeng Li, Baosong Yang, Beichen Zhang, Binyuan Hui, Bo Zheng, et al. Qwen3 technical report. arXiv preprint arXiv:2505.09388 , 2025. [43] Senqiao Yang, Yukang Chen, Zhuotao Tian, Chengyao Wang, Jingyao Li, Bei Yu, and Jiaya Jia. VisionZip: Longer is better but not necessary in vision language models. In 
+
+CVPR , pages 19792–19802, 2025. [44] Yanlai Yang, Zhuokai Zhao, Satya Narayan Shukla, Aashu Singh, Shlok Kumar Mishra, Lizhu Zhang, and Mengye Ren. StreamMem: Query-agnostic KV cache memory for stream-ing video understanding. arXiv preprint arXiv:2508.15717 ,2025. [45] Zhilin Yang, Peng Qi, Saizheng Zhang, Yoshua Bengio, William Cohen, Ruslan Salakhutdinov, and Christopher D. Manning. HotpotQA: A dataset for diverse, explainable multi-hop question answering. In EMNLP , 2018. [46] Jian Yuan, Ziwei He, Haoli Bai, Jingwen Leng, and Bo Jiang. WeightedKV: Attention scores weighted key-value cache merging for large language models. In IEEE Inter-national Conference on Acoustics, Speech and Signal Pro-cessing (ICASSP) , 2025. [47] Amir Zandieh, Insu Han, Vahab Mirrokni, and Amin Kar-basi. SubGen: Token generation in sublinear time and mem-ory. arXiv preprint arXiv:2402.06082 , 2024. [48] Yuhang Zhan, Lisi Chen, and Shuo Shang. ResKV: Recon-structing omitted attention contributions for fixed-budget KV cache compression. arXiv preprint arXiv:2607.29591 , 2026. [49] Yuxin Zhang, Yuxuan Du, Gen Luo, Yunshan Zhong, Zhenyu Zhang, Shiwei Liu, and Rongrong Ji. CaM: Cache merging for memory-efficient LLMs inference. In ICML ,pages 58840–58850, 2024. [50] Zhenyu Zhang, Ying Sheng, Tianyi Zhou, Tianlong Chen, Lianmin Zheng, Ruisi Cai, Zhao Song, Yuandong Tian, Christopher R´ e, Clark Barrett, Zhangyang Wang, and Beidi Chen. H2O: Heavy-hitter oracle for efficient generative in-ference of large language models. In NeurIPS , 2023. [51] Ming Zhong, Da Yin, Tao Yu, Ahmad Zaidi, Mutethia Mu-tuma, Rahul Jha, Ahmed Hassan Awadallah, Asli Celikyil-maz, Yang Liu, Xipeng Qiu, and Dragomir Radev. QMSum: A new benchmark for query-based multi-domain meeting summarization. In NAACL , 2021. [52] Junjie Zhou, Yan Shu, Bo Zhao, Boya Wu, Zhengyang Liang, Shitao Xiao, Minghao Qin, Xi Yang, Yongping Xiong, Bo Zhang, Tiejun Huang, and Zheng Liu. MLVU: Benchmarking multi-task long video understanding. In 
+
+CVPR , pages 13691–13701, 2025. 
+
+10 A. Training data 
+
+The learned score is trained to reproduce the attention out-put of the unmerged cache (Eq. (12)), so training needs in-puts but no labels. The data are made in two steps. First, we run the frozen model once over a training input without merging and record the keys, values and queries of every layer. Second, we replay the merging on the recorded keys and values at several thresholds τ , on the same schedule as in evaluation, and store which tokens each merged slot holds. We did not tune the thresholds at which the data are collected: each modality uses one fixed set, given below. A training step draws one input and one threshold, rebuilds the merged cache of that threshold, and compares the attention output of 16 recorded queries over it with their output over the unmerged cache. Each layer is trained on its own, with AdamW (learning rate 10 −3, weight decay 10 −4), a cosine schedule and gradient clipping at 1. No training input is used in evaluation. 
+
+A.1. LLMs 
+
+A training set in the format of LongBench. Long-Bench [4] builds its samples from the test splits of exist-ing datasets. We build a training set in the same way from the training splits of the same datasets (Table 5), follow-ing the construction described in LongBench’s appendix and the format of its samples: the same fields, separa-tors, prompt templates, numbers of in-context examples and class names, so that LongBench’s templates and metrics ap-ply unchanged. Qasper, GovReport and QMSum are taken as released in SCROLLS [33]. MultiFieldQA-en is Long-Bench’s own annotation and has no training split, which leaves 15 of the 16 English datasets. Where LongBench’s construction cannot be repeated on a training split, we take the closest substitute. RepoBench-P has no training split, and its rows are built from the training split of RepoBench-R, whose candidate snippets are the ones RepoBench-P draws on. The files of LCC carry no next line to pre-dict, so each file is cut after a random line, and the next line (at least five characters, not a comment) is the answer. The Wikipedia articles of HotpotQA, 2WikiMultihopQA and MuSiQue and the paragraphs of PassageCount and PassageRetrieval-en are taken from the English Wikipedia dump of 2023-11-01 [38]. The summaries that serve as queries in PassageRetrieval-en are written by Llama-3.1-8B-Instruct with greedy decoding, where LongBench used GPT-3.5-Turbo. Finally, 42 NarrativeQA documents whose text is a different book from the one their summary de-scribes are dropped. 
+
+Length and overlap. The rows are matched in length to LongBench’s samples of the same dataset, counted in to-kens of the templated prompt with the tokenizer of Llama-                                                  
+
+> Dataset Built from LB Ours NarrativeQA NarrativeQA [24] 31,379 35,977 Qasper Qasper [8] 4,726 4,726 HotpotQA HotpotQA [45] 14,318 13,483 2WikiMQA 2WikiMultihopQA [19] 6,359 6,361 MuSiQue MuSiQue [35] 16,185 16,052 GovReport GovReport [20] 8,751 8,782 QMSum QMSum [51] 13,002 11,996 MultiNews Multi-News [10] 2,046 2,046 TREC TREC [26] 6,847 6,853 TriviaQA TriviaQA [21] 11,813 11,833 SAMSum SAMSum [13] 9,443 9,446 PassageCount Wikipedia [38] 15,458 15,474 PassageRetr.-en Wikipedia [38] 12,495 12,495 LCC LCC [16] 2,285 2,285 RepoBench-P RepoBench-R [28] 9,201 9,205 Table 5. The training set of the LLMs: the training split each dataset is built from, and the median prompt length in tokens of Llama-3.1-8B-Instruct in LongBench (LB) and in our set (Ours).
+
+3.1-8B-Instruct. Rows outside the length range of Long-Bench’s samples are dropped, and the rest are drawn in equal numbers from the ten length deciles of LongBench’s samples, up to 1,000 rows a dataset and 15,000 in all. Ta-ble 5 compares the median lengths. Rows whose context or question occurs in a LongBench sample are removed. 
+
+Training prompts. Recording a prompt at all thresholds takes about 0.5 MB a token, so we train on 165 prompts from this set, 11 per dataset. Only rows of at least 2,048 tokens are drawn, since the queries are the last 1,024 tokens of a prompt and only the tokens before them are merged. To cover each dataset’s range of lengths, its rows are sorted by length and split into 11 bins of equal size, and one row is drawn at random from each bin, with one fixed seed. The 165 prompts have 1.93M tokens for Llama-3.1-8B-Instruct, from 2,051 to 63,631 tokens each. Four more prompts, the unselected row nearest the median length of Qasper, Hot-potQA, GovReport and RepoBench-P, are held out to mon-itor training; they are not used to choose a model, and the model after the last step is kept. Qwen3-8B is trained on the same prompts, built with its own chat template and cut in the middle to 31,500 tokens as in its evaluation, 1.87M tokens in all. 
+
+Recording and replay. Each prompt is built as an eval-uation sample, with LongBench’s template and the chat template of the LLM (for Qwen3-8B without thinking), and the instruction before the context is never merged, as in evaluation. One forward pass over the prompt with-out merging records the keys, values and queries of ev-ery layer. The merging is replayed at 15 thresholds, 11 τ = 0 .65 , 0.675 , . . . , 1, on the schedule of Sec. 5.2.1: the prompt enters in chunks of 1,024 tokens, a merge pass fol-lows each chunk, and the newest 1,024 tokens are never merged. The recorded data take about 1 TB for each LLM. 
+
+Training steps. A step draws, uniformly, one pair of a training prompt and a threshold at which the prompt has a merged slot, and 16 query positions among the last 1,024 to-kens of the prompt. These queries attend to the merged slots and the unmerged tokens before them, as the newest tokens do in evaluation. Each layer is trained for 5,000 steps, and the layers are trained independently: 32 for Llama-3.1-8B-Instruct and 36 for Qwen3-8B. 
+
+A.2. MLLMs 
+
+Training videos. We take the training videos from the test split of LongVideoBench [39], whose answers are not re-leased and which shares no video with the validation split we evaluate on. We draw 20 videos at random, with one fixed seed, five from each of its four duration groups (8– 15 s, 15–60 s, 180–600 s and 900–3,600 s); the 753 videos of the validation split fall into these groups in about equal numbers (186, 172, 207 and 188). Each video is used with its first question. The videos last from 10 s to 34 min. 18 are used for training, and 2, both from the 180–600 s group, are held out to monitor training. The answers are not used. 
+
+Recording and replay. The prompt of a video is the one used in evaluation: the text before the video, the frames, sampled as in Sec. 5.1.1 (0.5 fps, at most 64 frames), and the question, ending where the answer starts. One forward pass over the whole prompt records the keys, values and queries of every layer of the language model. The merg-ing is replayed at ten thresholds, τ = 0 .50 , 0.533 , . . . , 0.80 ,on the streaming schedule of the evaluation: the cache grows by one frame for LLaVA-OneVision-7B and by two for Qwen3-VL-8B, whose visual tokens each cover two frames, and a merge pass over all visual tokens follows each step. There is no recent window, and text tokens are never merged, including those between frames (the times-tamps and the vision start and end tokens of Qwen3-VL-8B) and those after the last frame. Besides the cache af-ter the last frame, the replay stores the cache as it is when each of up to eight frames arrives: for a video of 64 frames, one frame in each eighth of the video, and for a shorter one, frames spread evenly from its fourth frame on. The recorded data take 45 GB for LLaVA-OneVision-7B and 69 GB for Qwen3-VL-8B. 
+
+Training steps. A step draws one pair of a training video and a threshold. With probability 0.5, its queries are 16 visual tokens of one of the stored frames, over the cache as it was when that frame arrived; these are queries of the video while it streams in. Otherwise, they are 16 tokens of the question, among the tokens after the last frame and at most the last 196 tokens of the prompt, over the cache after the last frame; these are the queries that produce the answer. Each layer is trained for 10,000 steps, and the layers are trained independently: 28 for LLaVA-OneVision-7B and 36 for Qwen3-VL-8B. 
+
+# B. Video results at all cache sizes                                                                                                                          
+
+> LLaVA-OneVision-7B Qwen3-VL-8B Method LVB MLVU VMME LVB MLVU VMME Full cache 57.6 67.5 57.4 61.8 70.8 66.3
+> 10% of the unmerged cache
+> TOVA 47.6 60.0 48.8 50.6 58.8 56.6 InfiniPot-V 51.8 61.7 53.0 50.3 60.5 57.8 C1 51.5 60.3 52.4 55.7 62.1 59.2 C2 55.2 63.0 53.3 53.1 61.2 60.3 L-C1 (ours) 55.0 64.7 55.7 56.6 65.6 63.3
+> L-C2 (ours) 55.2 64.5 55.4 55.9 65.3 62.8
+> 30% of the unmerged cache
+> TOVA 53.0 63.8 54.1 55.1 64.6 62.6 InfiniPot-V 54.0 66.3 56.2 55.3 68.5 64.7
+> C1 53.8 64.3 54.7 59.4 68.1 63.5 C2 56.8 66.1 56.2 59.1 68.0 63.8 L-C1 (ours) 56.0 66.7 56.7 60.7 69.1 64.3 L-C2 (ours) 57.3 66.7 57.1 60.6 68.9 64.6
+> 50% of the unmerged cache
+> TOVA 55.3 65.1 57.1 57.7 67.7 64.7 InfiniPot-V 55.5 66.5 56.7 59.2 69.7 65.9
+> C1 55.2 65.3 55.8 60.4 69.9 65.0 C2 56.9 66.3 57.5 60.9 69.7 65.7 L-C1 (ours) 56.5 67.4 57.1 61.9 70.3 65.4 L-C2 (ours) 57.2 67.0 57.0 61.6 70.4 65.1 Table 6. Accuracy (%) of every method at 10, 30 and 50% of the unmerged cache, the points of Fig. 3, on LongVideoBench (LVB), MLVU and Video-MME (VMME). The rows at 10% are those of Table 2. The most accurate compressed cache of each column and size is in bold.
+
+Table 6 lists the accuracy of every method at the three cache sizes of Fig. 3. One of L-C1 and L-C2 is the most accurate compressed cache in all six columns at 10%, in five at 30% and in four at 50%. The exceptions are InfiniPot-V on Video-MME with Qwen3-VL-8B at 30 and 50%, and C2 on Video-MME with LLaVA-OneVision-7B at 50%. 
+
+# C. Ablation on video 
+
+Table 7 repeats the ablation of Sec. 5.3 on the MLLMs, at 10% of the unmerged cache. w/o g is run at a threshold that brings its cache to 9.8 to 10.2% of the unmerged one. w/o 12 L-C1 L-C2 Benchmark Full w/o g w/o VC Full w/o g w/o VC                                         
+
+> LLaVA-OneVision-7B
+> LVB 55.0 51.9 54.6 55.2 55.7 54.5 MLVU 64.7 64.2 62.3 64.5 64.2 62.0 VMME 55.7 55.9 53.7 55.4 54.7 53.3
+> Qwen3-VL-8B
+> LVB 56.6 56.8 53.9 55.9 52.8 53.0 MLVU 65.6 64.8 62.0 65.3 62.3 62.0 VMME 63.3 63.1 60.1 62.8 61.3 59.1 Table 7. Ablation of L-C1 and L-C2 on the MLLMs: accuracy (%) at 10% of the unmerged cache, the setting of Table 2, on LongVideoBench (LVB), MLVU and Video-MME (VMME). w/o
+> gand w/o VC as in Table 3. w/o gis run at 9.8 to 10.2% of the unmerged cache; w/o VC is run at the threshold of the full method, and its cache is 7.0 to 7.5%.
+
+VC is run at the same threshold as the full method; its slots then store no factors (Table 1), so its cache is smaller, 7.0 to 7.5%. Without the learned residual, the accuracy is lower in nine of the twelve settings, by 0.2 to 3.1 points. The largest drops are 3.1 points for L-C1 on LongVideoBench with LLaVA-OneVision-7B, and 3.1, 3.0 and 1.5 points for L-C2 on LongVideoBench, MLVU and Video-MME with Qwen3-VL-8B. It is higher in three, by 0.2 to 0.5 points. Without the value correction, the accuracy is lower in all twelve settings, by 0.4 to 3.7 points, at a cache of 7.0 to 7.5% instead of 10%. 13

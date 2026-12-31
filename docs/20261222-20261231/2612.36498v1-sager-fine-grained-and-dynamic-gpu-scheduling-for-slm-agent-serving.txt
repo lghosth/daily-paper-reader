@@ -1,0 +1,541 @@
+Title: SAGER: Fine-Grained and Dynamic GPU Scheduling for SLM-Agent Serving
+
+URL Source: https://arxiv.org/pdf/2612.36498v1
+
+Published Time: Wed, 23 Dec 2026 02:42:29 GMT
+
+Number of Pages: 11
+
+Markdown Content:
+# SAGER: Fine-Grained and Dynamic GPU Scheduling for SLM-Agent Serving 
+
+Hyejung Hwang 1, Jaeyoung Sim 1, Yuhsing Li 1, Ganghyun Kim 1, Chaerim Lim 1, Rathijit Sen 2,Sangming Jung 3, Dongwook Kim 3, Takki Yu 3, Jinkyu Jeong 1, Kwanghyun Park 1,* 
+
+> 1
+
+Yonsei University BDAI Lab, 2Microsoft Gray Systems Lab, 3SK Telecom 
+
+{hyejung.hwang, jaeyoung.sim, yuhsing.li, kgh1030, chaerim.lim }@yonsei.ac.kr, rathijit.sen@microsoft.com, 
+
+{tojsm, kimdw, takki.yu }@sktelecom.com, jinkyu@yonsei.ac.kr, kwanghyun.park@yonsei.ac.kr 
+
+Abstract —Small Language Model (SLM) agents execute com-plex tasks through sequences of language-model invocations whose computational requirements evolve throughout execution. As agent sessions progress from lightweight planning to long-context reasoning, GPU demand shifts accordingly, making static resource allocation increasingly inefficient. Existing serving systems are unable to respond to these runtime changes, resulting in resource imbalance, excessive waiting time, and degraded responsiveness. In this paper, we present SAGER, a fine-grained GPU resource scheduling framework that coordinates request scheduling and GPU resource provisioning for shared-GPU SLM-agent serving. By jointly determining invocation placement and GPU partition allocation, SAGER continuously aligns serving capacity with changing workload demand, reducing resource contention and improving responsiveness. We implement SAGER on Kubernetes using NVIDIA Multi-Instance GPU and evaluate it with state-of-the-art SLMs and agent workloads. SAGER achieves up to 44.9 × lower per-invocation latency while con-sistently meeting latency objectives under dynamic workloads, outperforming static and coarse-grained baselines. 
+
+Index Terms —Small Language Models, Agent serving, Re-source management, QoS, GPU partitioning 
+
+I. I NTRODUCTION 
+
+AI agents are emerging as a key paradigm for automating complex, multi-step tasks across domains such as software engineering, healthcare, and finance [1]–[3]. To complete a user task, an agent decomposes it into multiple dependent language-model invocations [1], [4]. These invocations follow the natural flow of completing a task: the agent decides what to do next (planning), calls a tool—such as a search engine, code interpreter, or external API—when needed and reads the result (tool use), and eventually produces an answer (response synthesis). Many of these invocations are routine, narrowly scoped subtasks—bounded by tool schema, application logic, or structured-output formats—that do not require the full capability of the largest available model. This makes Small Language Models (SLMs) a natural serving target for such invocations [5]–[9]. A recent study of representative open-source agents estimates that specialized SLMs could reliably replace approximately 40–70% of LLM invocations [5]. Mar-ket forecasts point in the same direction: small, task-specific models are expected to be used at least 3× more than general-purpose LLMs by 2027, and the SLM market is projected to grow from $7.8B in 2023 to $20.7B by 2030 [10], [11]. 
+
+> *
+
+Corresponding author. Output Generate patch (1) Planning   
+
+> Agent
+> Parse issue Select diagnostic command
+> SLM Call
+> Run diagnostics Summarize logs and identify cause (2) Tool Use
+> Tool execution
+> (3) Response Generation Input context
+> Task: “Fix Kubernetes deployment failure”
+> Query + Plan
+> Input context grows as plans and tool outputs accumulate
+> + Tool Output
+> Short (~256 tokens) Middle (256~1024 tokens) Long (1024~ tokens)
+> Agent workflow : dependent SLM invocations with growing input context
+> Input context length
+
+Fig. 1: SLM-agent workflow for a Kubernetes debugging task. The task unfolds into dependent SLM invocations whose input context grows as plans and tool outputs accumulate [4], [14], falling into Short, Middle, and Long length classes [15]. In SLM-based agent serving, small per-invocation savings compound across the workflow: each call to a compact SLM consumes less compute and finishes sooner than a call to a larger model, so these gains add up across a task’s many invocations, reducing end-to-end completion time [5], [12]. This compact footprint also benefits deployment: GPUs con-tinue to grow in memory capacity, bandwidth, and compute capability [13], while an SLM occupies only a fraction of a modern device’s resources [5]. Dedicating an entire GPU to a single SLM replica would therefore waste most of its capacity, making shared-GPU serving—colocating multiple SLM replicas on one device—necessary for cost-effective SLM-agent deployment. 
+
+Resource-Partitioned Serving and Its Limitations for SLM Agents. Cluster orchestrators and job schedulers such as Kubernetes [16] and Slurm [17] support shared-GPU serving by partitioning GPU resources across colocated workloads. They typically do so through a fixed GPU resource parti-tioning scheme applied to the cluster before requests arrive: serving instances are deployed over the resulting GPU par-tition layout [18], [19]. During execution, routers perform 
+
+coarse-grained request routing under the implicit assump-tion that replicas of the same service can handle requests uniformly, distributing requests across the available serving replicas [16]. However, the GPU partition layout itself remains fixed throughout execution, making resource provisioning 
+
+static . SLM-agent workloads violate this serving abstraction in two ways. The first is subtask-level heterogeneity : invocations within the same agent task differ in input length and serving re-quirements. Figure 1 illustrates this pattern with an agentic arXiv:2612.36498v1 [cs.DC] 22 Dec 2026 Kubernetes debugging workflow, where dependent invocations grow longer as plans and tool outputs accumulate. Existing routers treat these invocations as interchangeable load, so short latency-sensitive calls can wait behind long-context calls, inflating their queueing delay through head-of-line blocking. For instance, in Figure 1, a Short call such as parse issue —the earliest step of the example agent workflow—can be queued behind a Long call from another session’s response generation. The second is dynamic invocation demand : the distribution of invocation lengths changes over time as agent sessions progress. A static serving pool configured for one workload phase can therefore become mismatched in the next. Replicas provisioned for previously dominant invocation lengths become underutilized, while invocations of the newly dominant lengths experience insufficient capacity, increasing queueing delay. 
+
+Towards Fine-grained, Dynamic Agent Serving. The two limitations above expose a common challenge: queueing delay depends jointly on where invocations are routed and how much 
+
+serving capacity is provisioned for each invocation length class. SLM-agent serving requires jointly adapting request routing and serving-pool provisioning, an approach realized by SAGER. SAGER is a fine-grained, dynamic serving frame-work for SLM agents. It uses an Offline Profiler to map invocation length classes to suitable serving configurations, a Length-aware Router to dispatch each invocation to a matched serving pool, and a MIG Pool Scheduler to reshape the pool as the observed demand changes. 
+
+Novelty and Contributions. To the best of our knowledge, SAGER is the first fine-grained, dynamic serving framework for shared-GPU SLM-agent serving that jointly adapts invo-cation routing and serving-pool composition to the observed invocation stream. Unlike existing systems that rely on coarse-grained routing over a fixed serving pool, SAGER coordinates these two decisions at runtime. The main contributions of this paper are as follows:  
+
+> •
+
+SLM-Agent Serving Formalization (Section III). We formulate shared-GPU SLM-agent serving as a joint queue-management problem where queueing delay de-pends on both invocation routing and serving-pool com-position.  
+
+> •
+
+The SAGER Framework (Section IV). We design and implement SAGER, and release it as open source 1. It combines an Offline Profiler, Length-aware Router, and MIG Pool Scheduler to map tiers, route invocations, and reshape the serving pool as the invocation mix shifts.  
+
+> •
+
+Experimental Evaluation (Section V). Experiments show that SAGER reduces p99 per-invocation response latency by up to 44 .9× over static, coarse-grained base-lines while keeping p99 TTFT nearly flat across short-and long-dominant workload compositions. II. B ACKGROUND AND MOTIVATION 
+
+A. Resource-Partitioned Serving for SLM Agents 
+
+Modern NVIDIA GPUs, such as H100 and B200, provide several mechanisms for sharing a physical GPU across mul-tiple workloads. Two representative mechanisms are NVIDIA Multi-Process Service (MPS) [23] and NVIDIA Multi-Instance GPU (MIG) [24]. MPS allows multiple processes to execute concurrently on the same GPU and can control their compute share, while MIG partitions the GPU into hardware-isolated instances with dedicated compute and memory re-sources. For SLM-agent serving, latency predictability is crit-ical because an agent task consists of dependent invocations, and delay in one invocation can propagate to the end-to-end task latency [14], [25]. We therefore focus on MIG, whose hardware isolation provides a more suitable substrate for colocating latency-sensitive SLM replicas [26], [27]. MIG implements this isolation by dividing a physical GPU into multiple GPU instances. A MIG instance can host an independent model-serving replica, allowing multiple replicas to run concurrently on the same physical GPU. Each MIG instance is created from a hardware-supported profile that fixes its compute and memory allocation. For example, on an H100 94GB GPU, the value before g denotes the number of compute (SM) slices, while the value before gb denotes memory capacity. Thus, 7g.94gb represents the full GPU, whereas 1g.12gb and 3g.47gb provide smaller fractions of its compute and memory. These fractions are discrete: users cannot request an arbitrary GPU fraction, and each physical GPU must be configured using one valid partition layout drawn from the supported profile set [24]. A layout determines how many MIG instances of each size exist on one physical GPU. For example, a layout such as (4 G, 2G, 1G) creates one 4G
+
+instance, one 2G instance, and one 1G instance, while a layout such as (2 G, 2G, 2G, 1G) creates three 2G instances and one 1G instance. Across a cluster, different GPUs may use different layouts; the resulting serving pool is the sum of the instances created by all GPU layouts. Thus, choosing GPU layouts determines the cluster-wide pool composition: how many serving replicas of each MIG size can run concurrently. 
+
+B. Motivation 
+
+MIG-based resource partitioning makes shared-GPU SLM-agent serving practical by providing hardware-isolated parti-tions for colocated replicas. The remaining challenge is that a statically configured partitioned pool fixes the set of serving instances available to the router, even as agent workloads evolve. We now characterize two properties of agent workloads that make coarse-grained routing over such a static resource-partitioned serving pool inefficient: subtask-level heterogeneity 
+
+and dynamic invocation demand .
+
+Subtask-level Request Heterogeneity. A single agent task consists of language-model invocations with widely different input contexts and serving requirements. To characterize this      
+
+> 1https://anonymous.4open.science/r/SAGER 110 100 1000 10 100 1000 10000
+> Frequency ㏙log scale㏚ Input Token Length
+> GSM8K BFCL Single㎿turn BFCL Multi㎿turn
+> Short ㏙㚕256 tokens㏚ Middle ㏙256㚕1024 tokens㏚ Long ㏙1024㚕 tokens㏚
+
+(a) Input-length tier distribution across three agent workloads. 0㚠 20㚠 40㚠 60㚠 80㚠 100㚠 0 1 2 3 4 5 6 7 8 9 10    
+
+> Fraction of Invocations ㏙㚠㏚ Invocation index within session Short Middle Long
+
+(b) Input-length tier composition as agent sessions progress. 0300 600 900 1200 1500 1800 2100 2400 2700 3000     
+
+> Short Long Short Long Short Dominant Long Dominant p99 Latency ㏙ms㏚
+
+(c) p99 latency under short-and long-dominant demand. 
+
+Fig. 2: Agent-workload heterogeneity and dynamic demand in SLM-agent serving. (a) The three analyzed agent workloads [20], [21] span the Short, Middle, and Long input-length tiers used in prior LLM serving work [15]. (b) As agent sessions progress, the input-length tier composition shifts from short-dominant to longer-context-dominant as context accumulates [22]. (c) On a single H100 GPU partitioned into a fixed MIG layout (one 3g.47gb instance serving the Long tier, four 1g.12gb instances serving the Short tier), p99 latency rises when demand shifts between short- and long-dominant workload compositions. heterogeneity, we analyze the input-length distributions of in-vocations from three agent workloads: mathematical reasoning (GSM8K) [21], single-turn tool calling (BFCL single-turn), and multi-turn agentic interaction (BFCL multi-turn) [20]. Fol-lowing the input-length dimension of DynamoLLM’s tiering scheme [15], we classify invocations into three tiers: Short (<256 tokens), Middle (256–1023 tokens), and Long ( ≥1024 tokens). As shown in Figure 2a, these workloads exhibit substantially different input-length distributions and naturally span the Short, Middle, and Long tiers. These tiers also differ in serving requirements: short invocations are latency-sensitive, while longer invocations require larger resource allocations to process longer contexts. As Section I describes, coarse-grained routing treats these heterogeneous invocations as interchangeable load, leading to placement mismatches: short latency-sensitive invocations can queue behind long-context prefills, while long invocations can land on undersized partitions, causing head-of-line blocking. 
+
+Dynamic Invocation Demand. The input-length distribution of an agent session changes over time. As intermediate plans and tool outputs accumulate, later invocations carry longer input contexts and shift toward the Middle and Long tiers. We show this trend using 295 public agent-trace sessions from Hugging Face [22]. Each trace is a session consisting of an ordered sequence of language-model invocations; we group invocations by their position in the session and measure the Short/Middle/Long tier distribution at each invocation index. As shown in Figure 2b, early invocations are mostly Short, whereas later invocations become increasingly Long-heavy as context accumulates. As illustrated in Figure 2c, a fixed GPU partitioning layout cannot absorb shifts between short- and long-dominant workload compositions. When the demand shifts, the now-dominant tier receives too few match-ing instances, so requests queue at that class while instances assigned to the other class are less utilized. This queue buildup inflates p99 latency. Routing alone cannot fix this because it can only choose among instances already present in the current serving pool; it cannot create additional instances of the required MIG size. III. S YSTEM MODEL & P ROBLEM FORMULATION 
+
+This section formalizes shared-GPU SLM-agent serving as a joint queue-management problem. Section III-A first de-fines the request model, serving instance model, and resource model. Section III-B then gives the problem formulation, showing that queueing delay depends on both invocation routing and serving-pool composition. The system model and formulation below use the notation summarized in Table I. 
+
+A. System Model 1) Request Model: We consider an SLM-agent serving system that receives a stream of agent-generated inference requests. Each request ri is characterized by its input token length ℓin  
+
+> i
+
+; after service, it incurs an observed latency Li.Following the motivation in Section II, we use input length as a resource-relevant proxy for serving behavior and classify requests into three length tiers, T = {S, M, L }, corresponding to Short, Middle, and Long invocations, following the length-tier definitions of DynamoLLM [15]. In our implementation, requests with fewer than 256 input tokens are classified as Short, requests with 256–1023 input tokens as Middle, and requests with at least 1024 input tokens as Long. We denote the tier of request ri by ti ∈ T . Requests of tier t share a tier-level latency target τt. Time is divided into control intervals indexed by h. During each interval, the Length-aware Router tracks the observed tier distribution ˆf (h) = [ ˆf (h) 
+
+> S
+
+, ˆf (h) 
+
+> M
+
+, ˆf (h) 
+
+> L
+
+], where ∑︁  
+
+> t∈T
+
+ˆf (h) 
+
+> t
+
+= 1. This distribution summarizes the recent workload mix and is reported to the MIG Pool Scheduler at the end of the interval. 
+
+2) Serving Instance Model: We consider a deployment with a set of compact SLMs selected by an upstream deployment policy. For notation, we write mt for the model associated with tier t in SAGER’s tier-matched serving configuration. The tier-to-size mapping g : T → D assigns each tier t to a preferred MIG size g(t), where D is the set of MIG instance sizes defined in the resource model below. Together, (mt, g (t)) 
+
+defines the serving configuration for tier t. A serving instance is a deployed replica of one such configuration, running model 
+
+mt on one MIG instance of size g(t). Incoming invocations assigned to that serving instance wait in its queue. The Offline TABLE I: Key notations used in Sections III and IV.                                       
+
+> Notation Description
+> t∈ T Request tier drawn from the tier set {S, M, L }
+> k∈ K MIG layout drawn from the valid layout set
+> d∈ D MIG size drawn from the available size set
+> NNumber of physical GPUs in the cluster
+> hIndex of the control interval
+> Dfeas
+> tSLO-feasible MIG sizes for tier tmtCompact SLM associated with tier tg(t)Preferred MIG size selected for tier txt,d Largest SLO-satisfying request rate for tier ton size dτtTier-level latency target
+> πOnline routing policy from invocations to instances
+> ˆf(h)Observed tier distribution in interval h
+> c(h)Pool-composition vector; entry c(h)
+> dcounts size-dinstances
+> nLayout-count vector; entry nkcounts GPUs using layout k
+> It(n, g )Active tier-matched serving instances for tier t, given layout counts nand mapping g
+
+Profiler constructs g before serving and enforces this injectiv-ity when selecting feasible sizes. The resulting configurations 
+
+(mt, g (t)) are fixed over the serving horizon; online control only routes requests over these configurations and changes the number of active instances of each selected size. 
+
+3) Resource Model: We consider a cluster of N homoge-neous GPUs, each supporting MIG partitioning. Let D denote the set of available MIG instance sizes, and let K denote the set of hardware-valid GPU partition layouts supported by the target platform. Each layout k ∈ K denotes a feasible partition combination of one physical GPU. For compact notation, we abbreviate MIG profiles by their compute-slice count: 1G
+
+denotes a one-slice profile, 2G a two-slice profile, and so on. The associated memory capacity is platform-specific; for example, one-slice profiles have different memory suffixes on H100 and B200 GPUs. Our formulation uses the slice-count notation only to represent relative MIG sizes and valid layout combinations, while the actual profile set is determined by the target platform. We encode each layout as a count vector vk =(vkd )d∈D , where vkd is the number of d-sized instances in layout k. For example, when D = {1G, 2G, 3G, 4G, 7G}, the layout k = (4 G, 2G, 1G) is represented as vk = (1 , 1, 0, 1, 0) .Each GPU is configured with exactly one layout, while differ-ent GPUs in the cluster may use different layouts. We therefore represent the cluster-wide deployment by the number of GPUs assigned to each layout. Let n(h) 
+
+> k
+
+be the number of GPUs configured with layout k during control interval h. We collect these counts into the layout-count vector n(h) = ( n(h) 
+
+> k
+
+)k∈K .The resulting MIG pool composition is 
+
+c(h) 
+
+> d
+
+=∑︂ 
+
+> k∈K
+
+n(h) 
+
+> k
+
+vkd , ∀d ∈ D .
+
+The pool composition vector c(h) = (c(h) 
+
+> d
+
+)d∈D remains fixed within interval h. Given the tier-to-size mapping g, tier 
+
+t’s preferred serving pool consists of the c(h) 
+
+> g(t)
+
+active serving instances of size g(t).
+
+B. Problem Formulation 
+
+An agent session completes through dependent SLM in-vocations, so delay at individual invocations accumulates into user-visible session latency. SAGER therefore formulates serving at the invocation level and optimizes over the request stream R served during a horizon. Each invocation latency is Li = Wi + Si, where Wi is the queueing delay before service begins and Si is the service time, i.e., the non-queueing inference time spent on the serving instance. SAGER does not optimize the inference execution time online. Instead, before serving begins, the Offline Profiler selects the MIG sizes whose profiled serving behavior satisfies each tier’s latency SLO. We denote this offline-determined feasible set by 
+
+Dfeas  
+
+> t
+
+and defer its construction to Section IV-B. The online optimization therefore focuses on minimizing the queueing component Wi.For readability, we omit the control-interval index h and formulate the joint serving objective in (1) as minimizing aggregate queueing delay, where the routing policy π deter-mines which serving instance queue each invocation joins and the layout-count vector n determines the composition of the serving pool: 
+
+min  
+
+> π, n
+
+∑︂ ri∈R 
+
+Wi(g, π, n, r i) (1) s.t. π(ri) ∈ I ti (n, g ), ∀ri ∈ R , (2) 
+
+cd =∑︂ 
+
+> k∈K
+
+nkvkd , ∀d ∈ D , (3) ∑︂ 
+
+> k∈K
+
+nk = N, nk ∈ Z≥0, (4) Here, Iti (n, g ) denotes the active tier-matched serving instances eligible to serve tier ti: g fixes its preferred size 
+
+g(ti), and n fixes how many instances of that size are active; cd denotes the number of provisioned size-d instances. Constraints (2)–(4) respectively restrict each invocation to an eligible instance, define the pool composition induced by the chosen layouts, and bound the deployment to N hardware-valid layouts. The mapping g is fixed by the Offline Profiler before online serving, so the online problem optimizes routing and layout counts given this fixed mapping. IV. S YSTEM DESIGN 
+
+A. System Overview 
+
+To address the shared-GPU SLM-agent serving problem formulated in Section III-B, we designed SAGER, a frame-work for routing and provisioning SLM-agent invocations on MIG-partitioned GPUs. Figure 3 shows its three cooperative components, which operate at different timescales. The Offline Profiler (Section IV-B) runs once before serving and maps each request tier to its preferred MIG size. At runtime, the 
+
+Length-aware Router (Section IV-C) classifies each invocation by input length, dispatches it to the preferred serving pool, and tracks the observed tier distribution. The MIG Pool Scheduler 
+
+(Section IV-D) consumes this summary and, when the mix has shifted, re-partitions GPUs and redeploys the affected replicas. Together, these components close the loop between observed invocation demand and the MIG serving layout. The components below use the notation summarized in Table I. MIG 1G GPU Instance Pool MIG 2G GPU Instance Pool MIG 3G GPU Instance Pool MIG 7G GPU Instance Pool    
+
+> MIG Pool Scheduler
+> MIG 4G GPU Instance Pool
+> Demand Monitor
+> Load-aware Dispatcher
+> Request Path Control Path
+> Agentic Invocation
+> MIG Capacity Profiler Compact-SLO-feasible MIG Selector
+> Length-aware Router Offline Profiler
+> Offline Path
+> Scale Adaptive Solver
+> Kubernetes Cluster
+> SAGER
+> SLM Deployment Policy
+> MIG Manager Pod
+> Prompt Endpoint & Request Per tier demand ILP Result Per tier Model Weight Tier-Size Mapping MIG Reconfiguration & Redeploy
+> Length Classifier MIG Layout Reconciler
+
+Fig. 3: SAGER’s three main components and their integration with a Kubernetes-based serving framework. 
+
+B. Offline Profiler 
+
+The Offline Profiler determines the MIG size to use for each request tier before serving begins. It profiles candidate MIG sizes for each tier, filters out sizes that cannot meet the tier’s latency target, and fixes the preferred tier-to-size mapping used by the Length-aware Router and MIG Pool Scheduler at runtime. 
+
+1) Problem Definition: The core task of the Offline Profiler is to select one preferred MIG size for each request tier. Recall from Section III-B that Dfeas  
+
+> t
+
+denotes the MIG sizes that can serve tier t while meeting its latency target. Among these fea-sible sizes, the Offline Profiler selects a compact SLO-feasible MIG size for each tier while keeping preferred serving pools distinct across tiers. Choosing compact SLO-feasible sizes preserves each tier’s profiled latency-SLO feasibility while leaving more GPU capacity for the MIG Pool Scheduler to instantiate additional replicas when a tier becomes overloaded. The resulting tier configuration, consisting of the assigned model mt and preferred MIG size g(t), is then fixed during online serving. 
+
+2) Feasible-Set Construction: To construct Dfeas  
+
+> t
+
+and select the preferred tier-to-size mapping g, SAGER runs the Offline Profiler once before serving. The Offline Profiler uses synthetic or replayed requests whose input lengths follow the tier definitions. For each tier t and candidate MIG size d, the Profiler deploys the tier model mt on a size-d MIG instance and measures the largest request rate it can sustain while meeting the tier SLO. It evaluates Niter arrival-rate points sampled from [λmin , λ max ], where λ denotes the request rate sent to that instance. Each rate point is run after warm-up and evaluated using steady-state p99 TTFT. Following DynamoLLM’s tier-level SLO convention [15], we use p99 TTFT targets τS /τ M /τ L = 250 /400 /2000 ms. The largest offered rate whose p99 TTFT remains within τt is recorded as the per-instance capacity xt,d , along with the in-flight concurrency observed at that knee, which later serves as the Length-aware Router’s saturation threshold θj (Section IV-C); sizes that cannot host mt or cannot meet the tier SLO are excluded from Dfeas  
+
+> t
+
+.After constructing Dfeas  
+
+> t
+
+, the Offline Profiler selects a com-pact SLO-feasible MIG size for each tier. When multiple tiers would otherwise select the same size, it assigns tiers in ascending model-size order to keep preferred serving pools distinct. This keeps g injective, so each tier has a distinct preferred serving pool for routing and provisioning. The measured capacities xt,d are used offline to construct Dfeas 
+
+> t
+
+and select g; at runtime, the Length-aware Router and MIG Pool Scheduler use the resulting tier-to-size mapping. 
+
+C. Length-aware Router 
+
+The Offline Profiler fixes which MIG size each tier should prefer, but routing must still react at per-invocation timescale. The Length-aware Router is the online control point that enforces the tier-to-size mapping at per-invocation timescale and dispatches each request to a low-load replica within its tier-matched pool. 
+
+1) Problem Definition: Within a control interval h, the pool composition c(h) and the tier configuration (mt, g (t)) are fixed. The Length-aware Router’s core task is to implement an online policy π that maps each incoming request to one active serving instance in its tier-matched pool, π(ri) ∈ I ti (n(h), g ),as in Section III-B. Because each tier is served by the fixed configuration (mt, g (t)) , the Length-aware Router does not change the model or MIG size assigned to a request; it only selects among active replicas in the corresponding tier-matched pool. 
+
+2) Routing Policy: Because routing sits on the per-request critical path (a μs-scale budget), the Length-aware Router uses a lightweight greedy policy based on the current in-flight load of each replica. We say that an instance j is saturated when its in-flight load qj reaches the profiled SLO-knee threshold 
+
+θj . The Length-aware Router instantiates π as follows: it classifies ri by input length ℓin  
+
+> i
+
+, identifies the tier-matched pool for ti, and dispatches ri to the least-loaded non-saturated instance ( arg min j qj subject to qj < θ j ) within that pool, incrementing a per-tier counter Ati . At each interval boundary, the Length-aware Router reports the observed tier distribution 
+
+ˆf (h) = [ AS , A M , A L] /∑︁ t At to the MIG Pool Scheduler and resets the counters, providing the compact workload summary that drives provisioning (Section IV-D). 
+
+D. MIG Pool Scheduler 
+
+While the Length-aware Router reacts to each invocation, it cannot change the serving instances created by the current MIG layout. As sessions progress, the tier mix can shift, overloading one preferred pool while others remain underuti-lized. The MIG Pool Scheduler periodically reshapes the MIG serving pool so that tier-matched serving capacity follows the observed Short/Middle/Long invocation mix while avoiding unnecessary GPU reconfiguration. 
+
+1) Problem Definition: The core task of the MIG Pool Scheduler is to revise the MIG-pool composition at each con-trol interval according to the observed Short/Middle/Long tier mix. Directly minimizing the aggregate queueing delay ∑︁ i Wi
+
+would require future arrivals and exact queue dynamics. The MIG Pool Scheduler therefore uses the mismatch between each tier’s provisioned instance count and the instance count proportional to the observed request distribution as a tractable proxy for queueing pressure: a tier that is under-provisioned relative to its observed request share is the one most likely to see requests queue up. At the end of interval h, the Length-aware Router reports the observed tier distribution ˆf (h). The MIG Pool Scheduler chooses the next MIG layout, which induces the next pool composition c(h+1) . For tier t, the candidate layout actually gives it c(h+1)  
+
+> g(t)
+
+preferred instances. If the pool were instead split in proportion to the observed request mix, tier t would get ˆf (h)
+
+> t
+
+∑︁ t′∈T c(h+1)  
+
+> g(t′)
+
+preferred instances. The resulting provisioning mismatch is 
+
+γ(c(h+1) , ˆf (h)) = max 
+
+> t∈T
+
+⃓⃓⃓⃓⃓ c(h+1)  
+
+> g(t)
+
+− ˆf (h)
+
+> t
+
+∑︂ t′∈T 
+
+c(h+1) 
+
+> g(t′)
+
+⃓⃓⃓⃓⃓ . (5) A smaller provisioning mismatch γ means that the preferred-instance counts in the next pool are closer to the counts implied by the observed invocation mix. When γ = 0, every tier receives exactly the number of preferred instances implied by its observed request share. The MIG Pool Scheduler minimizes this provisioning mismatch while penalizing unnecessary MIG reconfiguration. 
+
+2) Adaptive Pool Provisioning: To compute the next MIG layout, the MIG Pool Scheduler solves a pool-provisioning problem at each control interval. Given the current layout-count vector ncur = n(h), the observed tier distribution ˆf (h),the valid MIG layout set K, and the tier-to-size mapping g,the goal is to choose a candidate layout-count vector n for interval h+1 . Because each physical GPU must be configured with one valid MIG layout, the MIG Pool Scheduler chooses layout counts rather than an arbitrary instance pool; as in Section III-A, a candidate vector n induces cd =∑︁ k∈K nkvkd 
+
+for each d ∈ D . To account for layout changes, zk counts how many GPUs keep layout k across the interval boundary, and ∆ = N −∑︁ k∈K zk is the number of GPUs that must be repartitioned. We formulate this layout-selection task as an Integer Linear Programming (ILP) problem. The objective in (6) minimizes the provisioning mismatch defined in (5), denoted by γ, while penalizing GPU repartitioning through 
+
+∆. The complete formulation is as follows: 
+
+minimize γ + μ · ∆ (6) 
+
+subject to: ∑︂ 
+
+> k∈K
+
+nk = Ncd =∑︂ 
+
+> k∈K
+
+nkvkd , ∀d ∈ D 
+
+γ ≥ cg(t) − ˆf (h)
+
+> t
+
+∑︂ t′∈T 
+
+cg(t′), ∀t ∈ T 
+
+γ ≥ − (︄ cg(t) − ˆf (h)
+
+> t
+
+∑︂ t′∈T 
+
+cg(t′))︄ , ∀t ∈ T 
+
+zk ≤ nk, zk ≤ ncur  
+
+> k
+
+, ∀k ∈ K 
+
+∆ = N −∑︂ 
+
+> k∈K
+
+zk
+
+nk ∈ Z≥0, z k ∈ Z≥0, γ ≥ 0.
+
+In this formulation, nk is the number of GPUs assigned to MIG layout k, and cd is the resulting number of size-d MIG instances. The constraints fix the GPU budget, induce the can-didate pool composition, linearize the maximum absolute pro-visioning mismatch, and charge repartitioned GPUs through zk
+
+and ∆. The objective minimizes this provisioning mismatch while penalizing reconfiguration by μ per repartitioned GPU. 
+
+Scalable Solving Strategy. The exact per-GPU assignment space is |K| N , but the objective depends only on the layout-count vector n. This reduces the search space to (︃ 
+
+N + |K| − 1
+
+|K| − 1)︃ .
+
+For small clusters, SAGER exhaustively enumerates this re-duced space and returns the optimal solution. For medium clusters, it invokes an ILP solver with a strict time budget. For large clusters, it applies a Largest Deficit First heuristic that greedily selects layouts reducing the most under-provisioned preferred MIG size, with a tie-breaking preference for layouts already in use. V. E VALUATION 
+
+In this section, we evaluate SAGER on real MIG hardware. After describing the setup (Section V-A), we measure end-to-end serving performance under skewed workload composi-tions with different input-length distributions (Section V-B), and evaluate the contribution of each system component (Section V-C, Section V-D). We further examine scalability, performance under uniform traffic, and system overhead (Sec-tion V-E–Section V-G). Our key findings are summarized as follows.  
+
+> •
+
+SAGER reduces p99 per-invocation response latency by up to 44 .9× over coarse-grained routing on static serv-ing pools, while keeping p99 TTFT nearly flat across workload compositions with different input-length distri-butions.  
+
+> •
+
+Component-level studies validate the intended role of each design: the Offline Profiler keeps SLO attainment near 100% under overload, while the Length-aware Router and MIG Pool Scheduler together reduce p99 TTFT by about 60 × and response latency by about 13 ×
+
+at high skew.  
+
+> •
+
+SAGER scales with the available GPU budget: larger clusters provide more valid MIG-layout combinations, allowing the MIG Pool Scheduler to match the observed workload composition more closely. 
+
+A. Experimental Setup 
+
+Hardware Specifications. We use two testbeds. Unless oth-erwise noted, experiments run on an 8-GPU B200 single server with 72 CPU cores; Offline Profiler characterization (Section V-C) and overhead analysis (Section V-G) run on a separate 2-GPU H100 single server with 64 CPU cores. 
+
+Models. We use three state-of-the-art, publicly available com-pact SLMs in the evaluation: SmolLM2-1.7B [28], NVIDIA Nemotron-H 4B [29], and Salesforce xLAM-2-8B [30]. These 0200 400 600 800 p99 TTFT ㏙ms㏚  FullGPU㚉RR OptSta㚉RR SAGER 20000 10000 5000 2000 400 200 0 Short Short Short Short Short Short Long Long Long Long Long Long Low Skew Medium Skew High Skew Low Skew Medium Skew High Skew 
+
+> Short Dominant Long Dominant
+
+(a) TTFT of SAGER and the baselines across varying workload skews. 02500 5000 7500 10000 12500 15000                
+
+> p99 Latency ㏙ms㏚
+> Short Short Short Short Short Short Long Long Long Long Long Long Low Skew Medium Skew High Skew Low Skew Medium Skew High Skew
+> Short Dominant Long Dominant
+> 30000 20000 10000 7500 5000 2500 0
+
+(b) Per-invocation response latency of SAGER and the baselines across varying workload skews. 
+
+Fig. 4: End-to-end serving results under short- and long-dominant tier demand on the physical 8-GPU B200 testbed: (a) p99 TTFT and (b) p99 per-invocation response latency for SAGER versus static baselines. Low/medium/high skew increase the dominant tier’s share from 40% to 60% and 80% at a fixed total arrival rate. models form the deployed SLM replica set used by all systems. For length-aware configurations, the models instantiate the Short, Middle, and Long tier configurations, respectively. 
+
+Workloads. We construct the serving request stream from agent-workload invocations aligned with the three input-length tiers: GSM8K [21] for Short reasoning, BFCL single-turn [20] for Middle tool calling, and BFCL multi-turn [20] and SWE-style workloads [31] for Long agentic requests. Since these datasets do not provide production arrival times, we synthesize arrivals for requests ri ∈ R using Poisson processes with varying request rates, as detailed in Section V-B. 
+
+Baselines. All systems use vLLM [32] as the SLM serving backend; the baselines differ in GPU sharing and routing policy. Round-robin baselines do not use this tier-matched dispatch; they route over the static serving pool as interchange-able endpoints. 
+
+FullGPU+RR. This scheme uses vLLM’s software-level GPU sharing: multiple vLLM replicas are colocated on each unpartitioned GPU by capping each instance’s GPU mem-ory with --gpu-memory-utilization , and requests are routed using round-robin. 
+
+OptSta+RR. Following prior MIG-based serving stud-ies [33], this scheme selects a static MIG layout offline, deploys one serving replica per MIG instance, and routes requests using round-robin. For a conservative comparison, OptSta+RR enumerates valid single-GPU MIG layouts and applies the best layout uniformly across all GPUs for each evaluation trace. 
+
+B. End-to-End Serving Performance 
+
+Short- and Long-Dominant Workload Compositions. Fol-lowing recent agent-serving evaluation practice [34], requests arrive as independent Poisson processes for the Short, Mid-dle, and Long tiers. Each macro run lasts 10 minutes with 
+
+λtotal = 120 requests per second. We use short- and long-dominant workload compositions to emulate control intervals where active sessions are dominated by early short invocations or later long-context invocations. Low, medium, and high skew use per-tier ratios of 4:3:3, 6:2:2, and 8:1:1, respectively; the largest share is assigned to the Short tier in short-dominant runs and to the Long tier in long-dominant runs. These com-positions stress the queue imbalance introduced in Section II: one tier’s pool becomes overloaded while other pools remain lightly loaded. 
+
+TTFT. As shown in Figure 4a, SAGER consistently reduces p99 TTFT, measured from invocation arrival to the first generated token. Since TTFT includes the time an invocation waits before service begins, it serves as an observable proxy for queueing delay at the selected serving instance. Because queueing delay grows super-linearly near saturation, p99 TTFT exposes the overloaded pools that dominate the aggregate queueing objective in Equation 1. SAGER keeps TTFT nearly flat across both workload compositions: Short-tier TTFT stays within 38–44 ms, and Long-tier TTFT stays within 161– 233 ms. In contrast, static baselines grow sharply as their fixed pools saturate; under long-dominant skew, SAGER achieves up to 7.9× lower TTFT than FullGPU+RR, while OptSta+RR rises beyond 18 s. This indicates that SAGER avoids queue growth by separating heterogeneous invocations and reshaping capacity before the dominant tier diverges. 
+
+Per-Invocation Response Latency. As shown in Figure 4b, the queueing reduction inferred from TTFT propagates to p99 per-invocation response latency, measured from invocation arrival to completion. Across the evaluated mixes, SAGER improves response latency by 1.7×–6.9× in typical cases and by up to 44 .9× when long-dominant demand makes the static MIG layout mismatch the workload. Even with oracle trace-level layout selection, OptSta+RR can become worse than unpartitioned FullGPU+RR sharing, showing that MIG partitioning helps only when the layout matches demand at runtime. 60 70 80 90 100 100 112.5 125 137.5 150 162.5   
+
+> SLO Attainment ㏙㚠㏚
+> Short Request Rate ㏙req/s㏚
+> OptSta㚉LR MISO㚉LR SAGER
+
+(a) SLO attainment across varying Short-tier request rates. 60 70 80 90 100 15 17.5 20 22.5 25 27.5 
+
+> SLO Attainment ㏙㚠㏚
+> Long Request Rate ㏙req/s㏚
+
+(b) SLO attainment across varying Long-tier request rates. 
+
+Fig. 5: Offline Profiler mapping validation under tier-specific overload on the 2-GPU H100 testbed: total SLO attainment across all tiers as the dominant tier’s request rate increases for (a) Short-tier and (b) Long-tier overload. The remaining tiers are fixed at 5 requests per second. 
+
+C. Offline Profiler Mapping Validation 
+
+This experiment evaluates whether the Offline Profiler’s tier-to-size mapping preserves latency-SLO feasibility while leaving enough GPU capacity for additional replicas under overload. Because this experiment isolates the tier-to-size provisioning decision, we include MISO [33] as a provisioning baseline: MISO also selects MIG partitions using profiled performance information, but it optimizes per-job speedup for a set of co-located jobs rather than tier-level serving capacity under request arrivals. For this component-level study, we compare against OptSta+LR and MISO+LR, where the +LR suffix denotes replacing round-robin with the Length-aware Router while holding the serving pool fixed. OptSta+LR keeps the same static OptSta pool. MISO+LR uses MISO’s MIG-partitioning policy [33] to choose a static MIG layout from profiled performance information, and uses the same Length-aware Router for dispatch. To isolate the tier-to-size mapping from routing policy, all three systems use the same Length-aware Router—unlike the OptSta+RR baseline in Sec-tion V-A—so the comparison isolates provisioning decisions rather than routing policy, and the resulting serving pools are kept fixed throughout the sweep. We sweep the dominant tier’s rate while keeping other tiers at low background load and report total SLO attainment across all tiers, defined as the fraction of all invocations whose TTFT satisfies their tier-level target TTFT ≤ τti [15]. We use τS /τ M /τ L =250 /400 /2000 ms. As shown in Figure 5, SAGER maintains near-100% attainment across both overload sweeps, whereas OptSta+LR and MISO+LR degrade after the overloaded tier’s knee and fall below 70% attainment. MISO+LR optimizes MIG partitions for per-job execution speedup, but it does not provision replicas according to tier-level arrival pressure; once a tier is overloaded, queueing delay continues to grow. By assigning tiers to compact SLO-feasible slices, the Offline 050 100 150 200 250 300 350 400 450 500    
+
+> Low Skew Medium Skew High Skew
+> p99 TTFT ㏙ms㏚
+> OptSta+RR OptSta+LR SAGER
+> 10000 7000 4000 1000 250 200 150 100 50 0
+
+(a) p99 TTFT across varying skew levels. 0500 1000 1500 2000 2500 3000 3500 4000 4500 5000  
+
+> Low Skew Medium Skew High Skew
+> p99 Latency ㏙ms㏚ 15000 10000 5000 3000 2500 2000 1500 1000 500 0
+
+(b) p99 per-invocation response latency across varying skew lev-els. 
+
+Fig. 6: Ablation on the physical 8-GPU B200 testbed across skew levels: (a) p99 TTFT and (b) p99 per-invocation response latency, computed over the combined short-dominant and long-dominant traces for OptSta+RR, OptSta+LR, and SAGER. OptSta+LR isolates the benefit of the Length-aware Router, while SAGER adds the MIG Pool Scheduler. Profiler lets SAGER fit more overloaded-tier replicas within the same GPU budget. 
+
+D. Ablation Study 
+
+To measure incremental component gains, we evaluate three configurations: OptSta+RR, OptSta+LR, and SAGER. OptSta+LR replaces round-robin routing with the Length-aware Router while keeping the static OptSta pool; SAGER further adds the MIG Pool Scheduler. For each skew level, we evaluate the variants under both the short- and long-dominant workload compositions from Section V-B; the plot-ted points summarize the resulting p99 metrics across these two compositions. Figure 6 shows that OptSta+LR reduces TTFT and p99 response latency by steering requests to the least-loaded replica within each tier-matched pool, mitigating head-of-line blocking. The MIG Pool Scheduler further im-proves performance by reshaping the serving pool, reallocating GPU capacity to create additional serving instances for the overloaded tier. This advantage becomes more pronounced as skew increases, where static partitioning increasingly struggles to absorb the shifted demand. At high skew, Figure 6a shows that p99 TTFT drops from 9.56 s with OptSta+RR to 0.16 swith SAGER, while Figure 6b shows p99 response latency dropping from 14 .3 s to 1.07 s. This corresponds to about 60 ×
+
+and about 13 × reductions, respectively, showing that routing and MIG-pool reshaping contribute complementary gains. 
+
+E. Scalability 
+
+This experiment evaluates whether the MIG Pool Scheduler can better match the serving-pool composition to the observed tier mix as the GPU budget increases. Because the goal is to isolate pool-composition matching, all compared systems use length-aware routing; OptSta+LR serves as the static-pool comparison. We use the provisioning mismatch metric 
+
+γ defined in Section IV-D to measure how closely each layout matches the preferred-instance counts implied by the observed tier distribution. We evaluate scalability in two steps. First, we fix the tier-demand distribution and vary the GPU budget from 1 to 128 GPUs, measuring the provisioning mismatch γ without 00.1 0.2 0.3 1 2 4 8 16 32 64 128  
+
+> Provisioning Mismatch ㏙ 𝛾 ㏚Number of GPUs
+> OptSta㚉LR SAGER
+
+(a) Provisioning mismatch across varying numbers of GPUs. 800 900 1000 1100 1200 1300 1400 1500 1 2 4 8
+
+> p99 Latency ㏙ms㏚ Number of GPUs
+
+(b) p99 response latency across varying numbers of GPUs. 
+
+Fig. 7: Scalability with cluster size: (a) provisioning mismatch 
+
+γ under a fixed tier mix and (b) measured p99 response latency on the 8-GPU B200 testbed. 500 2500 4500 6500 8500 60 120 180 240 300 
+
+> p99 Latency ㏙ms㏚ Total Request Rate ㏙req/s㏚
+> FullGPU㚉RR OptSta㚉RR SAGER
+
+Fig. 8: p99 per-invocation response latency under a uniform tier mix measured on the physical 8-GPU B200 testbed. running serving traffic (Figure 7a). Second, we run the cor-responding serving workload on the physical 8-GPU testbed and measure p99 response latency for realizable cluster sizes (Figure 7b). OptSta+LR retains a large provisioning mismatch because its fixed layout cannot track the tier mix. In contrast, SAGER drives the mismatch close to zero as more layouts become feasible; by 128 GPUs, its provisioning mismatch is nearly zero. The measured 8-GPU latency confirms that better pool matching translates into lower response latency within the realizable testbed range. 
+
+F. Load Sensitivity under Uniform Traffic 
+
+We next evaluate the uniform setting, which is most fa-vorable to static provisioning: no tier dominates, and a fixed layout matches the average demand by construction. We sweep the total request rate at equal per-tier rates and measure p99 response latency, isolating the benefit of handling tier-level invocation heterogeneity itself. As shown in Figure 8, both baselines’ p99 response latency grows super-linearly. Because round-robin baselines treat the static serving pool as interchangeable endpoints, they do not maintain tier-separated queues. As a result, heterogeneous invocations can interfere through head-of-line blocking, and this effect compounds as load rises. At the highest offered load, SAGER is up to 29 .9×
+
+faster, widening the sustainable operating range because tier separation lets each pool degrade only at its own profiled capacity knee. In this uniform setting, the benefit comes primarily from the Length-aware Router: no layout adaptation is needed, consistent with Section V-D. 
+
+G. Overhead Analysis 
+
+We report overhead according to how often each component runs. The Offline Profiler runs once before serving. Its tier-size profiling jobs are independent and can run in parallel TABLE II: MIG Pool Scheduler solve time as the number of GPUs N increases. Solve time stays below 30 ms up to 
+
+N =128 .
+
+N Solve Time (ms) Strategy 
+
+2 0.29 Exhaustive 4 1.26 Exhaustive 8 4.4 ILP 16 10.0 ILP 32 25.2 ILP 64 27.8 ILP / Heuristic 128 7.9 Heuristic 
+
+when compatible MIG instances are available. In our H100 testbed, the Offline Profiler constructs the Short/Middle/Long tier-to-size mapping in about 9.8 minutes wall-clock, and a conservative all-pair sweep over three tiers and three MIG sizes is bounded by 20 minutes. Even the upper end is paid entirely before serving begins and accounts for less than 1.4% of a one-day serving window. The Length-aware Router runs on every request, and its tier classification and load lookup remain below 1 μs on the critical path. The MIG Pool Scheduler runs only when the control loop considers pool reshaping. As shown in Table II, its optimization time remains below 30 ms as the number of GPUs scales to N =128 ,even though the profile-count search space grows by several orders of magnitude. The dominant per-reconfiguration cost is physical pool update time: MIG reconfiguration takes 10.14 s and server re-initialization takes about 51 s on average, for a total of 61.14 s. Even if incurred once, this accounts for only 0.07% of a one-day serving window. VI. R ELATED WORK 
+
+SLMs for agentic AI. Compact, specialized SLMs can serve many agent subtasks at lower cost than larger LLMs through targeted fine-tuning, agent-oriented training, tool-use specialization, and domain-specific deployment [5], [8], [9], [30], [35], [36]. These works motivate replacing many agent invocations with compact models, but leave open how the selected SLM replicas should be provisioned and shared on real GPUs. 
+
+LLM Serving over Shared GPUs. Modern serving runtimes such as vLLM [32] and SGLang [37] improve LLM serv-ing with continuous batching and memory management, but treat allocated GPU resources as fixed and do not optimize over partitioned GPUs. Kubernetes [16] and KServe [38] provide general-purpose orchestration, including deployment on MIG instances through GPU-management support [18], but manage deployed replicas rather than individual agent invocations and do not optimize MIG partitioning. MISO [33] and MIGER [39] optimize job placement across MIG instances to improve aggregate throughput, but do not adapt to post-deployment traffic or per-invocation SLO requirements. With-out jointly adapting fine-grained request routing and serving capacity, heterogeneous invocations can still cause head-of-line blocking in shared queues, while time-varying invocation mixes can lead to capacity mismatch. VII. C ONCLUSION 
+
+In this paper, we present SAGER, an SLM-agent serving system for shared, partitioned GPUs that addresses queueing inefficiency from heterogeneous dependent invocations and time-varying tier demand. SAGER combines an Offline Pro-filer, Length-aware Router, and MIG Pool Scheduler to enforce profiled latency-SLO feasibility with tier-to-size mappings, route invocations to tier-matched queues, and reshape the partition pool as observed demand shifts. Experiments on real MIG hardware with three SLMs show that SAGER reduces p99 per-invocation response latency by up to 44 .9× over static, length-agnostic baselines while consistently meeting latency objectives under dynamic workloads. REFERENCES [1] X. Li, “A review of prominent paradigms for LLM-based agents: Tool use, planning (including RAG), and feedback learning,” in 
+
+Proceedings of the 31st International Conference on Computational Linguistics . Abu Dhabi, UAE: Association for Computational Linguistics, jan 2025, pp. 9760–9779. [Online]. Available: https: //aclanthology.org/2025.coling-main.652/ [2] W. Wang et al. , “A survey of LLM-based agents in medicine: How far are we from Baymax?” 2025. [3] H. Ding, Y. Li, J. Wang, and H. Chen, “Large language model agent in financial trading: A survey,” 2024. [4] N. Wadlom, J. Shen, and Y. Lu, “Efficient llm serving for agentic workflows: A data systems perspective,” Proceedings of the ACM on Management of Data , vol. 4, no. 3, pp. 1–29, jun 2026. [5] P. Belcak, G. Heinrich, S. Diao, Y. Fu, X. Dong, S. Muralidharan, Y. C. Lin, and P. Molchanov, “Small language models are the future of agentic ai,” 2025. [6] R. Sharma and M. Mehta, “Small language models for agentic systems: A survey of architectures, capabilities, and deployment trade-offs,” 2025. [7] A. Gupta, B. Thomas, H. Asnani, P. R. Madduru, S. Feroze, S. Subramanian, V. Elango, and M. Gungor, “Small language models (slms) can still pack a punch: A survey (updated 2026),” 2026. [Online]. Available: https://arxiv.org/abs/2501.05465 [8] G. Srivastava, A. Hussain, C. Wang, Y. C. Lin, and X. Wang, “Effgen: Enabling small language models as capable autonomous agents,” in 
+
+Proceedings of the 43rd International Conference on Machine Learning (ICML) , 2026. [9] P. Jhandi, O. Kazi, S. Subramanian, and N. Sendas, “Small language models for efficient agentic tool calling: Outperforming large models with targeted fine-tuning,” arXiv preprint arXiv:2512.15943 , 2025. [10] Gartner, “Gartner predicts by 2027, organizations will use small, task-specific ai models three times more than general-purpose large language models,” https://www.gartner.com/en/newsroom/press-releases/2025-0 4-09-gartner-predicts-by-2027-organizations-will-use-small-task-spe cific-ai-models-three-times-more-than-general-purpose-large-languag e-models, 2025, accessed: 2026-07-17. [11] Grand View Research, “Small language model market size report, 2024– 2030,” https://www.grandviewresearch.com/industry-analysis/small-lan guage-model-market-report, 2024, accessed: 2026-07-17. [12] J. Kim, B. Shin, J. Chung, and M. Rhu, “The cost of dynamic reasoning: Demystifying ai agents and test-time scaling from an ai infrastructure perspective,” in 2026 IEEE International Symposium on High Performance Computer Architecture (HPCA) . IEEE Computer Society, 2026. [13] NVIDIA Corporation, “NVIDIA Vera Rubin Opens Agentic AI Fron-tier,” https://nvidianews.nvidia.com/news/nvidia-vera-rubin-platform, 2026, accessed: 2026-07-16. [14] M. Luo, X. Shi, C. Cai, T. Zhang, J. Wong, Y. Wang, C. Wang, Y. Huang, Z. Chen, J. E. Gonzalez, and I. Stoica, “Autellix: An efficient serving engine for LLM agents as general programs,” 2025. [15] J. Stojkovic, C. Zhang, ´I. Goiri, J. Torrellas, and E. Choukse, “Dynamollm: Designing llm inference clusters for performance and energy efficiency,” in 2025 IEEE International Symposium on High Performance Computer Architecture (HPCA) . IEEE, Mar. 2025, p. 1348–1362. [Online]. Available: http://dx.doi.org/10.1109/HPCA61900 .2025.00102 [16] The Kubernetes Authors, “Kubernetes documentation,” https://kubernet es.io/docs/home/, 2026, accessed: 2026-05-21. [17] SchedMD, “Slurm Workload Manager Documentation,” 2025, accessed on 2026-05-19. [Online]. Available: https://slurm.schedmd.com/docume ntation.html [18] NVIDIA Corporation, “GPU Operator with MIG,” https://docs.nvidia. com/datacenter/cloud-native/gpu-operator/latest/gpu-operator-mig.html, 2026, accessed: 2026-07-16. [19] SchedMD, “gres.conf — Slurm Workload Manager,” https://slurm.sche dmd.com/gres.conf.html, 2026, accessed: 2026-07-16. [20] S. G. Patil, H. Mao, C. Cheng-Jie Ji, F. Yan, V. Suresh, I. Stoica, and J. E. Gonzalez, “The berkeley function calling leaderboard (bfcl): From tool use to agentic evaluation of large language models,” in Forty-second International Conference on Machine Learning , 2025. [21] K. Cobbe, V. Kosaraju, M. Bavarian, M. Chen, H. Jun, L. Kaiser, M. Plappert, J. Tworek, J. Hilton, R. Nakano, C. Hesse, and J. Schul-man, “Training verifiers to solve math word problems,” arXiv preprint arXiv:2110.14168 , 2021. [22] Hugging Face Community, “Agent traces dataset,” https://huggingface. co/datasets?filter=format:agent-traces, 2025, accessed: 2026-07-30. [23] NVIDIA Corporation, “NVIDIA Multi-Process Service Documentation,” https://docs.nvidia.com/deploy/mps/latest/index.html, 2026, accessed: 2026-07-20. [24] ——, “NVIDIA Multi-Instance GPU,” https://www.nvidia.com/en-us/te chnologies/multi-instance-gpu/, accessed: 2026-08-01. [25] C. Lin, Z. Han, C. Zhang, Y. Yang, F. Yang, C. Chen, and L. Qiu, “Parrot: Efficient serving of LLM-based applications with semantic variable,” in 18th USENIX Symposium on Operating Systems Design and Implementation (OSDI 24) , 2024, pp. 929–945. [26] S. Desai and A. Margolin, “Maximize ai infrastructure throughput by consolidating underutilized gpu workloads,” https://developer.nvidia.c om/blog/maximize-ai-infrastructure-throughput-by-consolidating-under utilized-gpu-workloads/, Mar. 2026, accessed: 2026-07-22. [27] J. Villarrubia, L. Costero, F. D. Igual, and K. Olcoz, “A comprehensive evaluation of spatial co-execution on gpus using mps and mig technologies,” The Journal of Supercomputing , vol. 82, no. 4, Feb. 2026. [Online]. Available: http://dx.doi.org/10.1007/s11227-026-08312-z [28] L. B. Allal, A. Lozhkov, E. Bakouch, G. M. Bl´ azquez, G. Penedo, L. Tunstall, A. Marafioti, H. Kydl´ ıˇ cek, A. P. Lajar´ ın, V. Srivastav 
+
+et al. , “Smollm2: When smol goes big–data-centric training of a small language model,” arXiv preprint arXiv:2502.02737 , 2025. [29] A. Blakeman, A. Basant, A. Khattar, A. Renduchintala, A. Bercovich, A. Ficek, A. Bjorlin, A. Taghibakhshi, A. S. Deshmukh, A. S. Maha-baleshwarkar et al. , “Nemotron-h: A family of accurate and efficient hybrid mamba-transformer models,” arXiv preprint arXiv:2504.03624 ,2025. [30] J. Zhang, T. Lan, M. Zhu, Z. Liu, T. Q. Hoang, S. Kokane, W. Yao, J. Tan, A. Prabhakar, H. Chen et al. , “xlam: A family of large action models to empower ai agent systems,” in Proceedings of the 2025 Conference of the Nations of the Americas Chapter of the Association for Computational Linguistics: Human Language Technologies (Volume 1: Long Papers) , 2025, pp. 11 583–11 597. [31] J. Yang, C. E. Jimenez, A. Wettig, K. Lieret, S. Yao, K. Narasimhan, and O. Press, “Swe-agent: Agent-computer interfaces enable automated soft-ware engineering,” Advances in Neural Information Processing Systems ,vol. 37, pp. 50 528–50 652, 2024. [32] W. Kwon, Z. Li, S. Zhuang, Y. Sheng, L. Zheng, C. H. Yu, J. E. Gonzalez, H. Zhang, and I. Stoica, “Efficient memory management for large language model serving with PagedAttention,” in Proceedings of the 29th Symposium on Operating Systems Principles , 2023, pp. 611–626. [Online]. Available: https://doi.org/10.1145/3600006.3613165 [33] B. Li, T. Patel, S. Samsi, V. Gadepally, and D. Tiwari, “Miso: exploiting multi-instance gpu capability on multi-tenant gpu clusters,” in Proceed-ings of the 13th Symposium on Cloud Computing , 2022, pp. 173–189. [34] H. Li, R. He, Q. Mang, Q. Zhang, H. Mao, X. Chen, H. Zhou, A. Cheung, J. E. Gonzalez, and I. Stoica, “Continuum: Efficient and robust multi-turn LLM agent scheduling with KV cache time-to-live,” 2026. [35] W. Wang, Y. Li, L. Jiao, and J. Yuan, “Ro-SLM: Onboard small language models for robot task planning and operation code generation,” in Findings of the Association for Computational Linguistics: ACL 2026 . San Diego, California, United States: Association for Computational Linguistics, jul 2026, pp. 34 436–34 460. [Online]. Available: https://aclanthology.org/2026.findings-acl.1720/ [36] L. E. Erdogan, N. Lee et al. , “Tinyagent: Function calling at the edge,” in Proceedings of the 2024 Conference on Empirical Methods in Natural Language Processing: System Demonstrations , 2024. [37] L. Zheng, L. Yin, Z. Xie, C. Sun, J. Huang, C. H. Yu, S. Cao, C. Kozyrakis, I. Stoica, J. E. Gonzalez, C. Barrett, and Y. Sheng, “SGLang: Efficient execution of structured language model programs,” in Advances in Neural Information Processing Systems , 2024. [Online]. Available: https://mast.stanford.edu/pubs/sglang efficient execution o f structured language model programs/ [38] The KServe Authors, “KServe,” 2026, accessed on 2026-05-19. [Online]. Available: https://github.com/kserve/kserve [39] B. Zhang, S. Li, and Z. Li, “MIGER: Integrating multi-instance GPU and multi-process service for deep learning clusters,” in Proceedings of the 53rd International Conference on Parallel Processing . Association for Computing Machinery, 2024, pp. 504–513.

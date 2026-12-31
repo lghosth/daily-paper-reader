@@ -48,17 +48,17 @@
 <section class="dpr-home-dashboard-card dpr-home-report-card">
   <div class="dpr-home-dashboard-header">
     <div>
-      <span class="dpr-home-dashboard-kicker">2026-12-21 ~ 2026-12-30</span>
+      <span class="dpr-home-dashboard-kicker">2026-12-22 ~ 2026-12-31</span>
       <h3 class="dpr-home-dashboard-title">今日汇总</h3>
     </div>
-    <strong class="dpr-home-dashboard-count">共 21 篇</strong>
+    <strong class="dpr-home-dashboard-count">共 8 篇</strong>
   </div>
   <dl class="dpr-home-dashboard-stats">
     <div class="dpr-home-dashboard-stat"><dt>累计更新</dt><dd>1 次</dd></div>
-    <div class="dpr-home-dashboard-stat"><dt>精读</dt><dd>8</dd></div>
-    <div class="dpr-home-dashboard-stat"><dt>速读</dt><dd>13</dd></div>
+    <div class="dpr-home-dashboard-stat"><dt>精读</dt><dd>0</dd></div>
+    <div class="dpr-home-dashboard-stat"><dt>速读</dt><dd>8</dd></div>
   </dl>
-  <p class="dpr-home-dashboard-body">最近更新：2026-12-30 13:01:22 北京时间<br>状态：成功<br>下次更新：约 2026-12-31 02:30 北京时间（每日 02:30 自动刷新，受排队影响可能延后 0~60 分钟）</p>
+  <p class="dpr-home-dashboard-body">最近更新：2026-12-31 14:12:21 北京时间<br>状态：成功<br>下次更新：约 2027-01-01 02:30 北京时间（每日 02:30 自动刷新，受排队影响可能延后 0~60 分钟）</p>
 </section>
 <section class="dpr-home-dashboard-card dpr-home-brief-card">
   <div class="dpr-home-dashboard-header">
@@ -69,9 +69,7 @@
     <strong class="dpr-home-dashboard-count">AI</strong>
   </div>
   <div class="dpr-home-dashboard-body">
-<p>本期日报精读8篇、速读13篇，共筛选21篇论文，聚焦图Transformer稀疏注意力与多轮工具选择等方向。</p>
-<p>最值得看的是两篇9.0分精读《Asterism》与《SMARTool》，另外，KV缓存复用与多智能体交接也有多篇集中值得关注。</p>
-<p>建议普通读者优先看精读两篇的摘要和实验部分，再按需浏览KV缓存系列速读。</p>
+<p>今日速读8篇论文、精读0篇，重点覆盖KV缓存压缩、扩散策略计算对齐和SLM-Agent的GPU调度三个方向。三篇速读均获6.0分，可优先关注BridgeChain的恒定预算KV缓存恢复与SAGER的细粒度动态GPU调度。建议普通读者先看摘要和实验结论，判断这些方法能否降低自身场景的缓存或调度成本，再决定是否精读全文。</p>
   </div>
 </section>
 <section class="dpr-home-dashboard-card dpr-home-deep-card">
@@ -80,12 +78,12 @@
       <span class="dpr-home-dashboard-kicker">今日累计</span>
       <h3 class="dpr-home-dashboard-title">精读推荐</h3>
     </div>
-    <strong class="dpr-home-dashboard-count">8 篇</strong>
+    <strong class="dpr-home-dashboard-count">0 篇</strong>
   </div>
   <div class="dpr-home-dashboard-body">
-<ul class="dpr-home-dashboard-paper-list"><li><span class="dpr-home-dashboard-paper-title" title="Asterism: 3D Parallel Sparse Attention for Large-Scale Graph Transformers">Asterism: 3D Parallel Sparse Attention for Large-Scale Graph Transformers</span></li><li><span class="dpr-home-dashboard-paper-title" title="SMARTool: Structured Memory-Augmented Retrieval for Realistic Multi-Turn Tool Selection">SMARTool: Structured Memory-Augmented Retrieval for Realistic Multi-Turn Tool Selection</span></li><li><span class="dpr-home-dashboard-paper-title" title="CARTA: Coordinating Session Admission, Context Compaction, and Cache Eviction for Memory-Constrained LLM Agent Serving">CARTA: Coordinating Session Admission, Context Compaction, and Cache Eviction for Memory-Constrained LLM Agent Serving</span></li></ul>
+<p class="dpr-home-dashboard-empty">今日暂无推荐。</p>
   </div>
-  <div class="dpr-home-dashboard-tags"><span class="dpr-home-dashboard-tag">reins <strong>5</strong></span><span class="dpr-home-dashboard-tag">tombkv <strong>2</strong></span><span class="dpr-home-dashboard-tag">dgnn-nas <strong>1</strong></span></div>
+
 </section>
 <section class="dpr-home-dashboard-card dpr-home-skim-card">
   <div class="dpr-home-dashboard-header">
@@ -93,12 +91,12 @@
       <span class="dpr-home-dashboard-kicker">今日累计</span>
       <h3 class="dpr-home-dashboard-title">速读推荐</h3>
     </div>
-    <strong class="dpr-home-dashboard-count">13 篇</strong>
+    <strong class="dpr-home-dashboard-count">8 篇</strong>
   </div>
   <div class="dpr-home-dashboard-body">
-<ul class="dpr-home-dashboard-paper-list"><li><span class="dpr-home-dashboard-paper-title" title="Construct Before You Repair: Surrogate Contexts for Non-Prefix KV Cache Reuse">Construct Before You Repair: Surrogate Contexts for Non-Prefix KV Cache Reuse</span></li><li><span class="dpr-home-dashboard-paper-title" title="KV Revisit --- Write Less, Reuse More on Multi-User Ascend Appliances">KV Revisit --- Write Less, Reuse More on Multi-User Ascend Appliances</span></li><li><span class="dpr-home-dashboard-paper-title" title="AttuneKV: Receiver-Aware KV-Cache Handoff for Efficient Multi-Agent Inference">AttuneKV: Receiver-Aware KV-Cache Handoff for Efficient Multi-Agent Inference</span></li></ul>
+<ul class="dpr-home-dashboard-paper-list"><li><span class="dpr-home-dashboard-paper-title" title="BridgeChain: Online Bridge-Evidence Recovery for Constant-Budget KV Cache Compression">BridgeChain: Online Bridge-Evidence Recovery for Constant-Budget KV Cache Compression</span></li><li><span class="dpr-home-dashboard-paper-title" title="CausalCache: Aligning Computation with Action in Diffusion Policies">CausalCache: Aligning Computation with Action in Diffusion Policies</span></li><li><span class="dpr-home-dashboard-paper-title" title="SAGER: Fine-Grained and Dynamic GPU Scheduling for SLM-Agent Serving">SAGER: Fine-Grained and Dynamic GPU Scheduling for SLM-Agent Serving</span></li></ul>
   </div>
-  <div class="dpr-home-dashboard-tags"><span class="dpr-home-dashboard-tag">reins <strong>9</strong></span><span class="dpr-home-dashboard-tag">tombkv <strong>4</strong></span></div>
+  <div class="dpr-home-dashboard-tags"><span class="dpr-home-dashboard-tag">reins <strong>4</strong></span><span class="dpr-home-dashboard-tag">tombkv <strong>4</strong></span></div>
 </section>
 </div>
 

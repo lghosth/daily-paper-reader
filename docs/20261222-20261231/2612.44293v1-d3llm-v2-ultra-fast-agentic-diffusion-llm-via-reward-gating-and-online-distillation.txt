@@ -1,0 +1,784 @@
+Title: d3LLM-v2: Ultra-Fast Agentic Diffusion LLM via Reward Gating and Online Distillation
+
+URL Source: https://arxiv.org/pdf/2612.44293v1
+
+Published Time: Tue, 29 Dec 2026 06:15:53 GMT
+
+Number of Pages: 23
+
+Markdown Content:
+# d3LLM-v2: Ultra-Fast Agentic Diffusion LLM via Reward Gating and Online Distillation 
+
+Yu-Yang Qian 1 2 Yan-Yu Long 1 2 Lanxiang Hu 3 Shen Nie 4 Chongxuan Li 4 Peng Zhao 1 2 Hao Zhang 3
+
+## Abstract 
+
+Diffusion large language models (dLLMs) have emerged as a promising alternative to autoregres-sive (AR) LLMs, offering potential advantages such as parallel decoding and global context mod-eling. While many efforts have been devoted to improving dLLMs and enhancing their rea-soning capabilities, extending dLLMs to agen-tic settings that involve multiple interaction turns and tackling the inherent accuracy–parallelism trade-off in such long-horizon agentic tasks, re-main underexplored. In this work, we study on-policy training for agentic dLLMs and propose d3LLM-v2 ( Adaptive-Distilled Diffusion Large Language Model ) framework, striking a balance between accuracy and parallelism in long-horizon agentic tasks. (i) We introduce reward-gated agen-tic RL for dLLMs: due to bidirectional attention and parallel decoding, dLLMs are more likely to generate invalid actions or failed tool calls; more-over, ELBO-based KL regularization provides only a coarse approximation, which becomes un-reliable across multi-turn interactions. To address this, we propose validity-based reward gating 
+
+that penalizes invalid actions, paired with im-plicit policy regularization for agentic dLLMs. (ii) 
+
+We further introduce trajectory-based online self-distillation to improve the efficiency of dLLMs in an online manner, where the model serves as its own teacher and learns to reproduce its de-coding outputs in fewer diffusion steps along its own trajectories, guided by an easy-to-hard cur-riculum mechanism. Experiments demonstrate that d3LLM-v2 achieves up to 4.4× speedup of parallelism while maintaining task accuracy. 
+
+> 1
+
+State Key Laboratory for Novel Software Technology, Nan-jing University 2School of Artificial Intelligence, Nanjing Uni-versity 3University of California, San Diego 4Gaoling School of Artificial Intelligence, Renmin University of China. Correspon-dence to: Peng Zhao <zhaop@lamda.nju.edu.cn>, Hao Zhang <haozhang@ucsd.edu>. 
+
+Preprint. December 29, 2026. 
+
+## 1. Introduction 
+
+Diffusion large language models (dLLMs) have emerged as a promising alternative to autoregressive (AR) LLMs. A key advantage of dLLMs is their use of bidirectional attention , which enables capabilities such as parallel de-coding and global context modeling, i.e., features that are not feasible with AR models. Several closed-source dif-fusion models, including Mercury (Khanna et al., 2025), Gemini Diffusion (Google DeepMind, 2025), and Seed Dif-fusion (Song et al., 2025), have demonstrated impressive efficiency, sometimes exceeding 1000 tokens per second. Open-source dLLMs such as LLaDA (Nie et al., 2025) and Dream (Ye et al., 2025) have also attracted growing attention from the community. However, despite these promising ad-vances, the performance of current dLLMs still lags behind that of similarly sized AR models. With the growing interest of the community, many efforts have been devoted to closing this gap from various per-spectives. One line of research improves dLLMs through distillation (Chen et al., 2026a; Zhu et al., 2026b; Dat et al., 2026). Another line adapts AR-style mechanisms to en-hance the quality and efficiency of dLLMs (Fu et al., 2025; Wu et al., 2025; Cheng et al., 2026; Li et al., 2026). Re-cently, reinforcement learning (RL) has been introduced to improve the reasoning ability of dLLMs, with methods such as d1 (Zhao et al., 2025), VRPO (Zhu et al., 2026a), and GDPO (Rojas et al., 2026), demonstrating the effectiveness of RL post-training on single-round reasoning tasks. More recently, several studies have explored dLLMs in agen-tic settings. DLLM-Searcher (Zhao et al., 2026) designs a two-stage post-training pipeline for search agents: agentic SFT followed by agentic VRPO, a preference optimization method that constructs winner/loser trajectory pairs from the model’s rollouts. Zhen et al. (2026) provide an empirical study of dLLM backbones in multi-step agent workflows and identify challenges such as tool-call failures. Very re-cently, LLaDA2.2 (Bie et al., 2026) applies agentic RL with environmental feedback, demonstrating the promising per-formance of agentic dLLMs. However, dLLMs inherently face an accuracy–parallelism trade-off (Qian et al., 2026b), which is amplified in long-horizon tasks, where errors at any step can compound across the trajectory. Existing ap-1arXiv:2612.44293v1 [cs.AI] 28 Dec 2026 d3LLM-v2: Ultra-Fast Agentic Diffusion LLM via Reward Gating and Online Distillation 
+
+proaches primarily focus on improving accuracy without explicitly tackling this trade-off. In this work, we push the accuracy–parallelism frontier of long-horizon agentic dLLMs through on-policy training, which is essential for both sides of the trade-off: the agentic actions that fail and the tokens that can be safely decoded in parallel are both determined by the evolving policy through environment interaction, and thus require training signals that evolve with the policy itself. To this end, we propose d3LLM-v2 framework, which comprises two components: 
+
+(i) reward-gated agentic RL : due to bidirectional attention and parallel decoding, dLLMs are more likely to generate invalid actions or failed tool calls; moreover, ELBO-based KL regularization provides only a coarse approximation, which becomes unreliable across multi-turn interactions; we address these issues with validity-based reward gating that penalizes invalid actions, paired with implicit policy regu-larization to ensure stable updates. (ii) We further propose 
+
+trajectory-based online self-distillation to improve the effi-ciency of agentic dLLMs, where distillation is driven by the model’s own on-policy rollouts: the dLLM generates and records its decoding trajectories through environment inter-action, and learns to reproduce its outputs in fewer diffusion steps. We further introduce an easy-to-hard curriculum that progressively increases the parallelism of agentic dLLMs. We validate d3LLM-v2 on three agentic benchmarks across five foundation models based on SDAR (Cheng et al., 2026) and d3LLM-LLaDA (Qian et al., 2026b), using AUP ( Ac-curacy Under Parallelism ) (Qian et al., 2026b), a metric that jointly measures accuracy and parallelism, as the pri-mary evaluation metric. Experiments show that d3LLM-v2 consistently achieves the highest AUP on different agentic tasks, achieving up to 4.4× speedup of parallelism com-pared to the best existing method, with up to 9.1× higher TPF compared to the AR, while maintaining competitive accuracy. 
+
+Organization. Section 2 introduces the preliminaries. Sec-tion 3 presents our d3LLM-v2 framework. Section 4 reports experimental results, and Section 5 concludes the paper. Due to page limits, related work is deferred to Appendix A and additional experiments are deferred to Appendix B. 
+
+## 2. Preliminaries 
+
+In this section, we introduce the preliminaries. Let πθ de-note a language model policy parameterized by θ. Given an input prompt x, the model generates a response y =(y1, y 2, . . . , y |y|).
+
+Policy Optimization: From AR to dLLM. For AR LLMs, the sequence log-likelihood admits a chain-rule decompo-sition log πθ (y | x) = ∑︁ |y| 
+
+> t=1
+
+log πθ (yt | x, y <t ), which can be computed exactly in a single forward pass. This enables standard policy optimization methods such as PPO (Schul-man et al., 2017) and GRPO (Shao et al., 2024). In particu-lar, GRPO samples a group of responses {y(i)}Gi=1 for each prompt x, assigns each a reward R(i), and maximizes the following objective 
+
+JGRPO (θ) = E[︄ 1
+
+G
+
+> G
+
+∑︂ 
+
+> i=1
+
+1
+
+|y(i)|
+
+> |y(i)|
+
+∑︂ 
+
+> t=1
+
+(︃ 
+
+min (︂ ρ(i)
+
+> t
+
+ˆ︁ A(i),
+
+clip (︁ ρ(i) 
+
+> t
+
+, 1−ε, 1+ ε)︁ˆ︁ A(i))︂ − β KL (︁ πθ ∥πref )︁)︃]︄ ,
+
+where ρ(i) 
+
+> t
+
+≜ πθ (y(i) 
+
+> t
+
+|x, y (i)
+
+> <t
+
+)/π θold (y(i) 
+
+> t
+
+|x, y (i)
+
+> <t
+
+) is the token-level importance ratio, ε is the clipping threshold, πref is a frozen reference policy, and β controls the strength of KL regularization. The advantage is computed via group-wise normalization ˆ︁ A(i) ≜ (R(i) − μg )/σ g , where μg and σg
+
+denote the mean and standard deviation of rewards within the group, respectively. However, extending RL to dLLMs is non-trivial: the it-erative denoising process does not admit such a factor-ization, making the exact computation of log πθ (y | x)
+
+intractable (Zhu et al., 2026a; Zhao et al., 2025). In-stead, existing methods typically rely on the evidence lower bound (ELBO) (Lou et al., 2024; Shi et al., 2024; Ou et al., 2025) as a surrogate for the log-likelihood: 
+
+Bθ (y | x) ≜ Es∼U [0 ,1] Eys∼q(ys|s,y,x ) ℓθ (ys, s, y | x)
+
+≤ log πθ (y | x),
+
+where s denotes the diffusion timestep, ys is the corre-sponding masked sequence with ys,t being its t-th token, 
+
+ℓθ (ys, s, y | x) ≜ 1
+
+> s
+
+∑︁ |y| 
+
+> t=1
+
+1[ys,t =[M] ] log pθ (yt | ys, x ),
+
+q(ys | s, y, x ) is the forward masking process that inde-pendently replaces each response token with the mask to-ken [M] with probability s, and pθ is the learned mask predictor. How to estimate this bound accurately and effi-ciently constitutes the central challenge for RL in dLLMs. 
+
+Single-round RL for dLLMs. Several efforts have been made to address this challenge, differing primarily in how they estimate the log-likelihood. VRPO (Zhu et al., 2026a) adopts a DPO-style (Rafailov et al., 2023) preference op-timization framework and estimates the ELBO via Monte Carlo (MC) sampling with ns timestep samples: ˆ︁ 
+
+B VRPO  
+
+> θ
+
+(y | x) = 1
+
+nsns∑︂ 
+
+> m=1
+
+ℓθ(︁ ys(m) , s (m), y | x)︁ ,
+
+where each s(m) ∼ U [0 , 1] and ys(m) ∼ q(· | s(m), y, x ).VRPO further introduces variance reduction strategies, in-cluding optimal budget allocation across timesteps and an-tithetic sampling between the policy and reference mod-els. ESPO (Ou et al., 2026) also adopts the sequence-level 2d3LLM-v2: Ultra-Fast Agentic Diffusion LLM via Reward Gating and Online Distillation Validity-Based Reward Gating Implicit Policy Regularization for dLLMs  
+
+> Implicit Regularization for dLLMs
+> ELBO estimation for KL
+> !
+> ELBO approx. is unreliable Narrow Clip Remove Ref KL
+
+Online Distillation via Self-Trajectories      
+
+> [M] [M] …[M]
+> Revealed token Masked token
+> …
+> revealed: prediction
+
+Easy-to-Hard Curriculum Mechanism  
+
+> Dual-Clip
+> ×
+> Collect trajectory from teacher
+> Early Stage: Later Stage: fewer masked tokens more masked tokens
+
+(i) Reward-Gated Agentic Reinforcement Learning (ii) Trajectory-based Online Self-Distillation 
+
+> Reward gating
+> ✓
+> valid
+
+×invalid         
+
+> ✓
+> valid
+> Unreliable
+> distilling progresses →
+> dLLM’s parallel decoding: invalid actions
+> [M]
+> [M] [M] [M] [M] <[M] >[M] <search search >
+> invalid
+
+× …
+
+> Self-distillation loss
+
+Figure 1. Overview of our d3LLM-v2 framework. (i) Reward-gated agentic RL gates the rewards by action validity and replaces explicit KL regularization with implicit regularization for stable policy updates. (ii) Trajectory-based online self-distillation trains the model to reproduce its decoding outputs in fewer steps along its own trajectory, guided by an easy-to-hard curriculum to improve the efficiency. 
+
+ELBO framework and further introduces per-token normal-ization of importance ratios and robust KL estimation for stable large-scale training. These methods have demon-strated the effectiveness of RL post-training for dLLMs, but focus exclusively on single-round reasoning tasks. On the other hand, d1 (Zhao et al., 2025) bypasses the ELBO and directly estimates the log-likelihood with a single for-ward pass ∑︁ |y| 
+
+> t=1
+
+log pθ(︁ yt | x′ ⊕ [M] · · · [M] )︁ , where x′
+
+is a randomly masked version of the prompt and the en-tire response is masked. This estimator enables token-level importance ratios and is computationally efficient, but intro-duces bias due to the token-level independence assumption. 
+
+Agentic RL for dLLMs. In agentic tasks, the model no longer produces a single response, but interacts with an environment over multiple turns. For each prompt x,a group of G trajectories {y(i)}Gi=1 is sampled, and each trajectory y(i) = ( a(i)1 , o (i)1 , . . . , a (i)  
+
+> T(i)
+
+, o (i)  
+
+> T(i)
+
+) consists of 
+
+T (i) turns, where the number of turns may vary across trajectories: at turn τ , the model generates an action a(i) 
+
+> τ
+
+and the environment returns an observation o(i) 
+
+> τ
+
+. The outcome reward R(i) is obtained only at the end of the trajectory, and is thus shared by all its turns, which makes credit assignment across turns a central issue in long-horizon agentic setting. Recently, several advances have explored agentic settings for dLLMs. DLLM-Searcher (Zhao et al., 2026) and Zhen et al. (2026) have applied SFT and preference optimization to dLLMs in multi-turn agentic tasks, and LLaDA2.2 (Bie et al., 2026) further applies agentic RL with environment feedback. However, these methods mainly focus on im-proving task accuracy, leaving the accuracy–parallelism trade-off underexplored in agentic settings. In this paper, we present d3LLM-v2, an on-policy training framework for long-horizon agentic dLLMs that consists of reward-gated agentic RL with validity-based reward gating, and implicit policy regularization with trajectory-based online self-distillation. Consequently, d3LLM-v2 jointly improves the accuracy and parallelism of agentic dLLMs. 
+
+## 3. Our Approach 
+
+In this section, we introduce our method, d3LLM-v2, for building an ultra-fast agentic dLLM. 
+
+Motivation. dLLMs inherently face an accuracy– parallelism trade-off (Qian et al., 2026b), and this trade-off becomes even more critical in long-horizon agentic tasks, where errors can compound across the trajectory. In d3LLM-v2, as in Figure 1, we adopt on-policy training, in which dLLMs learn from rollouts generated by the current policy itself, to strike a balance between accuracy and paral-lelism. Specifically, d3LLM-v2 comprises two components: (i) Reward-gated agentic RL. We perform on-policy RL for agentic dLLMs with validity-based reward gating that penalizes invalid actions, paired with implicit pol-icy regularization equipped with narrow clipping and dual-clip, thereby improving accuracy through stable policy updates. (ii) Trajectory-based online self-distillation. After the RL stage, the dLLM further learns to reproduce its own out-puts in fewer steps along its own trajectories, equipped with an easy-to-hard curriculum mechanism, thereby improving efficiency while preserving accuracy. 3d3LLM-v2: Ultra-Fast Agentic Diffusion LLM via Reward Gating and Online Distillation 
+
+3.1. Reward-Gated Agentic Reinforcement Learning 
+
+In this part, we introduce our RL method for agentic dLLMs. Two key challenges arise in this setting: (i) dLLMs decode multiple tokens in parallel within each block, and the lack of step-by-step causal conditioning makes them more likely to produce invalid actions or failed tool calls; and (ii) KL regularization against a reference model, commonly adopted in AR-based RL to stabilize updates, can only be coarsely approximated via the ELBO and becomes unreliable over long multi-turn trajectories. We address these challenges with two complementary techniques. 
+
+Validity-based Reward Gating. Due to bidirectional attention and parallel decoding, dLLMs lack the step-by-step causal conditioning available in AR models, and are more likely to generate structurally invalid actions. In long-horizon agentic tasks, this problem is amplified: a single invalid action wastes an interaction turn and can undermine the entire decision-making chain. To this end, we gate the reward of each turn by the validity of its action ˜︁ 
+
+R(i) 
+
+> τ
+
+= R(i) ·(︁ 1 − λ · 1[︁ a(i) 
+
+> τ
+
+/∈ A ]︁)︁ ,
+
+where a(i) 
+
+> τ
+
+is the action at turn τ of the i-th trajectory, A is the set of valid actions, R(i) is the trajectory reward, 1[·]
+
+is the indicator function, and λ ∈ [0 , 1] controls the gat-ing strength. Intuitively, gating discounts the reward for turns containing invalid actions, assigning them lower credit relative to valid turns within the same group. Since this gating is applied before the group-level advantage normal-ization in Section 2, the advantage of each turn is computed over the gated rewards. As a result, invalid turns tend to receive negative advantages, while valid turns from high-reward trajectories retain positive advantages. Note that without gating, the outcome reward is shared equally across all turns within a trajectory, so an invalid turn in a success-ful trajectory would still receive positive reinforcement. By discounting the reward before normalization, gating shifts invalid turns below the group mean, explicitly pushing the dLLM agent away from generating invalid actions. 
+
+Implicit Policy Regularization for dLLMs. As dis-cussed in Section 2, dLLMs cannot compute the exact log-likelihood log πθ (y | x); only the ELBO Bθ (y | x) ≤
+
+log πθ (y | x) is available as a surrogate. Inspired by VRPO (Zhu et al., 2026a) and ESPO (Ou et al., 2026), we adopt a sequence-level ELBO estimate for policy optimiza-tion. Standard RL methods use a KL penalty KL (πθ ∥πref )
+
+against a reference model to stabilize training. For dLLMs, however, this KL can only be approximated via the ELBO difference, which provides only a coarse estimation. For long-horizon agentic tasks, where the ELBO approximation error accumulates across multiple turns, KL regularization becomes unreliable and may even mislead optimization in the wrong direction. To this end, we introduce implicit policy regularization for agentic dLLMs, replacing the explicit KL penalty. Specifi-cally, inspired by GSPO (Zheng et al., 2025) and Ye et al. (2020), we employ narrow asymmetric clipping (εl, ε h) to-gether with a dual-clip lower bound c to implicitly regularize updates without a reference model. Concretely, we maxi-mize the following objective: 
+
+JRL (θ) = E[︄ 1
+
+G
+
+> G
+
+∑︂ 
+
+> i=1
+
+1
+
+T (i) 
+
+> T(i)
+
+∑︂  
+
+> τ=1
+
+max (︂ min (︁ ρ(i)
+
+> τ
+
+ˆ︁ A(i) 
+
+> τ
+
+,
+
+clip (ρ(i) 
+
+> τ
+
+, 1−εl, 1+ εh)ˆ︁ A(i)
+
+> τ
+
+)︁ , c ˆ︁ A(i) 
+
+> τ
+
+1[ˆ︁ A(i) 
+
+> τ
+
+<0] )︂]︄ ,
+
+where ˆ︁ A(i) 
+
+> τ
+
+≜ (˜︁ R(i) 
+
+> τ
+
+− μg )/σ g is the turn-level advantage, obtained by applying the group normalization in Section 2 to the gated rewards, where μg and σg are computed over the gated rewards of all turns from the G trajectories in the group. Groups with identical rewards (e.g., all trajectories fail) yield zero advantages and thus contribute no gradi-ent; and ρ(i) 
+
+> τ
+
+(θ) ≜ exp (︁[︁ˆ︁ Bθ(︁ a(i) 
+
+> τ
+
+| x, y (i)
+
+> <τ
+
+)︁ −ˆ︁ Bθold (︁ a(i) 
+
+> τ
+
+|
+
+x, y (i)
+
+> <τ
+
+)︁]︁ /|a(i) 
+
+> τ
+
+|)︁ is the turn-level importance ratio. Here, 
+
+y(i) 
+
+> <τ
+
+≜ (a(i)1 , o (i)1 , . . . , o (i) 
+
+> τ−1
+
+) denotes the interaction before turn τ . The importance ratio is narrowly clipped, which discourages overly large policy updates. For turns with negative advantage, the outer max imposes a dual-clip lower bound, preventing unbounded negative updates from large importance ratios. Together with the gated advan-tages that suppress invalid actions, the objective improves long-horizon accuracy through stable policy updates. 
+
+Remark 1 (ELBO Estimation in Importance Ratio) . Note that the importance ratio ρ(i) 
+
+> τ
+
+(θ) also relies on the ELBO estimation. However, this ratio enters the objective mul-tiplicatively, and for a fixed advantage, clipping and dual clipping bound the value of the resulting per-turn objec-tive term, rather than the ratio itself. KL regularization, in contrast, enters the loss additively without any clipping constraint : its estimation error can directly perturb the opti-mization objective, potentially causing training instability or collapse. Note that this boundedness applies to the per-turn objective term, rather than to the gradient of the ELBO estimate or the actual policy distance. 
+
+3.2. Trajectory-based Online Self-Distillation 
+
+In this part, we further improve the efficiency of dLLMs via 
+
+trajectory-based online self-distillation , where the model learns to decode more tokens per forward pass along its own decoding trajectories. 
+
+Online Distillation via Self-Trajectories. The efficiency of dLLMs comes from decoding multiple tokens per for-ward pass. During multi-step denoising, the model denoises 4d3LLM-v2: Ultra-Fast Agentic Diffusion LLM via Reward Gating and Online Distillation 
+
+tokens in a certain order: confident tokens are unmasked early, while uncertain ones are determined later. We refer to this order as the decoding trajectory , formally represented by the decode order dt ∈ { 1, . . . , |y|} for each position t,the order in which token yt is determined. This trajectory provides a natural supervision signal for distillation: by training the model to reproduce its output from an interme-diate state along this trajectory, we teach it to denoise more tokens in fewer denoising steps. Concretely, the current model πθ serves as both teacher and student. During rollout, the model generates a response y via multi-step denoising and records the decode order {dt}|y|
+
+> t=1
+
+.During training, for each block, we sample an intermedi-ate step k ∈ { 1, . . . , |y|− 1} and mask all positions with 
+
+dt > k , forming the masked set Mk = {t : dt > k } and constructing a noisy response ˜︁ y ∈ R |y|:
+
+[˜︁ y] t ={︄ yt if dt ≤ k, 
+
+[M] if dt > k. 
+
+The model is then trained to predict all masked tokens from ˜︁ y using the following self-distillation loss 
+
+Ldistill (θ) = − Ey∼πθ Ek[︄ 1
+
+|Mk|∑︂ t∈Mk
+
+log pθ(︁ yt |˜︁ y, x )︁]︄ .
+
+Unlike previous dLLM distillation methods that rely on trajectories from a fixed teacher or external ground-truth pairs, our distillation is driven entirely by on-policy roll-outs: the decoding trajectories are generated by the current policy through environment interaction and continuously refreshed, so the distillation targets naturally track the evolv-ing policy. Environment success feedback serves as a quality filter—only trajectories that successfully complete the task are distilled, preventing the reinforcement of failed action sequences. This design directly addresses the accuracy– parallelism trade-off: the model learns to decode more to-kens per step on its own environment-verified trajectories, rather than fitting external targets that may mismatch its own decoding distribution. 
+
+Easy-to-Hard Curriculum Mechanism. During distilla-tion, the noise level (mask ratio) controls how many tokens the model must decode in a single forward pass: a higher mask ratio means more positions are re-masked, requiring the model to predict more tokens simultaneously. However, starting with high mask ratios from the beginning leads to unstable training, as the gradient is dominated by difficult high-noise samples. We therefore introduce an easy-to-hard curriculum that progressively increases the mask ratio, enabling the model to gradually learn to decode more tokens per step. Specifically, at distillation step s, the mask ratio is sampled as r ∼ U (︁ rmin , ¯r(s))︁ , and the intermediate step k is chosen such that |Mk| = ⌈r · | y|⌉ , where 
+
+¯r(s) = r0 + min( s/S, 1) · (rmax − r0),
+
+which increases from r0 to rmax over S steps. Early in distillation, the model only needs to decode a few additional tokens per step (low noise); as distillation progresses, it is gradually required to decode more tokens in parallel (high noise), resulting in stable and progressive improvement in parallelism. 
+
+## 4. Experiments 
+
+This section provides the experimental results of our ap-proach. To comprehensively evaluate the effectiveness and efficiency of our d3LLM-v2 framework, 1 we conduct exper-iments across three benchmark datasets and five foundation models, aiming to answer the following research questions: 
+
+Q1. Does d3LLM-v2 improve the accuracy–parallelism trade-off across tasks and model backbones? 
+
+Q2. Is each component of d3LLM-v2 effective, and how much does it contribute to the overall gain? 
+
+Q3. How sensitive is d3LLM-v2 to hyperparameters, and does it stay stable across different settings? 
+
+Experimental setup. We evaluate on three long-horizon agentic tasks: WebShop (Yao et al., 2022) (shopping navi-gation, 15 turns, success rate), Search-R1 (Jin et al., 2025) (retrieval-augmented QA, 4 turns, exact-match accuracy), and ALFWorld (Shridhar et al., 2021) (text-based embodied household tasks, 50 turns, success rate). We evaluate five foundation models based on SDAR (Cheng et al., 2026) and d3LLM-LLaDA (Qian et al., 2026b). The main table reports SDAR-8B ( b ∈ { 4, 8}), SDAR-4B ( b=4 ), and fully bidirectional d3LLM-LLaDA ( b=32 ), where b denotes the decoding block size. Contenders include autoregressive baselines (Qwen3-8B/4B (Yang et al., 2025a) with GRPO training), vanilla dLLMs with prompts, and four dLLM RL methods: d1 (Zhao et al., 2025), BGPO (Lin et al., 2026b), GDPO (Rojas et al., 2026), and ESPO (Ou et al., 2026). We report Acc, TPF, and AUP (Qian et al., 2026b) as the metrics. Due to page limits, details of all five models and additional Search-R1 and ALFWorld results are deferred to Appendix B. 
+
+Implementation details. All experiments are conducted on four NVIDIA B200 GPUs, using FSDP with bfloat16 precision for both training and rollout. We optimize with AdamW (Loshchilov & Hutter, 2019) (weight decay 0.01 ,gradient clipping 1.0), and set the learning rate to 5×10 −7 
+
+> 1Code is available at GitHub: https://github.com/ hao-ai-lab/d3LLM-v2
+
+5d3LLM-v2: Ultra-Fast Agentic Diffusion LLM via Reward Gating and Online Distillation 
+
+for 8B models and 1×10 −6 for 4B models. On WebShop, the rollout group size is 8 and the maximum response length is 768 tokens; on Search-R1, they are 5 and 512 tokens, re-spectively. For agentic RL, we estimate the sequence-level ELBO of each turn with three Monte Carlo samples, where the mask ratio of each sample is drawn uniformly from 
+
+[10 −3, 1] . The reward gating coefficient is λ=1 , the nar-row asymmetric clip range is (εl, ε h)=(3 ×10 −4, 4×10 −4),and the dual-clip lower bound is c=3 . For trajectory-based online self-distillation, we sample four intermediate states per successful trajectory and train with a cross-entropy loss. The easy-to-hard curriculum linearly increases the mask-ratio upper bound from 0.2 to 1.0 over 300 steps, while the lower bound stays fixed at 0.1.
+
+Open-source agentic dLLM training framework. To the best of our knowledge, our d3LLM-v2 is the first open-source framework for on-policy agentic RL training 
+
+of dLLMs. Existing dLLM RL methods are developed and evaluated exclusively on single-round tasks. Recently, DLLM-Searcher (Zhao et al., 2026) extends dLLMs to agentic settings, but adopts offline preference optimization. LLaDA2.2 (Bie et al., 2026) performs on-policy agentic RL for dLLMs, but its training code has not been publicly released. Concretely, we build a dLLM actor/worker stack on top of veRL-agent (Feng et al., 2025b), together with an adapted SGLang (Zheng et al., 2024) rollout interface, enabling existing dLLM RL algorithms to operate in the multi-turn agentic setting. The key adaptation is replac-ing the AR chain-rule log-probability computation with a unified log-likelihood estimation interface for dLLMs, which supports both the one-step token-level estimator of d1 (Zhao et al., 2025) and the sequence-level ELBO estima-tors of BGPO (Lin et al., 2026b), GDPO (Rojas et al., 2026), ESPO (Ou et al., 2026), and our d3LLM-v2, and computes importance ratios accordingly. Besides, we identified a data leakage issue in the origi-nal veRL-agent code repository, where evaluation goals overlap with the training set, and fixed it by a corrected train/evaluation split. As a result, some reported numbers may appear lower than those in prior work that uses the orig-inal (leaked) split. For example, GiGPO (Feng et al., 2025a) reports a WebShop success rate of 66 .1 ± 3.7% for GRPO with Qwen2.5-7B, whereas we obtain 55.2% for GRPO with Qwen2.5-7B under the corrected split. All contenders in our experiments are evaluated under the same fixed split for a fair comparison. 
+
+4.1. Main Results 
+
+Table 1 presents the main WebShop and Search-R1 re-sults. Figure 2(a)–(b) shows the corresponding accuracy– parallelism curves for SDAR-8B ( b=4 ). We highlight three key observations. First, the base dLLMs with task-specific prompts alone perform poorly on both agentic tasks, con-firming that pre-trained dLLMs cannot effectively handle multi-turn decision making without further training. Second, existing dLLM RL methods (d1, BGPO, GDPO, ESPO) sub-stantially improve task accuracy, reaching levels competitive with or even exceeding the size-matched AR baselines in several configurations, but their TPF remains substantially below that of d3LLM-v2, indicating that improved task ac-curacy alone does not fully exploit parallel decoding. Third, our d3LLM-v2 achieves both competitive accuracy and sig-nificantly higher TPF across model–task configurations. By combining reward-gated agentic RL with trajectory-based online self-distillation, d3LLM-v2 attains the highest AUP on both tasks, pushing the accuracy–parallelism frontier beyond all baselines. As shown in Figure 2(a)–(b), the accuracy–parallelism curve of d3LLM-v2 consistently dom-inates those of all contenders. Larger block sizes provide more room for parallelism im-provement through self-distillation. For SDAR-8B on Search-R1, increasing b from 4 to 8 raises the TPF of d3LLM-v2 from 3.295 to 4.212, while accuracy remains similar (41.02% vs. 41.23%). Our framework also works with fully bidirectional dLLMs: with d3LLM-LLaDA (b=32 ), d3LLM-v2 reaches TPF values of 7.611 and 9.081 on WebShop and Search-R1, respectively, and achieves the highest AUP in both settings while maintaining accuracy competitive with the dLLM RL baselines. Together, these results affirmatively answer Q1 : d3LLM-v2 effectively im-proves the accuracy–parallelism trade-off across different tasks, model backbones, and block-size configurations. Due to page limits, more detailed results are deferred to Ap-pendix B. 
+
+4.2. Ablation Study 
+
+To answer Q2 , we conduct an ablation study on SDAR-8B (b=4 ) using WebShop, progressively adding each compo-nent of d3LLM-v2. Table 2 reports the results: the upper half examines the two components of reward-gated agentic RL, while the lower half examines the two components of trajectory-based online self-distillation. 
+
+Reward-gated agentic RL. As shown in Table 2 (up-per), adding implicit policy regularization alone, which re-places explicit KL with narrow asymmetric clipping, im-proves AUP by approximately 9% over the baseline without either component. This confirms the motivation in Sec-tion 3.1: ELBO-based KL regularization is unreliable in multi-turn agentic settings, and removing it in favor of im-plicit clipping-based regularization leads to more stable updates. Adding reward gating on top further improves both Acc and AUP, as invalid actions are turned into negative-advantage examples rather than being reinforced alongside successful trajectories. The combination of both compo-6d3LLM-v2: Ultra-Fast Agentic Diffusion LLM via Reward Gating and Online Distillation Table 1. Main results on WebShop and Search-R1 for SDAR-8B with block sizes b ∈ { 4, 8}, SDAR-4B ( b=4 ), and d3LLM-LLaDA (b=32 ). A CC is the WebShop success rate or the overall Search-R1 exact-match accuracy, TPF is the number of generated response tokens per network forward evaluation, and AUP is Accuracy Under Parallelism; higher is better for all metrics. 
+
+SDAR-8B ( b=4 ) SDAR-8B ( b=8 ) SDAR-4B ( b=4 ) d3LLM-LLaDA ( b=32 )Method ACC ↑ TPF ↑ AUP ↑ ACC ↑ TPF ↑ AUP ↑ ACC ↑ TPF ↑ AUP ↑ ACC ↑ TPF ↑ AUP ↑
+
+Agentic task: WebShop (Yao et al., 2022) Qwen3 (+GRPO) 55.40 1.000 55.40 55.40 1.000 55.40 50.60 1.000 50.60 55.40 1.000 55.40 Vanilla dLLM (+prompt) 3.400 1.447 4.559 1.200 1.552 1.499 4.000 1.267 5.068 0.200 3.961 1.058 d1 50.20 1.550 78.00 46.20 2.188 101.0 45.20 1.678 76.31 26.40 2.643 64.95 BGPO 52.60 1.624 86.56 43.00 1.718 74.30 56.40 1.713 96.80 41.00 2.525 103.3 GDPO 58.00 1.596 93.41 52.40 1.789 87.86 55.40 2.049 111.7 43.80 2.768 121.2 ESPO 53.00 1.494 80.08 48.60 1.724 82.34 47.40 2.002 82.57 40.60 2.863 115.0 
+
+d3LLM-v2 (ours) 57.20 2.944 160.0 49.60 2.846 141.2 54.00 2.873 132.9 40.40 7.611 304.7 
+
+Agentic task: Search-R1 (Jin et al., 2025) Qwen3 (+GRPO) 40.80 1.000 40.80 40.80 1.000 40.80 41.82 1.000 41.82 40.80 1.000 40.80 Vanilla dLLM (+prompt) 32.53 1.242 40.85 17.00 1.304 22.39 26.98 1.213 32.73 19.30 2.494 47.97 d1 40.49 1.358 56.23 34.97 2.442 88.48 37.87 2.125 80.70 29.12 2.629 73.40 BGPO 41.54 1.281 53.60 43.32 1.336 57.97 40.32 1.326 53.68 36.66 2.728 99.73 GDPO 41.69 1.390 58.21 41.36 1.438 59.77 38.62 1.300 50.87 37.83 3.214 120.8 ESPO 42.65 1.306 55.95 42.99 1.391 59.94 40.55 1.354 54.94 37.30 2.944 109.0 
+
+d3LLM-v2 (ours) 41.02 3.295 134.8 41.23 4.212 172.1 42.01 3.051 127.2 36.35 9.081 322.5 50 52 54 56 58 60       
+
+> Accuracy (%)
+> d1 ESPO GDPO BGPO d3LLM-v2 Qwen3-8B
+> 1.0 1.5 2.0 2.5 3.0 3.5
+> Parallelism (TPF, tokens/forward)
+> 34
+> SDAR-8B baseline
+
+(a) 40 41 42 43 44         
+
+> Accuracy (%)
+> d1 ESPO GDPO BGPO d3LLM-v2 Qwen3 -8B
+> 1.0 1.5 2.0 2.5 3.0 3.5
+> Parallelism (TPF, tokens/forward)
+> 32 34
+> SDAR-8B baseline
+
+(b) 0 20 40 60 80 100 120 140  
+
+> Training Step
+> 0.92 0.93 0.94 0.95 0.96 0.97 0.98 0.99 1.00
+> Valid Action Ratio
+> ESPO GDPO d1 BGPO d3LLM-v2
+
+(c) 0 50 100 150 200 250 300  
+
+> Training Step
+> 1.6 1.8 2.0 2.2 2.4 2.6 2.8 3.0
+> TPF (tokens/forward)
+> TPF Success Rate (%)
+> 40.0 45.0 50.0 55.0 60.0 65.0 70.0
+> Success Rate (%)
+
+(d) 
+
+Figure 2. Results with SDAR-8B ( b=4 ). (a) & (b): Accuracy–parallelism curves on WebShop and Search-R1 tasks, respectively; each point corresponds to a decoding confidence threshold, and the curves are quadratic fits for visualization (AUP is computed from the raw points); d3LLM-v2 achieves the best accuracy–parallelism trade-off. (c): Valid action ratio during the RL stage on WebShop, where d3LLM-v2 with reward gating achieves a higher ratio than all baselines. (d): TPF (left axis) and success rate (right axis) during online self-distillation on WebShop, showing parallelism grows steadily while accuracy is preserved (shaded regions denote local rolling ±1 std). 
+
+nents yields the best RL result, improving AUP by over 21% relative to the baseline. Figure 2(c) further supports this find-ing: the variant with reward gating maintains a consistently higher valid action ratio throughout training, confirming that the gating mechanism actively suppresses malformed outputs as described in Section 3.1. 
+
+Trajectory-based online self-distillation. As shown in Table 2 (lower), starting from the full agentic RL checkpoint, adding either self-trajectory masking or easy-to-hard cur-riculum alone substantially improves TPF and AUP, demon-strating that distillation effectively teaches the model to decode more tokens per forward pass. However, using ei-ther component alone incurs a noticeable accuracy drop, because the model encounters difficult high-noise states before it is ready. When both components are combined, the accuracy is largely recovered while TPF remains high, achieving the best AUP with approximately 65% improve-ment over the RL-only variant. This confirms the design in Section 3.2: the self-trajectory provides a natural and faithful supervision signal aligned with the model’s own de-noising behavior, while the easy-to-hard curriculum ensures training stability by exposing the model to progressively harder intermediate states. Figure 2(d) illustrates this pro-cess: during distillation, TPF grows steadily while task accuracy is preserved. Together, these results answer Q2 :each component of d3LLM-v2 contributes meaningfully to the final performance, with agentic RL improving accuracy and self-distillation improving parallelism, jointly striking a balance in the accuracy–parallelism trade-off. 
+
+Combinations of RL and distillation. To further examine the contribution of each stage, Table 3 compares different combinations of RL and distillation methods under the same 7d3LLM-v2: Ultra-Fast Agentic Diffusion LLM via Reward Gating and Online Distillation Table 2. Ablation study on WebShop with SDAR-8B ( b=4 ). We report Acc, TPF, and AUP for each component combination. All variants share the same SFT initialization and training budget. 
+
+Agentic RL Online Distillation WebShop Reward Gating Implicit Regularization Self-Trajectory Easy-to-hard Curriculum ACC ↑ TPF ↑ AUP ↑
+
+53.00 1.494 80.08 
+
+✓ 49.60 1.601 79.41 
+
+✓ 51.80 1.656 87.08 
+
+✓ ✓ 59.80 1.683 96.96 
+
+✓ ✓ 59.80 1.683 96.96 
+
+✓ ✓ ✓ 48.80 2.478 120.8 
+
+✓ ✓ ✓ 48.80 2.862 138.9 
+
+✓ ✓ ✓ ✓ 57.20 2.944 160.0 Table 3. Comparison of different combinations of RL and distilla-tion methods on WebShop with SDAR-8B ( b=4 ). A CC RL denotes the accuracy after the RL stage. RL Distillation ACC RL ACC ↑ TPF ↑ AUP ↑                                   
+
+> d3LLM-v2 None 59.80 59.80 1.683 96.96 d3LLM-v2 Static 59.80 59.60 1.946 112.05 d1 Online 50.20 44.00 3.015 132.66 BGPO Online 52.60 35.20 2.786 97.17 GDPO Online 58.00 47.60 2.847 134.19 ESPO Online 53.00 50.00 3.075 133.81
+> d3LLM-v2 Online 59.80 57.20 2.944 160.0
+
+training budget. (i) Effect of online self-distillation: with the same RL checkpoint of d3LLM-v2, static distillation as in d3LLM, which uses trajectories collected once before distil-lation, only improves TPF from 1.683 to 1.946, whereas our online self-distillation improves TPF to 2.944 and AUP by 43%. (ii) Effect of reward-gated agentic RL: with the same online self-distillation, the RL checkpoints of the baselines suffer clear accuracy drops, whereas our RL checkpoint largely preserves accuracy and achieves 19% higher AUP than the best baseline combination. This is because reward-gated RL suppresses invalid actions before distillation (Fig-ure 2(c)), preserving the task accuracy. These results show that both stages of d3LLM-v2 are necessary to achieve the best accuracy–parallelism trade-off. 
+
+4.3. Hyperparameter Analysis 
+
+To answer Q3 , Table 4 examines the sensitivity of two key hyperparameters on SDAR-8B ( b=4 , WebShop), varying one at a time. We first sweep the reward-gating coefficient 
+
+λ from 0 to 1. As λ increases, Acc improves monotonically, confirming that stronger gating more effectively suppresses invalid actions. The AUP remains stable across intermediate values and reaches its best at λ=1 (full gating), indicating that the method is robust to the choice of λ.We then vary the clip scale κ · (3 × 10 −4, 4 × 10 −4), which controls the width of the asymmetric clipping interval. As 
+
+Table 4. Hyperparameter sensitivity on SDAR-8B ( b=4 , Web-Shop). (i) Reward-gating coefficient λ; (ii) clip scale κ for the asymmetric clipping interval. 
+
+(i) Reward-gating λ (ii) Clip scale κ
+
+0 0.25 0.50 1.00 0.5 1.0 2.0 500 
+
+ACC ↑ 51.80 53.40 55.60 59.80 52.20 59.80 54.20 53.80 TPF ↑ 1.656 1.633 1.597 1.683 1.674 1.683 1.736 1.598 AUP ↑ 87.08 87.70 86.21 96.96 87.67 96.96 95.96 87.27 
+
+Table 5. Wall-clock throughput on WebShop with SDAR-8B (b=4 ) on one NVIDIA B200 GPU. We report T PS , T PF , and A CC .
+
+Method TPS ↑ TPF ↑ ACC ↑
+
+Qwen3-8B (AR) 221.26 1.000 55.40 SDAR (+prompt) 181.22 1.447 3.400 d1 181.30 1.550 50.20 BGPO 186.24 1.624 52.60 GDPO 180.12 1.596 58.00 ESPO 172.97 1.494 53.00 
+
+d3LLM-v2 (ours) 276.71 2.944 57.20 shown in Table 4 (ii), the best AUP is achieved at κ=1 .0,which we use as the default across all configurations. Perfor-mance remains stable across nearby values, confirming that the method is not sensitive to the exact clipping width as long as the constraint remains narrow. However, setting κ to a very large value (e.g., 500) removes the clipping constraint and leads to clear performance degradation, validating the necessity of implicit regularization through narrow clipping. These results answer Q3 : d3LLM-v2 is robust to its key hyperparameters. 
+
+Wall-clock speed comparison. In addition to AUP, we measure the wall-clock throughput of all methods in terms of tokens per second (TPS) on WebShop with SDAR-8B (b=4 ). All methods are evaluated on a single NVIDIA B200 GPU with batch size 1, and the measurement excludes 8d3LLM-v2: Ultra-Fast Agentic Diffusion LLM via Reward Gating and Online Distillation 
+
+prefilling and environment interaction time. As shown in Table 5, d3LLM-v2 achieves 276.71 TPS, outperforming the best existing dLLM RL method by 1.49 × and the AR base-line (Qwen3-8B) by 1.25 ×, while maintaining competitive accuracy. Note that all dLLM RL baselines achieve simi-lar TPS to vanilla SDAR. In contrast, d3LLM-v2 achieves higher TPF and a wall-clock advantage, confirming that the parallelism improvement from online distillation leads to TPS speedup and pushes the accuracy–parallelism frontier of agentic dLLMs. 
+
+## 5. Conclusion 
+
+In this paper, we present d3LLM-v2, a two-stage on-policy training framework that balances accuracy and parallelism for dLLMs in long-horizon agentic tasks. While recent advances have improved dLLMs for single-round tasks, ex-tending them to long-horizon agentic settings remains un-derexplored; moreover, the accuracy–parallelism trade-off inherent in dLLMs becomes even more critical when the model interacts with environments across multiple decision-making turns. (i) We introduce reward-gated agentic RL ,which suppresses invalid actions via validity-based reward gating and stabilizes training through implicit policy reg-ularization that avoids the unreliable ELBO-based KL ap-proximation over multi-turn trajectories. (ii) We propose 
+
+trajectory-based online self-distillation , which teaches the model to decode more tokens per forward pass along its own decoding trajectory, with an easy-to-hard curriculum that progressively increases parallelism. Experiments on three agentic tasks across five foundation models demon-strate that d3LLM-v2 consistently achieves the highest AUP scores, delivering competitive task accuracy with signifi-cantly improved decoding parallelism, pushing the accuracy– parallelism frontier of agentic dLLMs. 
+
+## References 
+
+Austin, J., Johnson, D. D., Ho, J., Tarlow, D., and Van Den Berg, R. Structured denoising diffusion models in discrete state-spaces. In Advances in Neural Informa-tion Processing Systems 34 (NeurIPS) , pp. 17981–17993, 2021. Bie, T., Cao, M., Chen, K., Du, L., Gong, M., Gong, Z., Gu, Y., Hu, J., Huang, Z., Lan, Z., et al. LLaDA2.0: Scaling up diffusion language models to 100B. ArXiv preprint ,arXiv:2512.15745, 2025. Bie, T., Cai, J., Cao, M., Cao, X., Chen, B., Chen, F., Chen, K., Ding, Y., Du, L., Gong, Z., Gu, Y., Guan, K., Guo, X., et al. LLaDA2.2: Enabling agentic diffusion language models via levenshtein editing. Technical report, Inclusion AI, July 2026. URL 
+
+https://github.com/inclusionAI/LLaDA2. X/blob/main/LLaDA2_2_tech_report.pdf .Chen, Z., Fang, G., Ma, X., Yu, R., and Wang, X. dParallel: Learnable parallel decoding for dLLMs. In Proceedings of the 14th International Conference on Learning Repre-sentations (ICLR) , pp. 53193–53211, 2026a. Chen, Z., Fang, G., Ma, X., Yu, R., and Wang, X. DMax: Aggressive parallel decoding for dLLMs. ArXiv preprint ,arXiv:2604.08302, 2026b. Cheng, S., Bian, Y., Liu, D., Jiang, Y., Liu, Y., Zhang, L., Yao, Q., Tian, Z., Wang, W., Guo, Q., Chen, K., Qi, B., and Zhou, B. SDAR: A synergistic diffusion-autoregression paradigm for scalable sequence genera-tion. In Findings of the Association for Computational Linguistics: ACL 2026 , pp. 22058–22075, 2026. Dat, P. T., Li, Q., and Wang, X. dOPSD: On-policy self-distillation for diffusion language models. ArXiv preprint ,arXiv:2607.04428, 2026. Deschenaux, J. and Gulcehre, C. Beyond autoregression: Fast LLMs via self-distillation through time. In Proceed-ings of the 13th International Conference on Learning Representations (ICLR) , pp. 5007–5045, 2025. Fan, Y., Yang, J., Liu, M., Cai, K., Wang, J., Wang, K., and Zhang, J. Reinforcement learning for diffusion LLMs via energy-based Gibbs alignment. In Proceedings of the 64th Annual Meeting of the Association for Computational Linguistics (Volume 1: Long Papers) , pp. 45938–45948, 2026. Feng, L., Xue, Z., Liu, T., and An, B. Group-in-group policy optimization for LLM agent training. In Advances in Neural Information Processing Systems 38 (NeurIPS) ,pp. 46375–46408, 2025a. Feng, L. et al. veRL-agent. https://github.com/ langfengq/verl-agent , 2025b. Fu, Y., Whalen, L., Ye, Z., Dong, X., Diao, S., Liu, J., Wu, C., Zhang, H., Xie, E., Han, S., Khadkevich, M., Kautz, J., Lin, Y. C., and Molchanov, P. Efficient-dlm: From autoregressive to diffusion language models, and beyond in speed. ArXiv preprint , arXiv:2512.14067, 2025. Gao, Y., Ji, Z., Wang, Y., Qi, B., Xu, H., and Zhang, L. Self speculative decoding for diffusion large language models. 
+
+ArXiv preprint , arXiv:2510.04147, 2025. Gong, S., Zhang, R., Zheng, H., Gu, J., Jaitly, N., Kong, L., and Zhang, Y. DiffuCoder: Understanding and improving masked diffusion models for code generation. In Proceed-ings of the 14th International Conference on Learning Representations (ICLR) , pp. 15723–15750, 2026. 9d3LLM-v2: Ultra-Fast Agentic Diffusion LLM via Reward Gating and Online Distillation 
+
+Google DeepMind. Gemini diffusion, 2025. 
+
+https://deepmind.google/models/ gemini-diffusion/ .Hu, Y., Jin, Y., Liu, P., Yu, K., and Deng, Z. Lightningrl: Breaking the accuracy-parallelism trade-off of block-wise dllms via reinforcement learning. ArXiv preprint ,arXiv:2603.13319, 2026. Huang, Z., Chen, Z., Wang, Z., Li, T., and Qi, G.-J. Reinforc-ing the diffusion chain of lateral thought with diffusion language models. In Advances in Neural Information Processing Systems 38 (NeurIPS) , pp. 152677–152710, 2025. Jin, B., Zeng, H., Yue, Z., Yoon, J., Arik, S., Wang, D., Zamani, H., and Han, J. Search-R1: Training LLMs to reason and leverage search engines with reinforcement learning. ArXiv preprint , arXiv:2503.09516, 2025. Kang, W., Galim, K., Oh, S., Lee, M., Zeng, Y., Zhang, S., Hooper, C., Hu, Y., Koo, H., Cho, N. I., and Lee, K. ParallelBench: Understanding the trade-offs of parallel decoding in diffusion LLMs. In Proceedings of the 14th International Conference on Learning Representations (ICLR) , pp. 89900–89938, 2026. Khanna, S., Kharbanda, S., Li, S., Varma, H., Wang, E., Birnbaum, S., Luo, Z., Miraoui, Y., Palrecha, A., Ermon, S., et al. Mercury: Ultra-fast language models based on diffusion. ArXiv preprint , arXiv:2506.17298, 2025. Kwiatkowski, T., Palomaki, J., Redfield, O., Collins, M., Parikh, A., Alberti, C., Epstein, D., Polosukhin, I., De-vlin, J., Lee, K., Toutanova, K., Jones, L., Kelcey, M., Chang, M.-W., Dai, A. M., Uszkoreit, J., Le, Q., and Petrov, S. Natural questions: A benchmark for question answering research. Transactions of the Association for Computational Linguistics , 7:452–466, 2019. Li, J.-N., Guan, J., Wu, W., and Li, C. ReFusion: A diffusion large language model with parallel autoregressive decod-ing. In Proceedings of the 14th International Conference on Learning Representations (ICLR) , pp. 53846–53869, 2026. Lin, H., Jia, X., Liu, S., Xia, S., Huang, W., Xu, H., Li, J., Xiao, Y., Xing, X., Guo, Z., et al. Efficient diffu-sion language models: A comprehensive survey. Au-thorea Preprints , 2026a. doi: 10.22541/au.176918713. 36402137/v1. Lin, N., Zhang, J., Hou, L., and Li, J. Boundary-guided policy optimization for memory-efficient RL of diffusion large language models. In Proceedings of the 64th Annual Meeting of the Association for Computational Linguistics (Volume 1: Long Papers) , pp. 7539–7550, 2026b. Loshchilov, I. and Hutter, F. Decoupled weight decay regu-larization. In Proceedings of the 7th International Con-ference on Learning Representations (ICLR) , 2019. Lou, A., Meng, C., and Ermon, S. Discrete diffusion mod-eling by estimating the ratios of the data distribution. In 
+
+Proceedings of the 41st International Conference on Ma-chine Learning (ICML) , pp. 32819–32848, 2024. Lu, X., Zhang, H., Guo, S., Zhang, J., Pang, X., Liu, J., Li, H., Gu, B., Che, H., Guo, J., and Guo, S. OPTD: On-policy transition distillation with consistency-guided adaptive compression for few-step diffusion language models. ArXiv preprint , arXiv:2608.02942, 2026. Luo, Y., Chen, Z., Wang, H., Hu, X., Zhang, Y., Sha, Z., and Liu, S. Learning from the self-future: On-policy self-distillation for dLLMs. ArXiv preprint , arXiv:2606.18195, 2026. Ma, X., Yu, R., Fang, G., and Wang, X. dKV-Cache: The cache for diffusion language models. In Advances in Neural Information Processing Systems 38 (NeurIPS) , pp. 149009–149033, 2025a. Ma, Y., Du, L., Wei, L., Chen, K., Xu, Q., Wang, K., Feng, G., Lu, G., Liu, L., Qi, X., et al. dInfer: An efficient in-ference framework for diffusion language models. ArXiv preprint , arXiv:2510.08666, 2025b. Ni, Z., Wang, S., Yue, Y., Yu, T., Zhao, W., Hua, Y., Chen, T., Song, J., Yu, C., Zheng, B., and Huang, G. The flexibility trap: Rethinking the value of arbitrary order in diffusion language models. In Proceedings of the 43rd International Conference on Machine Learning (ICML) ,2026. Nie, S., Zhu, F., You, Z., Zhang, X., Ou, J., Hu, J., Zhou, J., Lin, Y., Wen, J.-R., and Li, C. Large language diffusion models. In Advances in Neural Information Processing Systems 38 (NeurIPS) , pp. 50608–50646, 2025. Nie, S., Min, Q., Xu, S., Huang, Z., Song, Y., Shan, Y., Lin, Y., Zhao, W. X., Li, C., and Wen, J.-R. Im-proved large language diffusion models. ArXiv preprint ,arXiv:2606.25331, 2026. Ou, J., Nie, S., Xue, K., Zhu, F., Sun, J., Li, Z., and Li, C. Your absorbing discrete diffusion secretly models the conditional distributions of clean data. In Proceed-ings of the 13th International Conference on Learning Representations (ICLR) , pp. 64972–65009, 2025. Ou, J., Han, J., Xu, M., Xu, S., Xie, J., Ermon, S., Wu, Y., and Li, C. Principled RL for diffusion LLMs emerges from a sequence-level perspective. In Proceedings of the 14th International Conference on Learning Representa-tions (ICLR) , pp. 4941–4966, 2026. 10 d3LLM-v2: Ultra-Fast Agentic Diffusion LLM via Reward Gating and Online Distillation 
+
+Qian, Y.-Y., Liu, J.-C., Wu, H.-C., Hu, L., Zhu, Y., Zhang, H., and Zhao, P. Parallel decoding of language models: A survey. Preprints , 2026a. doi: 10.20944/preprints202612. 1824.v1. Qian, Y.-Y., Su, J., Hu, L., Zhang, P., Deng, Z., Zhao, P., and Zhang, H. d3LLM: Ultra-fast diffusion LLM using pseudo-trajectory distillation. In Proceedings of the 43rd International Conference on Machine Learning (ICML) ,pp. to appear, 2026b. Qwen, Yang, A., Yang, B., Zhang, B., Hui, B., Zheng, B., Yu, B., Li, C., Liu, D., Huang, F., Wei, H., Lin, H., Yang, J., Tu, J., Zhang, J., Yang, J., et al. Qwen2.5 technical report. ArXiv preprint , arXiv:2412.15115, 2025. Rafailov, R., Sharma, A., Mitchell, E., Manning, C. D., Ermon, S., and Finn, C. Direct preference optimization: Your language model is secretly a reward model. In 
+
+Advances in Neural Information Processing Systems 36 (NeurIPS) , pp. 53728–53741, 2023. Ren, H., Huang, Z., Yuan, C., Zhao, J., and Liu, K. Trace-based on-policy distillation for masked diffusion language models. ArXiv preprint , arXiv:2607.16872, 2026. Rojas, K., Lin, J., Rasul, K., Schneider, A., Nevmyvaka, Y., Tao, M., and Deng, W. Improving reasoning for diffusion language models via group diffusion policy optimization. In Proceedings of the 14th International Conference on Learning Representations (ICLR) , pp. 1938–1973, 2026. Sahoo, S. S., Arriola, M., Schiff, Y., Gokaslan, A., Marro-quin, E. M., Chiu, J. T., Rush, A. M., and Kuleshov, V. Simple and effective masked diffusion language models. In Advances in Neural Information Processing Systems 37 (NeurIPS) , pp. 130136–130184, 2024. Sahoo, S. S., Deschenaux, J., Gokaslan, A., Wang, G., Chiu, J. T., and Kuleshov, V. The diffusion duality. In Proceed-ings of the 42nd International Conference on Machine Learning (ICML) , pp. 52584–52619, 2025. Schulman, J., Wolski, F., Dhariwal, P., Radford, A., and Klimov, O. Proximal policy optimization algorithms. 
+
+ArXiv preprint , arXiv:1707.06347, 2017. Shao, Z., Wang, P., Zhu, Q., Xu, R., Song, J., Bi, X., Zhang, H., Zhang, M., Li, Y. K., Wu, Y., and Guo, D. Deepseek-math: Pushing the limits of mathematical reasoning in open language models. ArXiv preprint , arXiv:2402.03300, 2024. Shi, J., Han, K., Wang, Z., Doucet, A., and Titsias, M. Simplified and generalized masked diffusion for discrete data. In Advances in Neural Information Processing Systems 37 (NeurIPS) , pp. 103131–103167, 2024. Shridhar, M., Yuan, X., Côté, M.-A., Bisk, Y., Trischler, A., and Hausknecht, M. ALFWorld: Aligning Text and Embodied Environments for Interactive Learning. In 
+
+Proceedings of the International Conference on Learning Representations (ICLR) , 2021. Song, Y., Zhang, Z., Luo, C., Gao, P., Xia, F., Luo, H., Li, Z., Yang, Y., Yu, H., Qu, X., et al. Seed diffusion: A large-scale diffusion language model with high-speed inference. ArXiv preprint , arXiv:2508.02193, 2025. Tang, X., Dolga, R., Yoon, S., and Bogunovic, I. wd1: Weighted policy optimization for reasoning in diffusion language models. In Proceedings of the 14th Interna-tional Conference on Learning Representations (ICLR) ,pp. 150357–150385, 2026a. Tang, X., Jiang, K., Liu, C., Zhao, Q., Xu, X., Yoon, S., and Bogunovic, I. GDSD: Reinforcement learning as guided denoiser self-distillation for diffusion language models. 
+
+ArXiv preprint , arXiv:2605.29398, 2026b. Wang, C., Rashidinejad, P., Su, A. D., Jiang, S., Wang, S., Zhao, S., Zhou, C., Shen, S., Chen, F., Jaakkola, T., Tian, Y., and Liu, B. SPG: Sandwiched policy gradient for masked diffusion language models. In Proceedings of the 14th International Conference on Learning Representa-tions (ICLR) , pp. 24623–24660, 2026a. Wang, G., Turok, G., Schiff, Y., Arriola, M., and Kuleshov, V. d2: Improving reasoning in diffusion language models via trajectory likelihood estimation. In Proceedings of the 43rd International Conference on Machine Learning (ICML) , 2026b. Wang, Y., Yang, L., Li, B., Tian, Y., Shen, K., and Wang, M. Revolutionizing reinforcement learning framework for diffusion large language models. In Proceedings of the 14th International Conference on Learning Represen-tations (ICLR) , pp. 101476–101501, 2026c. Wei, C., Kang, J., Wang, H., Zhang, J., Jiang, H., Xu, X., Sun, N., He, Y., Yu, F. R., Shu, Y., and Jiang, B. LFPO: Likelihood-free policy optimization for masked diffusion models. ArXiv preprint , arXiv:2603.01563, 2026. Wu, C., Zhang, H., Xue, S., Diao, S., Fu, Y., Liu, Z., Molchanov, P., Luo, P., Han, S., and Xie, E. Fast-dLLM v2: Efficient block-diffusion LLM. ArXiv preprint ,arXiv:2509.26328, 2025. Wu, C., Zhang, H., Xue, S., Liu, Z., Diao, S., Zhu, L., Luo, P., Han, S., and Xie, E. Fast-dLLM: Training-free ac-celeration of diffusion LLM by enabling KV cache and parallel decoding. In Proceedings of the 14th Interna-tional Conference on Learning Representations (ICLR) ,pp. 57027–57051, 2026. 11 d3LLM-v2: Ultra-Fast Agentic Diffusion LLM via Reward Gating and Online Distillation 
+
+Wu, S. and Zhang, J. Free draft-and-verification: Toward lossless parallel decoding for diffusion large language models. In NeurIPS Workshop on Efficient Reasoning ,2025. Yang, A., Li, A., Yang, B., Zhang, B., Hui, B., Zheng, B., Yu, B., Gao, C., Huang, C., Lv, C., Zheng, C., Liu, D., Zhou, F., Huang, F., Hu, F., et al. Qwen3 technical report. 
+
+ArXiv preprint , arXiv:2505.09388, 2025a. Yang, J., Chen, G., Hu, X., and Shao, J. Taming masked diffusion language models via consistency trajectory re-inforcement learning with fewer decoding step. ArXiv preprint , arXiv:2509.23924, 2025b. Yang, L., Tian, Y., Li, B., Zhang, X., Shen, K., Tong, Y., and Wang, M. MMaDA: Multimodal large diffusion language models. In Advances in Neural Information Processing Systems 38 (NeurIPS) , pp. 138867–138907, 2025c. Yang, Z., Qi, P., Zhang, S., Bengio, Y., Cohen, W., Salakhut-dinov, R., and Manning, C. D. HotpotQA: A dataset for diverse, explainable multi-hop question answering. In Proceedings of the 2018 Conference on Empirical Methods in Natural Language Processing (EMNLP) , pp. 2369–2380, 2018. Yao, S., Chen, H., Yang, J., and Narasimhan, K. Web-Shop: Towards scalable real-world web interaction with grounded language agents. In Advances in Neural In-formation Processing Systems 35 (NeurIPS) , pp. 20744– 20757, 2022. Ye, D., Liu, Z., Sun, M., Shi, B., Zhao, P., Wu, H., Yu, H., Yang, S., Wu, X., Guo, Q., et al. Mastering complex con-trol in MOBA games with deep reinforcement learning. In Proceedings of the 34th AAAI Conference on Artificial Intelligence (AAAI) , pp. 6672–6679, 2020. Ye, J., Xie, Z., Zheng, L., Gao, J., Wu, Z., Jiang, X., Li, Z., and Kong, L. Dream 7B: Diffusion large language models. ArXiv preprint , arXiv:2508.15487, 2025. Zhan, A. Simple policy gradients for reasoning with dif-fusion language models. In Proceedings of the 43rd International Conference on Machine Learning (ICML) ,2026. Zhao, J., Xu, S., Sun, Z., Zhu, F., Ou, J., Shi, Y., Li, C., Zhang, X., and Xu, J. DLLM-Searcher: Adapting dif-fusion language model for efficient search agents. In 
+
+Proceedings of the 49th International ACM SIGIR Con-ference on Research and Development in Information Retrieval (SIGIR) , pp. 2498–2508, 2026. Zhao, S., Gupta, D., Zheng, Q., and Grover, A. d1: Scal-ing reasoning in diffusion large language models via re-inforcement learning. In Advances in Neural Informa-tion Processing Systems 38 (NeurIPS) , pp. 56729–56762, 2025. Zhen, H., Lin, W., Liu, R., Han, K., Li, Y., Tian, Y., Chen, H., Li, X., Li, X., Chen, C., et al. DLLM Agent: See farther, run faster. ArXiv preprint , arXiv:2602.07451, 2026. Zheng, C., Liu, S., Li, M., Chen, X.-H., Yu, B., Gao, C., Dang, K., Liu, Y., Men, R., Yang, A., Zhou, J., and Lin, J. Group sequence policy optimization. ArXiv preprint ,arXiv:2507.18071, 2025. Zheng, L., Yin, L., Xie, Z., Sun, C., Huang, J., Yu, C. H., Cao, S., Kozyrakis, C., Stoica, I., Gonzalez, J. E., Bar-rett, C., and Sheng, Y. SGLang: Efficient execution of structured language model programs. In Advances in Neural Information Processing Systems 37 (NeurIPS) , pp. 62557–62583, 2024. Zhong, J., Wang, K., Ding, D., Feng, Z., Bai, H., Xiang, Y., Sun, J., and Xu, Q. Stabilizing reinforcement learning for diffusion language models. In Proceedings of the 43rd International Conference on Machine Learning (ICML) ,2026. Zhu, F., Wang, R., Nie, S., Zhang, X., Wu, C., Zhou, J., Lin, Y., Wen, J.-R., and Li, C. LLaDA 1.5: Variance-reduced preference optimization for large language diffusion mod-els. In Proceedings of the 64th Annual Meeting of the Association for Computational Linguistics (Volume 1: Long Papers) , pp. 11425–11460, 2026a. Zhu, H., Liu, M., Liu, J., Ge, Z., Wang, T., Gesi, J., Wang, D., Zhang, W., Zhang, H., Guo, Y., Li, X., Yin, B., and Sanghavi, S. On-policy self-distillation for efficient dif-fusion language models with early-stage calibration. In 
+
+Findings of the Association for Computational Linguis-tics: ACL 2026 , pp. 26954–26965, 2026b. 12 d3LLM-v2: Ultra-Fast Agentic Diffusion LLM via Reward Gating and Online Distillation 
+
+## A. Related Work 
+
+In the following, we discuss the related topics. 
+
+Diffusion Language Models. Diffusion language models have attracted growing attention as an alternative to AR models. General discrete diffusion frameworks such as D3PM (Austin et al., 2021) and SEDD (Lou et al., 2024) include absorbing-state formulations, while masked diffusion models progressively replace tokens with masks and learn a denoiser to reverse the corruption process (Shi et al., 2024). MDLM introduces a simplified training objective (Sahoo et al., 2024), whereas RADD reparameterizes absorbing diffusion in terms of time-independent conditional distributions of clean data (Ou et al., 2025); both improve diffusion-LM’s performance. To reduce inference steps, SDTT (Deschenaux & Gulcehre, 2025) distills multi-step teacher predictions into fewer student steps, while Duo (Sahoo et al., 2025) combines a Gaussian-process-guided training curriculum with Discrete Consistency Distillation, adapting consistency distillation to discrete diffusion and enabling competitive few-step generation. The development of open-source foundation dLLMs has further advanced this field. LLaDA (Nie et al., 2025) is a native 8B dLLM trained from scratch, while Dream (Ye et al., 2025) initializes from Qwen2.5-7B (Qwen et al., 2025) and is subsequently pretrained as a 7B diffusion LM. More recently, the LLaDA2.0 (Bie et al., 2025) scales block-diffusion MoE models to 100B total parameters through AR-to-diffusion conversion, with the authors reporting competitive frontier-scale performance. With the growing interest of the research community, an increasing number of works seek to improve dLLMs along two axes: efficiency and generation quality. On the efficiency side, recent methods explore caching, speculative decoding, trajectory-aware decoding, and learned parallel decoding (Wu et al., 2026; Ma et al., 2025a; Gao et al., 2025; Ma et al., 2025b; Yang et al., 2025b; Wu & Zhang, 2025; Chen et al., 2026a;b; Qian et al., 2026a); a recent survey provides a broader taxonomy of this area (Lin et al., 2026a). Fast-dLLM (Wu et al., 2026) designs a training-free method based on block-wise approximate KV caching for dLLMs. dKV (Ma et al., 2025a) introduces delayed KV caching that stores key–value states using a delayed conditioning strategy to speed up inference. dInfer (Ma et al., 2025b) integrates iteration smoothing, hierarchical decoding, and system-level optimizations to accelerate dLLMs across multiple dimensions. dParallel (Chen et al., 2026a) proposes a learnable parallel decoding scheme trained via certainty-forcing distillation, achieving notable speedups. DMax (Chen et al., 2026b) reformulates decoding as progressive self-refinement from mask embeddings to token embeddings, enabling aggressive parallelism while mitigating error accumulation. ParallelBench (Kang et al., 2026) introduces a benchmark dedicated to dLLM decoding and shows that aggressive parallel decoding can substantially degrade quality, underscoring the need to navigate the accuracy–parallelism trade-off. On the quality side, MMaDA (Yang et al., 2025c) introduces a unified policy-gradient RL method to improve dLLM performance across multiple modalities. ReFusion (Li et al., 2026) initializes from Qwen3-8B and combines inter-slot diffusion selection with intra-slot autoregressive infilling; the authors report a 34% average gain over prior masked diffusion models across seven benchmarks. TraceRL (Wang et al., 2026c) incorporates preferred inference trajectories into post-training, producing the TraDo model family, which demonstrates strong performance on math and coding tasks. Recently, a growing body of work develops on-policy or trajectory-aware distillation for dLLMs. Luo et al. (2026) and Dat et al. (2026) construct supervision from the model’s own denoising trajectory via self-future privileged information or later-to-earlier soft distribution matching, to improve single-turn reasoning quality. TOPD (Ren et al., 2026) distills a frozen external teacher on student-visited trace states for training compute efficiency. On the decoding efficiency side, COPSD (Zhu et al., 2026b) calibrates early-stage predictions from later diffusion states to enable more parallel token commits, and OPTD (Lu et al., 2026) learns compressed transitions on student-visited states verified by a frozen teacher, explicitly targeting the quality–parallelism trade-off for few-step generation. These methods are mainly developed for single-turn tasks; in contrast, our second stage (i.e., trajectory-based online self-distillation) distills environmental successful multi-turn trajectories, jointly navigating both accuracy and parallelism for long-horizon agentic dLLMs. Unlike d3LLM, which constructs pseudo-trajectories for single-turn generation, our d3LLM-v2 framework targets the multi-turn agentic setting. Our contribution is a unified framework tailored to the central challenge of agentic dLLMs: learning from environment-interactive, policy-generated multi-turn trajectories. The framework couples agentic RL for dLLMs, together with online self-distillation on successful agentic trajectories, jointly navigating the accuracy–parallelism trade-off as the policy evolves. 
+
+Reinforcement Learning for dLLMs. Recent studies have adapted post-training objectives to improve the reasoning 13 d3LLM-v2: Ultra-Fast Agentic Diffusion LLM via Reward Gating and Online Distillation 
+
+capabilities of dLLMs. A central challenge is that evaluating the exact likelihood generally requires marginalizing over latent denoising paths, while the generation process does not admit a tractable autoregressive likelihood factorization (Zhu et al., 2026a; Zhao et al., 2025; Hu et al., 2026). Existing methods therefore rely on specific likelihood surrogates and optimization objectives. VRPO (Zhu et al., 2026a) develops a variance-reduced, DPO-style (Rafailov et al., 2023) preference optimization framework based on Monte Carlo ELBO estimation. For reward-based policy optimization, d1 (Zhao et al., 2025) uses a mean-field factorization of sequence likelihood together with a one-step, prompt-masked estimator of per-token log probabilities. UniGRPO in MMaDA (Yang et al., 2025c) samples denoising stages and averages log probabilities at masked positions for unified policy optimization across text reasoning, multimodal understanding, and image generation, while coupled-GRPO in DiffuCoder (Gong et al., 2026) reduces the variance of token-level estimates using complementary masking. wd1 (Tang et al., 2026a) instead adopts a ratio-free loss that optimizes a weighted diffusion log-likelihood objective. Sequence-level approaches use the ELBO as a proxy for sequence likelihood. GDPO (Rojas et al., 2026) reduces estimation variance through semi-deterministic integration schemes, including Gaussian quadrature, and performs policy optimization with sequence-level importance ratios. ESPO (Ou et al., 2026) introduces length-normalized sequence-level ratios and robust KL estimation, while BGPO (Lin et al., 2026b) constructs a memory-efficient lower-bound objective that permits gradient accumulation across Monte Carlo samples. Beyond one-sided ELBO surrogates, SPG (Wang et al., 2026a) maximizes a lower evidence bound for high-reward traces and minimizes an upper bound for low-reward traces to reduce policy-gradient bias. StableDRL (Zhong et al., 2026) targets the instability induced by noisy importance ratios through unconditional clipping and self-normalization. Likelihood-free alternatives avoid constructing policy updates from approximate sequence likelihood ratios. DGA (Fan et al., 2026) reformulates dLLM RL as energy-based distribution matching without explicit sequence log-likelihoods. LFPO (Wei et al., 2026) directly optimizes denoising logits through contrastive updates derived from a discrete flow-matching view, while GDSD (Tang et al., 2026b) matches the denoiser to an advantage-guided self-teacher, reducing RL to likelihood-free distillation. Another line of work exploits the diffusion trajectory itself. DCoLT (Huang et al., 2025) treats intermediate reverse-diffusion steps as latent thinking actions and optimizes the full trajectory; its LLaDA instantiation, LLaDOU, additionally learns a Plackett–Luce ranking-based unmasking policy. CJ-GRPO (Yang et al., 2025b) records intermediate rollout states and optimizes adjacent denoising transitions, avoiding one-step surrogates that mismatch the rollout path. To reduce the cost of trajectory-based optimization, TraceRL (Wang et al., 2026c) aggregates every s consecutive rollout steps into a shrunken trajectory for efficient trajectory-aware policy optimization. d2-StepMerge (Wang et al., 2026b) instead partitions the denoising trajectory into contiguous segments and approximates its likelihood with one model pass per segment, while AGRPO (Zhan, 2026) samples denoising timesteps to obtain an unbiased estimate of the full stepwise policy-gradient objective. In contrast, JustGRPO (Ni et al., 2026) fixes the rollout order to left-to-right so that standard GRPO can be applied, while retaining parallel diffusion decoding at inference. Beyond single-turn tasks, several recent works study dLLMs in agentic settings. DLLM-Searcher (Zhao et al., 2026) combines agentic SFT with a preference optimization objective constructed from winner/loser trajectory pairs, and Zhen et al. (2026) empirically study dLLM backbones in multi-step agent workflows, identifying challenges such as tool-call failures. Very recently, LLaDA2.2 (Bie et al., 2026) applies reward-based agentic RL with environment feedback to multi-turn tool-use tasks, incorporating format-validity rewards and reporting efficiency on agent tasks. Most of the methods above are developed and evaluated for single-turn reasoning or generation, and existing agentic efforts mainly focus on improving task accuracy. In contrast, we study on-policy optimization for multi-turn agentic tasks with an explicit focus on the accuracy–parallelism trade-off. We gate the per-turn rewards of structurally invalid actions before group-wise advantage normalization, so that invalid turns are assigned negative advantages whenever the sampled group contains a successful trajectory. We further replace explicit KL penalties approximated by ELBO differences with implicit policy regularization through narrow asymmetric clipping and dual clipping, mitigating accumulated likelihood-estimation errors across multi-turn rollouts. 
+
+## B. Additional Experimental Results 
+
+In this section, we provide additional experimental results. 14 d3LLM-v2: Ultra-Fast Agentic Diffusion LLM via Reward Gating and Online Distillation 
+
+B.1. More Implementation Details Datasets. We evaluate on three long-horizon agentic environments. (i) WebShop (Yao et al., 2022) is a simulated shopping environment where the agent navigates a website to purchase an item matching a natural-language goal through search, click, and option-selection actions, with at most 15 interaction turns per episode. We use goals 0–499 as the evaluation set and the remaining goals as the training set; training goals are randomly sampled, and evaluation uses all 500 evaluation goals. An episode is successful only when its terminal task score equals 1, and we report the success rate. All methods are initialized from a task-specific SFT checkpoint; both the RL and self-distillation stages collect training data via on-policy rollouts in the environment. (ii) Search-R1 (Jin et al., 2025) is a retrieval-augmented QA environment where the agent iteratively issues search queries, receives top-3 passages from an E5-base-v2 dense retriever over a 2018 Wikipedia corpus, and produces a final answer within at most 4 turns. The training prompts for both RL and self-distillation come from Natural Questions (NQ) (Kwiatkowski et al., 2019) and HotpotQA (Yang et al., 2018), with trajectories collected via on-policy rollouts; all methods start from the corresponding foundation model checkpoint without task-specific SFT. The evaluation set contains 51,713 questions from seven sources, including two seen during training (NQ and HotpotQA) and five unseen (TriviaQA, PopQA, 2WikiMultiHopQA, MuSiQue, and Bamboogle). We report the average exact-match accuracy over all questions. (iii) ALFWorld (Shridhar et al., 2021) is a text-based embodied environment designed to evaluate multi-step decision making. In each episode, the agent receives a natural-language household goal and must accomplish it through multi-turn interactions with the environment. The benchmark contains 3,827 task instances across six categories of household activities: Pick & Place, Examine in Light, Clean & Place, Heat & Place, Cool & Place, and Pick Two & Place. We allow at most 50 environment steps per episode, train on the standard training split, and evaluate on 128 episodes from the in-distribution evaluation split. An episode is successful only if the agent completes the specified task within the step limit, and we report the success rate. All dLLM RL methods and d3LLM-v2 start from the same task-specific SFT checkpoint, with trajectories collected via on-policy rollouts. 
+
+Models and contenders. We evaluate five foundation models: SDAR-8B ( b=4 ), SDAR-8B ( b=8 ), SDAR-4B ( b=4 ), SDAR-4B ( b=16 ) (Cheng et al., 2026), and d3LLM-LLaDA ( b=32 ) (Qian et al., 2026b), where b denotes the decoding block size. SDAR uses block-wise attention, whereas d3LLM-LLaDA retains fully bidirectional attention, allowing us to evaluate our framework across different attention patterns. The SDAR-4B ( b=16 ) configuration is evaluated on Search-R1 and reported in Appendix B.3; the other four models are evaluated on both tasks in Table 1. We further report WebShop results with iLLaDA-8B-Instruct (Nie et al., 2026) in Appendix B.6. We compare d3LLM-v2 with the following methods: • Qwen3-8B and Qwen3-4B (Yang et al., 2025a) are size-matched autoregressive baselines with GRPO (Shao et al., 2024) training. • Vanilla dLLM (+prompt) evaluates the corresponding SDAR (Cheng et al., 2026) or d3LLM-LLaDA (Qian et al., 2026b) checkpoint with task-specific prompts but without agentic training, serving as the dLLM baseline before agentic post-training. • d1 (Zhao et al., 2025) is a token-level RL method that masks the entire response and randomly masks prompt tokens with probability p=0 .15 to estimate per-token log-probabilities in a single forward pass. It constructs token-level importance ratios for policy optimization. • BGPO (Lin et al., 2026b) constructs a memory-efficient lower-bound objective using a first-order Taylor approximation of the importance ratio for positive-advantage tokens, enabling gradient accumulation across Monte Carlo samples. • GDPO (Rojas et al., 2026) estimates the sequence-level ELBO via Gauss–Legendre quadrature, replacing random timestep sampling with deterministic integration points to reduce variance. We use three quadrature points (gauss-3) for all GDPO experiments. • ESPO (Ou et al., 2026) adopts a sequence-level ELBO framework with per-token normalization of importance ratios and robust KL estimation for stable large-scale training. All dLLM RL methods use the same training budget within each task. On WebShop, all RL methods and d3LLM-v2 start from the same task-specific SFT checkpoint for each foundation model; on Search-R1, they start from the corresponding foundation model checkpoint. Within each configuration, all methods share the same rollout budget and checkpoint-selection rule. For a matched comparison of the distillation stage, Table 3 applies the same online self-distillation to all baselines, and Table 9 extends this comparison to d3LLM-LLaDA ( b=32 ). 15 d3LLM-v2: Ultra-Fast Agentic Diffusion LLM via Reward Gating and Online Distillation 
+
+Metrics. We evaluate using three metrics: (i) Acc measures task performance: on WebShop, it is the success rate; on Search-R1, it is the overall exact-match accuracy across all evaluation questions. (ii) Tokens per forward (TPF) measures decoding parallelism, defined as the average number of response tokens generated per forward pass over complete trajectories; an AR model has TPF =1 . (iii) AUP (Accuracy Under Parallelism) (Qian et al., 2026b) captures the accuracy–parallelism trade-off as a single score: by sweeping the decoding confidence threshold, we obtain a curve of (TPF, Acc) pairs, and AUP computes the weighted area under this curve, where a discount function penalizes accuracy degradation so that a method scores high only when it maintains accuracy while decoding more tokens in parallel. We follow the formulation of Qian et al. (2026b) with α=3 . Concretely, let {(ρi, y i)}ni=1 be the (TPF, Acc) pairs of a method sorted by ρ1 < · · · < ρ n, where points with 
+
+yi < y 1 − 10 are excluded. With ymax = max i yi and the weight W (y) = exp (︁ −α(1 − y/y max ))︁ , AUP is computed as AUP = ρ1y1 +
+
+> n
+
+∑︂ 
+
+> i=2
+
+(ρi − ρi−1) · yiW (yi) + yi−1W (yi−1)2 ,
+
+i.e., the area under the weighted curve from TPF =0 to ρn. For the point-wise Acc and TPF reported in the main table, all methods are evaluated at the same LowConfidence decoding threshold of 0.95 ; AUP is computed separately by sweeping across multiple thresholds (we select threshold from 0.95 to 1.00). Higher is better for all three metrics. Note that in some settings (e.g., d3LLM-v2 on WebShop in Figure 2(a)), the accuracy at TPF =1 (threshold 1.00 ) can be slightly lower than at TPF >1 (0.95 ), because (i) multi-turn evaluation on 500 WebShop goals has noticeable variance so binary success rate does not fully reflect generation quality, and (ii) on-policy training uses rollouts decoded at a threshold with TPF >1, so forcing TPF =1 slightly shifts generation away from the trained policy. 
+
+B.2. Effectiveness of Reward Gating and Implicit Policy Regularization 0.1 0.2 0.3 0.4 0.5         
+
+> Success Rate
+> Success Rate
+> With Reward Ga ti ng Without Reward Ga ti ng
+> 025 50 75 100 125 150 175 200
+> Training Step
+> 0.7 0.8 0.9
+> Valid Ac ti on Ra ti o Valid Ac ti on Ra ti o
+
+Figure 3. Effectiveness of reward gating on Search-R1 with d3LLM-LLaDA. 
+
+Reward gating. Figure 3 further illustrates why validity-based reward gat-ing is important for agentic training. The trajectory-level outcome reward indicates whether the model eventually produces a correct answer, but it is shared by all turns and therefore provides potentially inaccurate process supervision. Without reward gating, malformed intermediate actions in a successful trajectory can receive the same positive credit as valid actions. Consequently, the model can learn to answer more questions correctly while its action format progressively collapses: the success rate increases in both runs, whereas the valid-action ratio without reward gating falls from 0.90 to 0.70. In contrast, reward gating maintains a valid-action ratio of approximately 0.95 by preventing invalid turns from being reinforced, without sacrificing the success rate. 0 20 40 60 80 100 120 140         
+
+> Training Step
+> 0.2 0.5 0.8 0.9 0.95 0.98 0.99 0.999 1.0
+> Valid Ac ti on Ra ti o(log-error scale)
+> Validity under Implicit and Explicit KL Control
+> Tight clip (3×10 −4 , 4×10 −4 ), no KL Clip (0.2, 0.2) , no KL Clip (0.2, 0.2) , KL β= 10 −3
+> Clip (0.2, 0.2) , KL β= 10 −2
+
+Figure 4. Effect of implicit and explicit policy regularization on WebShop with SDAR-8B. The log-error scale expands differences near one. 
+
+Implicit policy regularization. Figure 4 compares narrow asymmetric clipping without an explicit KL penalty against the standard clipping range, both without KL and with two explicit KL coefficients. With the narrow interval (3 ×10 −4, 4×10 −4), the valid-action ratio remains close to one throughout 150 training steps. In contrast, all variants using the standard 
+
+(0 .2, 0.2) clipping range become unstable late in training: the run without KL collapses after roughly 105 steps, while explicit KL coefficients of 10 −3
+
+and 10 −2 delay or reduce the degradation but do not consistently prevent it; these curves end at their final logged steps. This result provides behavioral evidence that an explicit ELBO-based KL penalty does not reliably preserve policy validity in this agentic setting. Narrow clipping instead discourages overly large policy updates and yields substantially more stable training, supporting our use of clipping-based implicit policy regularization. 
+
+Additional ablations. Table 6(a) shows that reward gating and distillation play complementary roles: gating mainly improves accuracy, while distillation mainly improves parallelism. The accuracy advantage brought by gating in the RL stage is largely preserved after distillation, and combining both components achieves the highest AUP. Table 6(b) further shows that adding the explicit ELBO-based KL penalty decreases accuracy under both clipping ranges, while narrow clipping without KL achieves the best result. This is consistent with Figure 4 and supports replacing the explicit KL penalty with implicit policy regularization. 16 d3LLM-v2: Ultra-Fast Agentic Diffusion LLM via Reward Gating and Online Distillation Table 6. Additional ablations on WebShop with SDAR-8B ( b=4 ). (a) Effect of reward gating with and without distillation. (b) Effect of the clipping range and the explicit KL penalty, where all variants use reward gating. The rows without explicit KL correspond to                                                 
+
+> κ∈ { 1,500 }in Table 4, and the row with wide clipping and explicit KL corresponds to the second row of Table 2.
+> (a) Reward gating ×distillation
+> Method Distill. ACC ↑TPF ↑AUP ↑
+> d3LLM-v2 RL ( λ=0 )×51.80 1.656 87.08 d3LLM-v2 RL ( λ=1 )×59.80 1.683 96.96 d3LLM-v2 ( λ=0 with distill) ✓49.20 3.066 138.50 d3LLM-v2 (full) ✓57.20 2.944 160.0
+> (b) Clipping ×explicit KL
+> Clipping KL ACC ↑TPF ↑AUP ↑
+> Wide ×53.80 1.598 87.27 Wide ✓49.60 1.601 79.41 Narrow ✓52.80 1.632 86.97 Narrow ×59.80 1.683 96.96
+
+B.3. Search-R1 Results   
+
+> Table 7. Additional Search-R1 results for SDAR-4B ( b=16 ). Metrics follow Table 1; higher is better.
+
+SDAR-4B ( b=16 )Method ACC ↑ TPF ↑ AUP ↑
+
+Qwen3 (+GRPO) 41.82 1.000 41.82 SDAR (+prompt) 15.34 1.219 18.80 d1 – – –BGPO 37.36 1.405 53.17 GDPO 35.14 1.493 54.47 ESPO 40.08 1.470 59.07 
+
+d3LLM-v2 (ours) 39.29 6.615 254.1 
+
+Table 7 reports the additional Search-R1 tasks using SDAR-4B ( b=16 )as foundation model. Although the larger block allows more tokens to be decoded in parallel, existing dLLM RL methods achieve TPF values of only 1.405–1.493, indicating that a larger block alone does not ensure efficient decoding. In contrast, d3LLM-v2 reaches a TPF of 6.615 and an AUP of 254.1, while maintaining 39.29% exact-match accuracy. Compared with ESPO, the strongest dLLM RL baseline in AUP, d3LLM-v2 achieves 
+
+4.5× the TPF and 4.3× the AUP, with accuracy 0.79 percentage points lower; compared with GDPO, the baseline with the highest TPF, d3LLM-v2 achieves 4.4× the TPF. The comparison with SDAR-4B ( b=4 ) further clarifies the effect of block size. With b=16 , the TPF of d3LLM-v2 increases from 3.051 to 6.615. Thus, the larger block improves decoding parallelism by 2.17 × with a moderate accuracy cost, yielding a better overall accuracy–parallelism trade-off. These findings support the effectiveness of our framework in using the additional parallel decoding capacity offered by larger blocks. Notably, d1 collapses on the scenario, producing almost entirely invalid actions, which highlights the importance of training stability in long-horizon agentic tasks. 
+
+B.4. ALFWorld Results                          
+
+> Table 8. Results on ALFWorld with SDAR-8B (b=4 ). Metrics follow Table 1; higher is better.
+> Method ACC ↑TPF ↑AUP ↑
+> Qwen3 (+GRPO) 77.34 1.000 77.34 Vanilla dLLM (+prompt) 9.375 1.192 11.18 d1 57.03 1.203 62.28 BGPO 64.06 1.416 91.18 GDPO 71.88 1.655 119.0 ESPO 68.75 1.515 93.82
+> d3LLM-v2 (ours) 67.97 2.420 164.2
+
+Table 8 reports our results on ALFWorld (Shridhar et al., 2021) using SDAR-8B ( b=4 ) as the foundation model. ALFWorld is a text-based em-bodied environment that requires agents to complete long-horizon house-hold tasks through multi-turn interactions. The AUP is computed from all available pairs. The autoregressive Qwen3 (+GRPO) baseline achieves the highest success rate of 77.34% but is restricted to a TPF of 1.000. Among the dLLM RL baselines, GDPO obtains the highest success rate of 71.88% and the highest AUP of 119.0. In contrast, d3LLM-v2 reaches a TPF of 2.420 and an AUP of 164.2 while maintaining a competitive success rate of 67.97%, improving TPF by 1.46 × and AUP by 38.0% over the best existing dLLM RL baseline (GDPO). 
+
+B.5. Combinations of RL and Distillation Methods on d3LLM-LLaDA Table 9. Comparison of different combinations of RL and distillation methods on WebShop with d3LLM-LLaDA ( b=32 ). Metrics follow Table 1; higher is better. RL Distillation ACC ↑ TPF ↑ AUP ↑                    
+
+> d1 Online 31.60 6.432 192.92 BGPO Online 38.80 6.113 231.23 GDPO Online 34.80 7.491 246.43 ESPO Online 39.40 6.440 243.02
+> d3LLM-v2 Online 40.40 7.611 304.7
+
+Table 9 extends the comparison in Table 3 to WebShop with d3LLM-LLaDA ( b=32 ), where the same online self-distillation is applied to the RL checkpoint of each baseline. Online self-distillation raises the TPF of all baselines from 2.525–2.863 in Table 1 to 6.113–7.491. Among these combinations, d3LLM-v2 achieves the highest accuracy, TPF, and AUP, and its AUP is 23.6% higher than that of the best baseline combination (GDPO with online self-distillation), whose accuracy drops from 43.80% to 34.80% after distillation. 17 d3LLM-v2: Ultra-Fast Agentic Diffusion LLM via Reward Gating and Online Distillation 
+
+B.6. Results with iLLaDA       
+
+> Table 10. Comparison between GDPO and d3LLM-v2 on WebShop with iLLaDA-8B-Instruct as the foundation model. A CC is the Web-Shop success rate, and the other metrics follow Table 1; higher is better.
+
+Method ACC ↑ TPF ↑ AUP ↑
+
+GDPO 42.80 2.827 115.63 
+
+d3LLM-v2 (ours) 39.80 6.371 240.76 
+
+Table 10 reports results on WebShop with iLLaDA-8B-Instruct (Nie et al., 2026), a fully bidirectional 8B dLLM trained from scratch. Unlike d3LLM-LLaDA, which is obtained by distilling LLaDA for parallel decoding (Qian et al., 2026b), iLLaDA has not undergone such distillation, which allows us to examine whether d3LLM-v2 relies on a pre-distilled foundation model. Compared with GDPO, the dLLM RL baseline with the highest AUP on WebShop with d3LLM-LLaDA (Table 1), d3LLM-v2 improves TPF from 2.827 to 6.371 ( 2.25 ×) and AUP from 115.63 to 240.76 ( 2.08 ×), with accuracy 3.00 percentage points lower (39.80% vs. 42.80%). This trend is consistent with that on d3LLM-LLaDA, where d3LLM-v2 improves TPF by 2.75 × over GDPO with a 3.40 percentage point drop in accuracy. These results show that the gains of d3LLM-v2 do not depend on a pre-distilled foundation model. 
+
+B.7. Wall-Clock Throughput under Different Batch Sizes Table 11. Wall-clock throughput under different batch sizes on WebShop with SDAR-8B ( b=4 ) on a single NVIDIA B200 GPU. We report T PS / T PF .                              
+
+> Method bs =1 bs =2 bs =4
+> Qwen3-8B (AR) 221.26 / 1.000 416.41 / 1.000 755.34 / 1.000 SDAR (+prompt) 181.22 / 1.447 263.79 / 1.526 373.38 / 1.738 d1 181.30 / 1.550 278.96 / 1.524 439.26 / 1.591 BGPO 186.24 / 1.624 292.33 / 1.562 454.62 / 1.573 GDPO 180.12 / 1.596 287.24 / 1.598 448.94 / 1.654 ESPO 172.97 / 1.494 299.87 / 1.649 469.58 / 1.657
+> d3LLM-v2 (ours) 276.71 /2.944 455.95 /3.081 724.87 / 3.052
+
+Table 11 extends the wall-clock comparison in Table 5 to larger batch sizes under the same setting. d3LLM-v2 achieves about 1.5× the TPS of the fastest dLLM RL baseline at all batch sizes, and is 25.1% and 9.5% faster than Qwen3-8B at batch sizes 1 and 2, respectively. However, its advantage over the AR baseline narrows as the batch size increases, and Qwen3-8B becomes slightly faster at batch size 4. This is because dLLMs decode multiple tokens per forward pass and thus reach the compute-bound regime at smaller batch sizes than AR models. 
+
+B.8. Examples of Invalid Actions in WebShop and Search-R1 
+
+As discussed in Section 3.1, dLLMs are more likely to produce invalid actions due to parallel decoding and the lack of causal conditioning. Below, we present representative examples of such failures in the WebShop and Search-R1 environments, with the invalid portion highlighted in red. 
+
+(i) WebShop Type I: Reasoning loop truncated without an action. The model enters a reasoning loop that exhausts the generation budget, so no action is emitted (Table 12).  
+
+> Table 12. Type I invalid action: the reasoning span is truncated and no action is emitted.
+
+User Prompt: 
+
+<|im_start|>user You are an expert autonomous agent operating in the WebShop e-commerce environment. Your task is to: Find me machine wash, wash cold women’s fashion hoodies & sweatshirts for dry clean, tumble dry with color: cotton candy, and size: medium, and price lower than 70.00 dollars. Prior to this step, you have already taken 1 step(s). Below are the most recent 1 observations and the corresponding actions you took: [Observation 1: ”Search”, Action 1: ’search[women’s fashion hoodies and sweatshirts color cotton candy medium under $70 dollars]’] You are now at step 2 and your current observation is: ’Back to Search’ [SEP] ’Page 1 (Total results: 50)’ [SEP] ’Next >’ [SEP] ’B09S3BN15C’ [SEP] ’Mens Linen Shirt, Men’s Striped Shirts Casual Short Sleeve Button Down Shirts Regular Fit Hawaiian Shirts Beach Tees Tops’ [SEP] ’$3.78 to $11.38’ [SEP] . . . [SEP] ’B072PCHZC3’ [SEP] ’Thin Red Line USA Flag Firefighter Men’s Hoodie Sweatshirt’ [SEP] ’$44.95 to $47.95’. Your admissible actions of the current situation are: [’click[back to search]’, ’click[next >]’, 18 d3LLM-v2: Ultra-Fast Agentic Diffusion LLM via Reward Gating and Online Distillation 
+
+. . . ’click[b072pchzc3]’, ]. Now it’s your turn to take one action for the current step. You should first reason step-by-step about the current situation, then think carefully which admissible action best advances the shopping goal. This reasoning process MUST be enclosed within <reason> </reason> tags. Once you’ve finished your reasoning, you should choose an admissible action for current step and present it within <action> </action> tags. <|im_end|> <|im_start|>assistant 
+
+Model Output: 
+
+<reason> Okay, let’s break this down. The user is looking for machine wash, wash cold women’s fashion hoodies or sweatshirts that are dry clean, tumble dry, color cotton candy, size medium, and under $70. The first step was a search, and now the results are showing. The current observation has a list of products with their details. Looking at the products, none of the titles mention “hoodies” or “sweshirts” specifically. The first item is a men’s shirt, which doesn’t fit. The next ones are Disney’s Winnie The Pooh, which is a tank top, not a hoodie. . . . The Expression Tees Pug Life is a hoodie, but the price range is $36.99 to $48.99, which 
+
+[Generation ends here: </reason> and <action>. . . </action> are missing.] (ii) WebShop Type II: Malformed closing action tag. The model emits a corrupted closing action tag, preventing the environment from extracting the intended action (Table 13).  
+
+> Table 13. Type II invalid action: the closing action tag is malformed.
+
+User Prompt: 
+
+<|im_start|>user You are an expert autonomous agent operating in the WebShop e-commerce environment. Your task is to: Find me machine wash women’s pants with elastic waist with color: orbit green, and size: x-small, and price lower than 70.00 dollars. Prior to this step, you have already taken 2 step(s). Below are the most recent 2 observations and the corresponding actions you took: [Observation 1: ”Search”, Action 1: ’search[women’s pants elastic waist orbit green x-small under $70]’] [Observation 2: ”Back to Search’ [SEP] ’Page 1 (Total results: 50)’ [SEP] ’Next >’ [SEP] ’B09QCVCYVY’ [SEP] ’Burband Womens High Waist Bike Shorts Tummy Control Workout Yoga Pants Running Exercise Running Shorts with Side Pockets’ [SEP] ’$6.82’ [SEP] . . . , Action 2: ’click[b09qcvcyvy]’] You are now at step 3 and your current observation is: ’Back to Search’ [SEP] ’< Prev’ [SEP] ’color’ [SEP] ’black’ [SEP] ’blue’ [SEP] . . . [SEP] ’size’ [SEP] ’small’ [SEP] ’medium’ [SEP] . . . [SEP] ’Burband Womens High Waist Bike Shorts Tummy Control Workout Yoga Pants Running Exercise Running Shorts with Side Pockets’ [SEP] ’Price: $6.82’ [SEP] ’Rating: N.A.’ [SEP] ’Description’ [SEP] ’Features’ [SEP] ’Reviews’ [SEP] ’Buy Now’. Your admissible actions of the current situation are: [’click[back to search]’, ’click[< prev]’, ’click[description]’, . . . ’click[xx-large]’, ]. Now it’s your turn to take one action for the current step. You should first reason step-by-step about the current situation, then think carefully which admissible action best advances the shopping goal. This reasoning process MUST be enclosed within <reason> </reason> tags. Once you’ve finished your reasoning, you should choose an admissible action for current step and present it within <action> </action> tags. <|im_end|> 19 d3LLM-v2: Ultra-Fast Agentic Diffusion LLM via Reward Gating and Online Distillation 
+
+<|im_start|>assistant 
+
+Model Output: 
+
+<reason> Okay, let’s break this down. The user is looking for machine wash women’s pants with an elastic waist, specifically color orbit green, size x-small, under $70. Looking at the current observation, the user is on a product page for the Burband Womens High Waist Bike Shorts. The admissible actions include clicking on color options like black, blue, etc., or size options like small, medium, etc. The current page shows the product details, including the color and size options. . . . Since the user hasn’t found the color yet, the next step is to check the color options. So the best action should be to click on the color options to see if orbit green is listed. If it is, then the user can select it and check the size. If not, they might need to refine the search. </reason> <action>click[black] </actionaction> (iii) WebShop Type III: Malformed closing reasoning tag. The model produces a malformed closing reasoning tag, breaking the boundary between reasoning and action spans (Table 14).  
+
+> Table 14. Type III invalid action: the closing reasoning tag is malformed.
+
+User Prompt: 
+
+<|im_start|>user You are an expert autonomous agent operating in the WebShop e-commerce environment. Your task is to: Find me men’s fashion sneakers with lace closure, rubber outsole, rubber sole with color: white | black, and size: 9.5, and price lower than 60.00 dollars. Prior to this step, you have already taken 10 step(s). Below are the most recent 2 observations and the corresponding actions you took: [Observation 9: ”Back to Search’ [SEP] ’< Prev’ [SEP] ’size’ [SEP] ’6.5’ [SEP] . . . [SEP] ’color’ [SEP] ’black’ [SEP] . . . [SEP] ’Buy Now”, Action 9: ’click[9.5]’] [Observation 10: ”Back to Search’ [SEP] ’< Prev’ [SEP] ’size’ [SEP] ’6.5’ [SEP] . . . [SEP] ’color’ [SEP] ’black’ [SEP] . . . [SEP] ’Buy Now”, Action 10: ’click[white]’] You are now at step 11 and your current observation is: ’Back to Search’ [SEP] ’< Prev’ [SEP] ’size’ [SEP] ’6.5’ [SEP] ’7’ [SEP] . . . [SEP] ’9.5’ [SEP] . . . [SEP] ’color’ [SEP] ’black’ [SEP] . . . [SEP] ’white’ [SEP] . . . [SEP] ’MCICI Mens Loafers Moccasin Driving Shoes Premium Genuine Leather Casual Slip On Flats Fashion Slipper Breathable Big Size’ [SEP] ’Price: $15.99 to $32.99’ [SEP] ’Rating: N.A.’ [SEP] ’Description’ [SEP] ’Features’ [SEP] ’Reviews’ [SEP] ’Buy Now’. Your admissible actions of the current situation are: [’click[back to search]’, ’click[< prev]’, ’click[description]’, . . . ’click[yellow-a]’, ]. Now it’s your turn to take one action for the current step. You should first reason step-by-step about the current situation, then think carefully which admissible action best advances the shopping goal. This reasoning process MUST be enclosed within <reason> </reason> tags. Once you’ve finished your reasoning, you should choose an admissible action for current step and present it within <action> </action> tags. <|im_end|> <|im_start|>assistant 
+
+Model Output: 
+
+20 d3LLM-v2: Ultra-Fast Agentic Diffusion LLM via Reward Gating and Online Distillation 
+
+<reason> Okay, let’s break this down. The user is looking for men’s fashion sneakers with a lace closure, rubber outsole, rubber sole, color white or black, size 9.5, and under $60. Looking at the current observation, the user has already selected the size 9.5 and the color white. The next step would be to check if the product meets all the other criteria. The product listed here is the MCICI Mens Loafers. The description mentions it’s a slipper, not a sneaker. . . . The admissible actions include clicking on the product details or features. The next logical step is to check the product’s features to see if it’s a sneaker. If it’s not, then the user should go back and refine the search. . . . However, the product’s features don’t mention a rubber outsole or lace closure. So, the best action is to click on the product to view details and then determine if it meets the criteria. If not, the user should adjust the search parameters. 
+
+reason> 
+
+<action>click[buy now]</action> 
+
+(iv) Search-R1 Type I: Both search and answer emitted. The model emits both a search query and a final answer, violating the mutual exclusivity constraint (Table 15).  
+
+> Table 15. Invalid action: the model emits both a search query and a final answer.
+
+User Prompt: 
+
+<|im_start|>user You are an expert agent tasked with answering the given question step-by-step. Your question: who kills barry’s mom in the flash? Prior to this step, you have already taken 1 step(s). Below is the interaction history where <search> </search> wrapped your past search queries and <information> </information> wrapped the corresponding search results returned by the external search engine. History: Step 1:<search>The fate of Barry Allen’s mother in The Flash</search> <information>{“result”: “Doc 1: Flashpoint (comics). Barry Allen wakes up to discover everything and everyone around him has changed. His mother Nora (deceased in his own timeline) is alive. . . . Doc 3: Eobard Thawne. Thawne reveals that he’s responsible for every tragedy that has occurred in Barry’s life, including the death of Nora Allen (Barry’s mother).”}</information> Now it’s your turn to respond for the current step. You should first conduct reasoning process. This process MUST be enclosed within <reason> </reason> tags. After completing your reasoning, choose only one of the following actions (do not perform both): (1) If you find you lack some knowledge, you can call a search engine to get more external information using format: <search> your query </search>. (2) If you have enough knowledge to answer the question confidently, provide your final answer within <answer> </answer> tags, without detailed illustrations. For example, <answer>Beijing</answer>. <|im_end|> <|im_start|>assistant 
+
+Model Output: 
+
+<reason>The question asks for the identity of the villain who kills Barry Allen’s mother in The Flash. Fortunately, information regarding this question is available in the search results provided. </reason> 
+
+<search>The identity of the villain who killed Barry Allen’s mother in The Flash</search> <answer>Barry Allen’s mother Nora is killed by Eobard Thawne in the storyline of The Flash. </answer> (v) Search-R1 Type II: Unclosed answer tag. The model opens an answer span but generation ends before the closing tag is produced (Table 16).  
+
+> Table 16. Invalid action: the answer span is opened but never closed.
+
+User Prompt: 
+
+<|im_start|>user 21 d3LLM-v2: Ultra-Fast Agentic Diffusion LLM via Reward Gating and Online Distillation 
+
+You are an expert agent tasked with answering the given question step-by-step. Your question: when does i’m a celebrity get me out of here start in the uk? Now it’s your turn to respond for the current step. You should first conduct reasoning process. This process MUST be enclosed within <reason> </reason> tags. After completing your reasoning, choose only one of the following actions (do not perform both): (1) If you find you lack some knowledge, you can call a search engine to get more external information using format: <search> your query </search>. (2) If you have enough knowledge to answer the question confidently, provide your final answer within <answer> </answer> tags, without detailed illustrations. For example, <answer>Beijing</answer>. <|im_end|> <|im_start|>assistant 
+
+Model Output: 
+
+<reason> To determine when “I’m a Celebrity. . . Get Me Out of Here!” starts in the UK, we need to check the latest episode schedule or release date. UK viewers can typically access this information on the official website of the television network or through broadcast listings provided by the broadcasting company. </reason> <answer> I’m a Celebrity. . . Get Me Out of Here! starts in the UK on [insert date here]. 
+
+[Generation ends here: </answer> is missing.] (vi) Search-R1 Type III: Reasoning only without an action. The model completes its reasoning but emits neither a search query nor an answer (Table 17).  
+
+> Table 17. Invalid action: the model closes its reasoning but emits neither a search query nor an answer.
+
+User Prompt: 
+
+<|im_start|>user You are an expert agent tasked with answering the given question step-by-step. Your question: when does the little couples new season start? Prior to this step, you have already taken 1 step(s). Below is the interaction history where <search> </search> wrapped your past search queries and <information> </information> wrapped the corresponding search results returned by the external search engine. History: Step 1:<search>What is the release date of the new season of “Little Couples”?</search> <information>{“result”: “Doc 1: Together With Me. A 2017 Thai BL drama aired on LINE TV. . . . Doc 2: Younger (season 5). The fifth season premiered on June 5, 2018. . . . Doc 3: Alone Together (TV series). An American comedy series that premiered on January 10, 2018 on Freeform.”}</information> Now it’s your turn to respond for the current step. You should first conduct reasoning process. This process MUST be enclosed within <reason> </reason> tags. After completing your reasoning, choose only one of the following actions (do not perform both): (1) If you find you lack some knowledge, you can call a search engine to get more external information using format: <search> your query </search>. (2) If you have enough knowledge to answer the question confidently, provide your final answer within <answer> </answer> tags, without detailed illustrations. For example, <answer>Beijing</answer>. <|im_end|> <|im_start|>assistant 
+
+Model Output: 
+
+<reason>It appears there was a misunderstanding in the initial query. “Little Couples” does not match any known television series, movies, or any other forms of media. It’s possible that the query might be referring to another title or there may be a typographical error in the name. If there is a specific series or show in mind, providing more information or the correct name would be helpful.</reason> 
+
+[Generation ends here: <search>. . . </search> and <answer>. . . </answer> are missing.] (vii) Search-R1 Type IV: Reasoning loop truncated without an action. The model re-opens a reasoning tag instead of 22 d3LLM-v2: Ultra-Fast Agentic Diffusion LLM via Reward Gating and Online Distillation 
+
+closing it (Table 18).  
+
+> Table 18. Invalid action: the reasoning span is reopened and no search or answer is emitted.
+
+User Prompt: 
+
+<|im_start|>user You are an expert agent tasked with answering the given question step-by-step. Your question: how many episodes of touching evil are there? Now it’s your turn to respond for the current step. You should first conduct reasoning process. This process MUST be enclosed within <reason> </reason> tags. After completing your reasoning, choose only one of the following actions (do not perform both): (1) If you find you lack some knowledge, you can call a search engine to get more external information using format: <search> your query </search>. (2) If you have enough knowledge to answer the question confidently, provide your final answer within <answer> </answer> tags, without detailed illustrations. For example, <answer>Beijing</answer>. <|im_end|> <|im_start|>assistant 
+
+Model Output: 
+
+<reason> To determine the number of episodes of “Touching Evil,” we would need to refer to an official source or database published by the channel that airs the show or by the production company. However, as of my last update, I don’t have specific information on the number of episodes of “Touching Evil”. The show might have been discontinued or it might have been canceled at some point. <reason> 
+
+[Generation ends here: </reason> and <search>. . . </search> or <answer>. . . </answer> are missing.] 
+
+23
